@@ -75,8 +75,9 @@ defmodule AshA2A.SecurityProfile.Template do
           """
           ==========================================================================
           !! ash_a2a security profile DEV_BYPASS ACTIVE                            !!
-          !! Boot-time security refusals are DISABLED. Every receipt is stamped     !!
-          !! security_profile: :dev_bypass. NEVER run this profile in production.   !!
+          !! Boot-time security refusals are DISABLED. A telemetry event            !!
+          !! [:ash_a2a, :security_profile, :dev_bypass] is emitted. NEVER run this  !!
+          !! profile in production.                                                 !!
           ==========================================================================
           """
         end

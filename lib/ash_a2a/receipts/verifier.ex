@@ -132,12 +132,12 @@ defmodule AshA2A.Receipts.Verifier do
   end
 
   @doc """
-  Returns true when no finding has `:error` severity. With `strict: true`, a
-  `:standing_missing` finding also fails.
+  Returns true when no finding has `:error` severity. Strict by default: a
+  `:standing_missing` finding also fails. Pass `strict: false` to opt out.
   """
   @spec ok?([finding()], keyword()) :: boolean()
   def ok?(findings, opts \\ []) do
-    strict = Keyword.get(opts, :strict, false)
+    strict = Keyword.get(opts, :strict, true)
 
     not Enum.any?(findings, fn f ->
       f.severity == :error or (strict and f.code == :standing_missing)

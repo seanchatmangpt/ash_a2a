@@ -224,11 +224,11 @@ defmodule AshA2A.Evidence.AffidavitPool do
   end
 
   @doc "Verifies process model conformance over an event trace, via the pool."
-  @spec conform_trace(name(), map(), [map()]) :: {:ok, map()} | {:error, term()}
-  @spec conform_trace(map(), [map()]) :: {:ok, map()} | {:error, term()}
+  @spec conform_trace(name(), [map()], map()) :: {:ok, map()} | {:error, term()}
+  @spec conform_trace([map()], map()) :: {:ok, map()} | {:error, term()}
   def conform_trace(model, trace), do: conform_trace(__MODULE__, model, trace)
 
-  def conform_trace(name, model, trace) when is_list(trace) do
+  def conform_trace(name, model, trace) when is_list(model) and is_map(trace) do
     case call(name, %{"op" => "conform", "model" => model, "trace" => trace}) do
       {:ok, res} -> {:ok, res}
       {:refused, ref} -> {:error, {:refused_affidavit, ref}}

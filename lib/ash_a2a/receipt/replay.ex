@@ -187,8 +187,23 @@ defmodule AshA2A.Receipt.Replay do
   """
   @spec basis_set([Receipt.t()]) :: {:ok, [Basis.t()]} | refusal()
   def basis_set(receipts) when is_list(receipts) do
+    case duplicate_ids(receipts) do
+      [] -> replay_sorted(receipts)
+      dups ->
+        {:error, %{code: :duplicate_receipts, detail: "duplicate receipt ids: #{inspect(dups)}"}}
+    end
+  end
+
+  defp duplicate_ids(receipts) do
     receipts
-    |> Enum.sort_by(&{is_nil(&1.logical_clock), &1.logical_clock})
+    |> Enum.frequencies_by(& &1.receipt_id)
+    |> Enum.filter(fn {_id, n} -> n > 1 end)
+    |> Enum.map(&elem(&1, 0))
+  end
+
+  defp replay_sorted(receipts) do
+    receipts
+    |> Enum.sort_by(&{is_nil(&1.logical_clock), &1.logical_clock, &1.receipt_id})
     |> Enum.reduce_while({:ok, []}, fn receipt, {:ok, acc} ->
       case basis(receipt) do
         {:ok, basis} -> {:cont, {:ok, [basis | acc]}}

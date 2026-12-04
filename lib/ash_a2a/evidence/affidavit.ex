@@ -62,8 +62,8 @@ defmodule AshA2A.Evidence.Affidavit do
   end
 
   @doc "Verifies process model conformance over an event trace."
-  @spec conform_trace(map(), [map()]) :: {:ok, map()} | {:error, term()}
-  def conform_trace(model, trace) do
+  @spec conform_trace([map()], map()) :: {:ok, map()} | {:error, term()}
+  def conform_trace(model, trace) when is_list(model) and is_map(trace) do
     if available?() do
       case AshAffidavit.call(%{"op" => "conform", "model" => model, "trace" => trace}) do
         {:ok, res} -> {:ok, res}
