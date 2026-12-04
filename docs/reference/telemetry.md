@@ -39,9 +39,10 @@ What the catalog does and does not promise:
 
 | Event | Measurements | Metadata | Description |
 | --- | --- | --- | --- |
-| `[:a2a, :agent, :call, :start]` | `system_time`, `monotonic_time` | `agent`, `message_id` | Protocol.call to an agent process (span start) |
-| `[:a2a, :agent, :call, :stop]` | `duration`, `monotonic_time` | `agent`, `message_id` | Protocol.call to an agent process (span stop) |
-| `[:a2a, :agent, :call, :exception]` | `duration`, `monotonic_time` | `agent`, `message_id`, `kind`, `reason`, `stacktrace` | Protocol.call to an agent process (span exception) |
+| `[:a2a, :agent, :call, :start]` | `system_time`, `monotonic_time` | `agent`, `streaming` | Protocol.call to an agent process (span start) |
+| `[:a2a, :agent, :call, :stop]` | `duration`, `monotonic_time` | `agent`, `streaming`, `task_id`, `status`, `context_id`, `message_id`, `error` | Protocol.call to an agent process (span stop) |
+| `[:a2a, :agent, :call, :exception]` | `duration`, `monotonic_time` | `agent`, `streaming`, `kind`, `reason`, `stacktrace` | Protocol.call to an agent process (span exception) |
+| `[:a2a, :stream, :refused]` | `count`, `bytes` | `task_id`, `reason` | Streamed reply refused: chunk or byte cap exceeded |
 | `[:a2a, :agent, :message, :start]` | `system_time`, `monotonic_time` | `reply_type` | agent message handling (span start) |
 | `[:a2a, :agent, :message, :stop]` | `duration`, `monotonic_time` | `reply_type` | agent message handling (span stop) |
 | `[:a2a, :agent, :message, :exception]` | `duration`, `monotonic_time` | `reply_type`, `kind`, `reason`, `stacktrace` | agent message handling (span exception) |
@@ -73,8 +74,10 @@ What the catalog does and does not promise:
 | `[:ash_a2a, :cluster, :drain, :cordon]` | `count` | `drain_manager`, `reason`, `tracked` | drain manager cordon |
 | `[:ash_a2a, :cluster, :drain, :complete]` | `count` | `drain_manager`, `checkpointed`, `cordon_to_exit_ms` | drain manager complete |
 | `[:ash_a2a, :cluster, :drain, :task_skipped]` | `count` | `drain_manager`, `task_id`, `reason` | drain manager task_skipped |
+| `[:ash_a2a, :cluster, :drain, :no_workers_tracked]` | `count` | `drain_manager`, `reason` | drain manager no_workers_tracked |
 | `[:ash_a2a, :cluster, :handover]` | `count` | `task_id`, `source_node`, `reason`, `checkpointed_at` | checkpoint handover broadcast |
 | `[:ash_a2a, :cluster, :handover, :completed]` | `count` | `task_id`, `node` | handed-over task completed |
+| `[:ash_a2a, :cluster, :handover, :lease_abandoned]` | `count` | `task_id`, `consecutive_failures`, `reason` | handover lease renewal abandoned after max consecutive failures |
 | `[:ash_a2a, :command_bus, :preflight]` | `system_time` | `command_id`, `capability_id`, `principal_id`, `outcome`, `code` | CommandBus preflight stage |
 | `[:ash_a2a, :command_bus, :target]` | `system_time` | `command_id`, `capability_id`, `principal_id`, `outcome`, `consequence`, `code` | CommandBus target resolution stage |
 | `[:ash_a2a, :command_bus, :admission]` | `system_time` | `command_id`, `capability_id`, `principal_id`, `outcome`, `consequence`, `code` | CommandBus admission stage |
@@ -126,7 +129,7 @@ What the catalog does and does not promise:
 | `[:ash_a2a, :hook_reactor, :cascade, :start]` | - | `outcome` | hook reactor: cascade start |
 | `[:ash_a2a, :hook_reactor, :cascade, :bound]` | `requested`, `ceiling` | `outcome` | hook reactor: cascade bound decision |
 | `[:ash_a2a, :hook_reactor, :cascade, :stop]` | - | `outcome` | hook reactor: cascade terminal outcome |
-| `[:ash_a2a, :llm, :invoke]` | `count` | `site`, `role` | LLM role invocation |
+| `[:ash_a2a, :llm, :invoke]` | `count` | `site`, `role`, `source_id` | LLM role invocation |
 | `[:ash_a2a, :planner, :invoke]` | `count` | `planner`, `role`, `outcome` | planner invocation |
 | `[:ash_a2a, :logic, :closure, :start]` | - | `outcome`, `code` | logic closure stage start |
 | `[:ash_a2a, :logic, :closure, :entailment]` | - | `outcome`, `code` | logic closure stage entailment |
@@ -143,7 +146,8 @@ What the catalog does and does not promise:
 | `[:ash_a2a, :ocel_broadcaster, :unconvertible]` | `count` | `broadcaster`, `kind` | event not convertible for SIEM |
 | `[:ash_a2a, :planning, :admit]` | `capability_count` | `outcome`, `code`, `planner`, `formalism`, `fingerprint`, `standing`, `authority` | plan admission |
 | `[:ash_a2a, :planning, :preflight]` | - | `outcome`, `code` | plan preflight verdict |
-| `[:ash_a2a, :protocol, :plug, :authorize_refused]` | - | `operation`, `task_id`, `refusal`, `wire_code` | protocol plug authorize refusal |
+| `[:ash_a2a, :protocol, :plug, :authorize_refused]` | - | `operation`, `task_id`, `task_ids`, `refusal`, `wire_code` | protocol plug authorize refusal |
+| `[:ash_a2a, :protocol, :plug, :authorizer_exit]` | - | `operation`, `task_id`, `wire_code` | authorizer crashed during list; whole list failed |
 | `[:ash_a2a, :reactor, :compensate]` | `count` | `command_id`, `reason`, `options` | reactor compensation |
 | `[:ash_a2a, :reconciliation, :classified]` | `system_time` | `command_id`, `receipt_id`, `status`, `resolved_as` | reconciliation classified |
 | `[:ash_a2a, :reconciliation, :reconciled]` | `system_time` | `command_id`, `receipt_id`, `status`, `resolved_as` | reconciliation reconciled |
@@ -154,7 +158,7 @@ What the catalog does and does not promise:
 | `[:ash_a2a, :receipt, :outboxed]` | - | `receipt` | pending receipt journaled pre-dispatch |
 | `[:ash_a2a, :receipt_outbox, :decode_failed]` | `count` | `cause` | outbox journal entry undecodable |
 | `[:ash_a2a, :receipt_outbox, :sync_dir_failed]` | `count` | `dir`, `reason` | outbox directory fsync failed |
-| `[:ash_a2a, :receipt_outbox, :reconciler, :tick]` | `committed`, `remaining` | - | outbox reconciler drain summary |
+| `[:ash_a2a, :receipt_outbox, :reconciler, :tick]` | `committed`, `remaining`, `corrupt` | - | outbox reconciler drain summary |
 | `[:ash_a2a, :receipt_outbox, :reconciler, :corrupt]` | `count` | `filenames`, `reasons` | undecodable journal files |
 | `[:ash_a2a, :receipt_outbox, :reconciler, :stuck]` | `attempts` | `command_id`, `receipt_id`, `threshold` | journal entry stuck past threshold |
 | `[:ash_a2a, :replay, :chain_sealed]` | `system_time` | `chain_id`, `chain_ref`, `length`, `commands`, `evidence_bytes`, `link_root`, `basis_root` | evidence chain sealed |
@@ -218,12 +222,13 @@ What the catalog does and does not promise:
 | `[:ash_a2a, :task, :orphan_failed]` | `count` | `task_id` | orphan task failed by sweep |
 | `[:ash_a2a, :task, :orphan_sweep_unsupported]` | `count` | `store`, `reason` | store cannot sweep orphans |
 | `[:ash_a2a, :event_journal, :append_failed]` | `count` | `task_id`, `generation`, `operation` | event journal append or trim failed |
+| `[:ash_a2a, :event_journal, :evicted]` | `count` | `task_id`, `journal`, `max_tasks` | event journal FIFO-evicted a whole task journal at the max_tasks cap |
 | `[:ash_a2a, :task_events, :journal_error]` | `count` | `task_id`, `seq` | task event journal error |
 | `[:ash_a2a, :transport, :plug, :list_refused]` | - | `subject`, `refusal`, `wire_code` | task-list wire refusal |
-| `[:ash_a2a, :transport, :request, :start]` | `system_time`, `monotonic_time` | `transport`, `method` | transport request (HTTP/JSON-RPC/gRPC) (span start) |
-| `[:ash_a2a, :transport, :request, :stop]` | `duration`, `monotonic_time` | `transport`, `method` | transport request (HTTP/JSON-RPC/gRPC) (span stop) |
-| `[:ash_a2a, :transport, :request, :exception]` | `duration`, `monotonic_time` | `transport`, `method`, `kind`, `reason`, `stacktrace` | transport request (HTTP/JSON-RPC/gRPC) (span exception) |
-| `[:ash_a2a, :transport, :request, :error]` | `count` | `transport`, `method` | discrete transport error |
+| `[:ash_a2a, :transport, :request, :start]` | `system_time`, `monotonic_time` | `binding`, `route`, `rpc` | transport request (HTTP/JSON-RPC/gRPC) (span start) |
+| `[:ash_a2a, :transport, :request, :stop]` | `duration`, `monotonic_time` | `binding`, `route`, `rpc` | transport request (HTTP/JSON-RPC/gRPC) (span stop) |
+| `[:ash_a2a, :transport, :request, :exception]` | `duration`, `monotonic_time` | `binding`, `route`, `rpc`, `kind`, `reason`, `stacktrace` | transport request (HTTP/JSON-RPC/gRPC) (span exception) |
+| `[:ash_a2a, :transport, :request, :error]` | `count` | `binding`, `route`, `rpc` | discrete transport error |
 
 ## Production event catalog
 
@@ -260,7 +265,7 @@ What the catalog does and does not promise:
 | `[:ash_a2a, :receipt, :binding, :bind / :verify]` | — | receipt-binding outcome (RFC-SA2A-002 §40 Gate 9) | `AshA2A.Receipt.Binding` |
 | `[:ash_a2a, :replay, :chain_sealed]` | — | evidence-chain seal outcome | `AshA2A.Receipt.EvidenceChain` |
 | `[:ash_a2a, :replay, :verified]` | — | offline replay verdict | `AshA2A.Receipt.OfflineReplay` |
-| `[:ash_a2a, :receipt_outbox, :reconciler, :tick]` | `committed`, `remaining` | — (drain summary; opt-in reconciler) | `AshA2A.ReceiptOutbox.Reconciler` |
+| `[:ash_a2a, :receipt_outbox, :reconciler, :tick]` | `committed`, `remaining`, `corrupt` | — (drain summary; opt-in reconciler) | `AshA2A.ReceiptOutbox.Reconciler` |
 | `[:ash_a2a, :receipt_outbox, :reconciler, :corrupt]` | `count` | `filenames`, `reasons` — undecodable journal files, once per tick | `AshA2A.ReceiptOutbox.Reconciler` |
 | `[:ash_a2a, :receipt_outbox, :reconciler, :stuck]` | `attempts` | `command_id`, `receipt_id`, `threshold` — one event per stuck journal entry past the threshold (opt-in reconciler) | `AshA2A.ReceiptOutbox.Reconciler` |
 | `[:ash_a2a, :reconciliation, :classified / :reconciled / :compensated]` | `system_time` | `command_id`, `receipt_id`, receipt status, `resolved_as`, label | `AshA2A.Reconciliation` |
@@ -287,7 +292,7 @@ What the catalog does and does not promise:
 | `[:ash_a2a, :reconciliation, ...]` (above) | | | |
 | `[:ash_a2a, :evidence, <decision>]` | `system_time` | outcome/code, chain digest | `AshA2A.Evidence.Class` |
 | `[:ash_a2a, :sa2a, :conformance, :runtime_identity / :judged / :vector_judged / :replayed]` | — | conformance decision fields | `AshA2A.SA2A.Conformance` |
-| `[:ash_a2a, :ocel, :shed]` | — | `url`, `reason` | `AshA2A.Telemetry.OcelForwarder` (bounded-fanout shed counter) |
+| `[:ash_a2a, :ocel, :shed]` | `count` | `endpoint` (redacted), `reason` | `AshA2A.Telemetry.OcelForwarder` (bounded-fanout shed counter) |
 | `[:ash_a2a, :semantic, :machine_experience, :register / :compile_back / :unregister]` | `classes` (register/unregister), `count: 1` (compile_back) | `class`, `kind`, `fingerprint` (register/compile_back); `class`, `reason`, `removed` (unregister — fires even when the class is absent, reporting `removed: false`) | `AshA2A.Semantic.MachineExperience` |
 | `[:ash_a2a, :hook_reactor, :hook, :admission / :evaluate]` | `duration_us` | hook metadata + `:outcome` | `AshA2A.Semantic.HookReactor` |
 | `[:ash_a2a, :hook_reactor, :intent, :constructed / :idempotency]` | `duration_us` | intent construction / idempotency-check metadata + `:outcome` | `AshA2A.Semantic.HookReactor` |
@@ -358,7 +363,8 @@ measurements unless noted. They fire only on the opt-in semantic paths.
 | `[:ash_a2a, :security_profile, :dev_bypass]` | `AshA2A.SecurityProfile.Template` (a `:dev_bypass` build stamped its receipts) |
 | `[:ash_a2a, :security_profile, :legacy_compat]` | `AshA2A.SecurityProfile.Boot` |
 | `[:ash_a2a, :transport, :plug, :list_refused]` | `AshA2A.A2ATransport.Plug` (task-list wire refusal; metadata: `subject`, `refusal` (committed `AshA2A.Semantic.Refusal`), `wire_code`; no measurements) |
-| `[:ash_a2a, :protocol, :plug, :authorize_refused]` | `AshA2A.Protocol.Plug` authorize court (metadata: `operation`, `task_id`, `refusal` (committed `AshA2A.Semantic.Refusal`), `wire_code`; no measurements) |
+| `[:ash_a2a, :protocol, :plug, :authorize_refused]` | `AshA2A.Protocol.Plug` authorize court (metadata: `operation`, `task_id` (per-task refusals) or `task_ids` (one list-level refusal for a blanket deny), `refusal` (committed `AshA2A.Semantic.Refusal`), `wire_code`; no measurements) |
+| `[:ash_a2a, :protocol, :plug, :authorizer_exit]` | `AshA2A.Protocol.Plug` list authorizer crash (metadata: `operation`, `task_id`, `wire_code`; no measurements) |
 
 ### GraphLaw engine
 
@@ -418,6 +424,7 @@ on the v1.1 live/generation path:
 | `[:ash_a2a, :transport, :request, :exception]` | `duration` | transport metadata, `kind`, `reason` | `AshA2A.Protocol.Telemetry` (request span exception) |
 | `[:ash_a2a, :transport, :request, :error]` | `count` | transport metadata | `AshA2A.Protocol.Telemetry` (discrete error event) |
 | `[:ash_a2a, :cluster, :drain, :task_skipped]` | `count` | `drain_manager`, `task_id`, `reason` (`:no_task_store`, `:checkpoint_failed`, `:not_checkpointed`) | `AshA2A.Cluster.DrainManager` |
+| `[:ash_a2a, :cluster, :drain, :no_workers_tracked]` | `count` | `drain_manager`, `reason` (drain began with zero tracked workers) | `AshA2A.Cluster.DrainManager` |
 | `[:ash_a2a, :event_journal, :append_failed]` | `count` | `task_id`, `generation`, `operation` | `AshA2A.Protocol.EventJournal` |
 | `[:ash_a2a, :task_events, :journal_error]` | `count` | `task_id`, `seq` | `AshA2A.A2ATransport.TaskEvents` |
 | `[:ash_a2a, :cluster, :checkpoint, :terminal_skipped]` | `count` | `task_id`, `state` | `AshA2A.Cluster.Checkpoint` (terminal task not checkpointed) |
