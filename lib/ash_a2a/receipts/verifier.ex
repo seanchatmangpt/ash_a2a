@@ -1,40 +1,5 @@
 defmodule AshA2A.Receipts.Verifier do
-  @moduledoc """
-  Checks a Markdown receipt against the files it cites.
-
-  The core only reads files (through `:root`) and never writes. Each receipt
-  is checked for:
-
-    * `hash_mismatch` / `hash_file_missing` (error): a claim written as
-      `` `path` sha256:<64 hex> `` must match the SHA-256 of the file at
-      `path` under `:root`.
-    * `commit_malformed` / `commit_unknown` (error): a `Commit: <hex>` line
-      must be 7 to 40 hex characters and, when a `:commit_exists` function is
-      given, must be accepted by it.
-    * `test_missing` (error): a cited `` `test/.../*_test.exs` `` must exist.
-    * `standing_missing` (warning): no `Standing:` line.
-    * `verified_without_run_log` (error): a verified standing (ALIVE,
-      VERIFIED, CONFORMANT, PASS) with no `Run log: <path>` naming an existing
-      file.
-    * `run_log_missing` (error): a `Run log:` path that does not exist.
-    * `unverified_with_run_log` (warning): `UNVERIFIED` standing while a run
-      log is attached; the standing is stale or the log is not evidence.
-    * `conformant_on_unverified` (error): a table row that says CONFORMANT
-      while the row itself, or a cited `.md` doc with a `Status:` or
-      `Standing:` line, says UNVERIFIED.
-
-  Findings are maps with `:severity`, `:code`, `:receipt` and `:detail`.
-
-  ## Legacy allowlist
-
-  `verify_file/2` accepts `:legacy`, a list of entries (see `load_legacy/1`)
-  each naming a receipt `path` (relative to `:root`), the `sha256` of its
-  bytes, a `code` and a `reason`. When the receipt's current hash equals the
-  entry's, the matching error finding is reported as a `legacy_exempt`
-  warning carrying the reason, so it stays visible but does not fail the run.
-  A receipt whose bytes changed is no longer exempt, and only the listed
-  code is ever exempted.
-  """
+  @moduledoc false
 
   @verified ~w(ALIVE VERIFIED CONFORMANT PASS)
   @hash_re ~r/`([^`\s]+)`\s+sha256[:=]([0-9a-fA-F]{64})/
@@ -46,6 +11,13 @@ defmodule AshA2A.Receipts.Verifier do
           code: atom(),
           receipt: String.t(),
           detail: String.t()
+        }
+
+  @type legacy_entry :: %{
+          path: String.t(),
+          sha256: String.t(),
+          code: atom(),
+          reason: String.t()
         }
 
   @doc """
@@ -84,27 +56,57 @@ defmodule AshA2A.Receipts.Verifier do
 
   @doc """
   Reads a legacy allowlist JSON file (`{"entries": [{"path", "sha256", "code",
-  "reason"}]}`). A missing file is an empty list; a malformed one raises.
+  "reason"}]}`). Never raises: a missing file is `{:ok, []}`; bad JSON is
+  `{:error, {:invalid_json, error}}`; a document without a list under
+  `"entries"` is `{:error, :missing_entries}`; any other read failure is
+  `{:error, {:read_failed, reason}}`; a malformed entry is
+  `{:error, {:invalid_entry, entry}}`.
   """
-  @spec load_legacy(Path.t()) :: [map()]
+  @spec load_legacy(Path.t()) ::
+          {:ok, [legacy_entry()]}
+          | {:error,
+             {:invalid_json, term()}
+             | :missing_entries
+             | {:read_failed, term()}
+             | {:invalid_entry, term()}}
   def load_legacy(path) do
     case File.read(path) do
       {:ok, json} ->
-        %{"entries" => entries} = Jason.decode!(json)
-
-        for e <- entries do
-          %{
-            path: Map.fetch!(e, "path"),
-            sha256: String.downcase(Map.fetch!(e, "sha256")),
-            code: String.to_atom(Map.fetch!(e, "code")),
-            reason: Map.fetch!(e, "reason")
-          }
+        case Jason.decode(json) do
+          {:ok, %{"entries" => entries}} when is_list(entries) -> parse_entries(entries)
+          {:ok, _} -> {:error, :missing_entries}
+          {:error, err} -> {:error, {:invalid_json, err}}
         end
 
       {:error, :enoent} ->
-        []
+        {:ok, []}
+
+      {:error, reason} ->
+        {:error, {:read_failed, reason}}
     end
   end
+
+  defp parse_entries(entries) do
+    Enum.reduce_while(entries, {:ok, []}, fn e, {:ok, acc} ->
+      case parse_entry(e) do
+        {:ok, entry} -> {:cont, {:ok, [entry | acc]}}
+        :error -> {:halt, {:error, {:invalid_entry, e}}}
+      end
+    end)
+    |> case do
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      error -> error
+    end
+  end
+
+  defp parse_entry(%{"path" => p, "sha256" => s, "code" => c, "reason" => r})
+       when is_binary(p) and is_binary(s) and is_binary(c) and is_binary(r) do
+    {:ok, %{path: p, sha256: String.downcase(s), code: String.to_existing_atom(c), reason: r}}
+  rescue
+    ArgumentError -> :error
+  end
+
+  defp parse_entry(_), do: :error
 
   defp apply_legacy(findings, path, text, opts) do
     legacy = Keyword.get(opts, :legacy, [])
@@ -129,9 +131,18 @@ defmodule AshA2A.Receipts.Verifier do
     end)
   end
 
-  @doc "Returns true when no finding has `:error` severity."
-  @spec ok?([finding()]) :: boolean()
-  def ok?(findings), do: not Enum.any?(findings, &(&1.severity == :error))
+  @doc """
+  Returns true when no finding has `:error` severity. With `strict: true`, a
+  `:standing_missing` finding also fails.
+  """
+  @spec ok?([finding()], keyword()) :: boolean()
+  def ok?(findings, opts \\ []) do
+    strict = Keyword.get(opts, :strict, false)
+
+    not Enum.any?(findings, fn f ->
+      f.severity == :error or (strict and f.code == :standing_missing)
+    end)
+  end
 
   defp finding(severity, code, receipt, detail),
     do: %{severity: severity, code: code, receipt: receipt, detail: detail}

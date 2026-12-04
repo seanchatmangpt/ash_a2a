@@ -188,7 +188,7 @@ defmodule AshA2A.Receipt.Replay do
   @spec basis_set([Receipt.t()]) :: {:ok, [Basis.t()]} | refusal()
   def basis_set(receipts) when is_list(receipts) do
     receipts
-    |> Enum.sort_by(&(&1.logical_clock || 0))
+    |> Enum.sort_by(&{is_nil(&1.logical_clock), &1.logical_clock})
     |> Enum.reduce_while({:ok, []}, fn receipt, {:ok, acc} ->
       case basis(receipt) do
         {:ok, basis} -> {:cont, {:ok, [basis | acc]}}

@@ -53,7 +53,8 @@ defmodule AshA2A.ReceiptOutbox.Reconciler do
 
   ## Legacy migration
 
-  `init/1` runs `AshA2A.ReceiptOutbox.migrate_legacy/0` once, rewriting
+  `handle_continue(:migrate, state)` runs `AshA2A.ReceiptOutbox.migrate_legacy/0`
+  once after `init/1` returns (so supervisor startup is never blocked), rewriting
   decodable pre-R5 entries into the command-keyed file format so a torn
   legacy entry cannot keep blocking every claim reclaim.
 
@@ -85,6 +86,7 @@ defmodule AshA2A.ReceiptOutbox.Reconciler do
 
   @default_interval_ms 60_000
   @default_stuck_attempts_threshold 5
+  @default_tick_timeout 30_000
 
   @type opts :: [
           name: GenServer.name(),
@@ -124,10 +126,10 @@ defmodule AshA2A.ReceiptOutbox.Reconciler do
   returns. Intended for tests and for an operator-triggered "reconcile now"
   path that still emits the standing telemetry.
   """
-  @spec tick(GenServer.name()) ::
+  @spec tick(GenServer.name(), timeout()) ::
           {:ok, %{committed: non_neg_integer(), remaining: non_neg_integer()}}
-  def tick(name \\ __MODULE__) do
-    GenServer.call(name, :tick)
+  def tick(name \\ __MODULE__, timeout \\ @default_tick_timeout) do
+    GenServer.call(name, :tick, timeout)
   end
 
   @doc """
@@ -162,8 +164,6 @@ defmodule AshA2A.ReceiptOutbox.Reconciler do
     store = Keyword.get(opts, :store, CommandBus.default_store())
     store_opts = Keyword.get(opts, :store_opts, [])
 
-    _migrated = safe_migrate()
-
     state = %{
       interval_ms: interval_ms,
       stuck_attempts_threshold: stuck_attempts_threshold,
@@ -172,7 +172,13 @@ defmodule AshA2A.ReceiptOutbox.Reconciler do
       timer_ref: nil
     }
 
-    {:ok, schedule(state)}
+    {:ok, state, {:continue, :migrate}}
+  end
+
+  @impl true
+  def handle_continue(:migrate, state) do
+    _migrated = safe_migrate()
+    {:noreply, schedule(state)}
   end
 
   @impl true
@@ -232,9 +238,17 @@ defmodule AshA2A.ReceiptOutbox.Reconciler do
   end
 
   defp safe_migrate do
+    _ = ReceiptOutbox.reap_orphan_tmp()
     ReceiptOutbox.migrate_legacy()
   rescue
-    _error -> 0
+    error in [File.Error, ArgumentError] ->
+      :telemetry.execute(
+        [:ash_a2a, :receipt_outbox, :reconciler, :migrate_failed],
+        %{count: 1},
+        %{cause: error}
+      )
+
+      0
   end
 
   defp identity_value(%{value: value}), do: value

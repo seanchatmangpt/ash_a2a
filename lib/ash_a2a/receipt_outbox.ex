@@ -173,6 +173,28 @@ defmodule AshA2A.ReceiptOutbox do
     kind, reason -> {:error, {:outbox_throw, kind, reason}}
   end
 
+  @orphan_tmp_age_s 60
+
+  @doc "Removes `.tmp.N` files left by a crashed `append/1`, older than 60 seconds."
+  @spec reap_orphan_tmp() :: non_neg_integer()
+  def reap_orphan_tmp do
+    case File.ls(dir()) do
+      {:ok, names} ->
+        cutoff = System.os_time(:second) - @orphan_tmp_age_s
+
+        Enum.count(names, fn name ->
+          path = Path.join(dir(), name)
+
+          String.contains?(name, @suffix <> ".tmp.") and
+            match?({:ok, %File.Stat{mtime: m}} when m <= cutoff, File.stat(path, time: :posix)) and
+            File.rm(path) == :ok
+        end)
+
+      {:error, _} ->
+        0
+    end
+  end
+
   # fsync the directory so the rename is crash-durable. Best effort: a
   # platform without directory fds keeps the pre-R2 behavior.
   defp sync_dir(dir) do
@@ -473,7 +495,8 @@ defmodule AshA2A.ReceiptOutbox do
   defp safe(store, function, args) do
     apply(store, function, args)
   rescue
-    _error -> {:error, :receipt_store_unavailable}
+    _error in [UndefinedFunctionError, FunctionClauseError, ArgumentError] ->
+      {:error, :receipt_store_unavailable}
   catch
     :exit, _reason -> {:error, :receipt_store_unavailable}
   end
