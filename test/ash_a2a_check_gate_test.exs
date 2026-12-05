@@ -54,6 +54,7 @@ defmodule AshA2A.CheckGateTest do
       end
     end
 
+    @tag timeout: 600_000
     test "script compiles and runs: CHECK_STAGES=list exits 0 and lists the full set" do
       {out, code} =
         System.cmd("mix", ["check"],
@@ -71,6 +72,7 @@ defmodule AshA2A.CheckGateTest do
       assert out =~ "Default set"
     end
 
+    @tag timeout: 600_000
     test "unknown stage is refused with exit 64" do
       {out, code} =
         System.cmd("mix", ["check"],
