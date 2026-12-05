@@ -92,10 +92,10 @@ defmodule AshA2A.V1ConformanceReportTest do
     missing = (courts ++ v11 ++ excluded) -- on_disk
     assert missing == [], "registered files absent from disk: #{inspect(missing)}"
 
-    # 36 glob courts + 21 explicit v1.1 courts (census count, not a run result).
+    # 39 glob courts + 21 explicit v1.1 courts (census count, not a run result).
     assert length(v11) == 21
-    assert length(courts) == 36
-    assert length(Mix.Tasks.AshA2a.V1ConformanceReport.all_courts()) == 57
+    assert length(courts) == 39
+    assert length(Mix.Tasks.AshA2a.V1ConformanceReport.all_courts()) == 60
     assert courts == Enum.sort(courts)
     assert courts -- excluded == courts
   end
