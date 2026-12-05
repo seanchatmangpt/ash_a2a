@@ -38,12 +38,17 @@ defmodule AshA2A.TransportCourt.Probe do
     end
 
     action :slow, :map do
-      argument(:ms, :integer, allow_nil?: false)
+      argument(:probe, :string, allow_nil?: false)
 
       run(fn input, _context ->
-        # SLEEP-CLASS: SIMULATED-SLOW-HANDLER (fixture models a slow collaborator)
-        Process.sleep(input.arguments.ms)
-        {:ok, %{"slept" => input.arguments.ms}}
+        pid = Process.whereis(String.to_existing_atom(input.arguments.probe))
+        send(pid, {:slow_started, self()})
+
+        receive do
+          :release -> :ok
+        end
+
+        {:ok, %{"released" => true}}
       end)
     end
 
@@ -298,6 +303,57 @@ defmodule AshA2A.TransportCourtTest do
 
   defp artifact_data(%{"artifacts" => [%{"parts" => [%{"data" => data} | _]} | _]}), do: data
 
+  defp with_probe(fun) do
+    probe = :"transport_court_probe_#{System.unique_integer([:positive])}"
+    Process.register(self(), probe)
+
+    try do
+      fun.(Atom.to_string(probe))
+    after
+      if Process.whereis(probe) == self(), do: Process.unregister(probe)
+    end
+  end
+
+  defp await_mailbox_queued(pid, timeout_ms \\ 5_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_await_mailbox_queued(pid, deadline)
+  end
+
+  defp do_await_mailbox_queued(pid, deadline) do
+    case Process.info(pid, :message_queue_len) do
+      {:message_queue_len, len} when len >= 1 ->
+        :ok
+
+      _ ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          flunk("expected queued message in #{inspect(pid)} mailbox before deadline")
+        end
+
+        :erlang.yield()
+        do_await_mailbox_queued(pid, deadline)
+    end
+  end
+
+  defp await_first_task_id(url, token, timeout_ms \\ 5_000) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_await_first_task_id(url, token, deadline)
+  end
+
+  defp do_await_first_task_id(url, token, deadline) do
+    case rpc_json(url, "tasks/list", %{}, token) do
+      %{"result" => %{"tasks" => [%{"id" => id} | _]}} ->
+        id
+
+      _ ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          flunk("expected task in tasks/list before deadline")
+        end
+
+        :erlang.yield()
+        do_await_first_task_id(url, token, deadline)
+    end
+  end
+
   describe "SEC-01 task ownership over real HTTP with two real bearer principals" do
     setup do
       start_http!(TransportCourt.Agent)
@@ -484,31 +540,51 @@ defmodule AshA2A.TransportCourtTest do
       async = start_http!(TransportCourt.Agent)
       inline = start_http!(TransportCourt.InlineAgent)
 
-      for {ctx, blocked?} <- [{async, false}, {inline, true}] do
-        slow = Task.async(fn -> send_msg(ctx.url, "slow", %{"ms" => 1500}, "tok-alice") end)
-        # SLEEP-CLASS: REAL-INTERVAL (audited AshA2A.TestSupport.Eventually.pause)
-        AshA2A.TestSupport.Eventually.pause(200)
-        {micros, body} = :timer.tc(fn -> send_msg(ctx.url, "whoami", %{}, "tok-bob") end)
-        assert %{"subject" => "bob"} = artifact_data(body)
-        assert %{"slept" => 1500} = artifact_data(Task.await(slow, 10_000))
+      with_probe(fn probe ->
+        # Async mode: `whoami` completes while `slow` is still blocked in its worker.
+        slow = Task.async(fn -> send_msg(async.url, "slow", %{"probe" => probe}, "tok-alice") end)
+        assert_receive {:slow_started, worker_pid}, 5_000
+        refute worker_pid == async.agent
 
-        if blocked?,
-          do: assert(micros > 1_000_000, "inline mode should serialize (#{micros}us)"),
-          else: assert(micros < 1_000_000, "async mode blocked for #{micros}us")
-      end
+        body = send_msg(async.url, "whoami", %{}, "tok-bob")
+        assert %{"subject" => "bob"} = artifact_data(body)
+        assert Task.yield(slow, 0) == nil
+
+        send(worker_pid, :release)
+        assert %{"released" => true} = artifact_data(Task.await(slow, 10_000))
+
+        # Inline mode: `slow` runs on the agent GenServer mailbox, so `whoami`
+        # queues behind it until `slow` is released.
+        slow_inline =
+          Task.async(fn -> send_msg(inline.url, "slow", %{"probe" => probe}, "tok-alice") end)
+
+        assert_receive {:slow_started, inline_pid}, 5_000
+        assert inline_pid == inline.agent
+
+        whoami_inline = Task.async(fn -> send_msg(inline.url, "whoami", %{}, "tok-bob") end)
+        await_mailbox_queued(inline.agent)
+        assert Task.yield(whoami_inline, 0) == nil
+
+        send(inline_pid, :release)
+        assert %{"released" => true} = artifact_data(Task.await(slow_inline, 10_000))
+        assert %{"subject" => "bob"} = artifact_data(Task.await(whoami_inline, 10_000))
+      end)
     end
 
     test "global in-flight cap refuses with -32000 server busy" do
       ctx = start_http!(TransportCourt.BusyAgent)
-      slow = Task.async(fn -> send_msg(ctx.url, "slow", %{"ms" => 1000}, "tok-alice") end)
-      # SLEEP-CLASS: POLL-STEP (audited AshA2A.TestSupport.Eventually.pause)
-      AshA2A.TestSupport.Eventually.pause(200)
 
-      assert %{"error" => %{"code" => -32000, "data" => %{"reason" => "server_busy"}}} =
-               send_msg(ctx.url, "whoami", %{}, "tok-bob")
+      with_probe(fn probe ->
+        slow = Task.async(fn -> send_msg(ctx.url, "slow", %{"probe" => probe}, "tok-alice") end)
+        assert_receive {:slow_started, worker_pid}, 5_000
 
-      Task.await(slow, 10_000)
-      assert %{"subject" => "bob"} = artifact_data(send_msg(ctx.url, "whoami", %{}, "tok-bob"))
+        assert %{"error" => %{"code" => -32000, "data" => %{"reason" => "server_busy"}}} =
+                 send_msg(ctx.url, "whoami", %{}, "tok-bob")
+
+        send(worker_pid, :release)
+        assert %{"released" => true} = artifact_data(Task.await(slow, 10_000))
+        assert %{"subject" => "bob"} = artifact_data(send_msg(ctx.url, "whoami", %{}, "tok-bob"))
+      end)
     end
 
     test "per-principal token bucket refuses the principal over its rate, not others" do
@@ -643,35 +719,30 @@ defmodule AshA2A.TransportCourtTest do
   describe "adversarial court: cancel, anonymous listing, redaction, issuers" do
     test "tasks/cancel on a running handler is refused (cancel_in_flight: :refuse); the task completes truthfully" do
       ctx = start_http!(TransportCourt.RefuseCancelAgent)
-      slow = Task.async(fn -> send_msg(ctx.url, "slow", %{"ms" => 1200}, "tok-alice") end)
 
-      task_id =
-        Enum.find_value(1..50, fn _ ->
-          # SLEEP-CLASS: REAL-INTERVAL (audited AshA2A.TestSupport.Eventually.pause)
-          AshA2A.TestSupport.Eventually.pause(20)
+      with_probe(fn probe ->
+        slow = Task.async(fn -> send_msg(ctx.url, "slow", %{"probe" => probe}, "tok-alice") end)
+        assert_receive {:slow_started, worker_pid}, 5_000
 
-          case rpc_json(ctx.url, "tasks/list", %{}, "tok-alice") do
-            %{"result" => %{"tasks" => [%{"id" => id} | _]}} -> id
-            _ -> nil
-          end
-        end)
+        task_id = await_first_task_id(ctx.url, "tok-alice")
+        assert is_binary(task_id)
 
-      assert is_binary(task_id)
+        not_cancelable = task_not_cancelable_info()
 
-      not_cancelable = task_not_cancelable_info()
+        assert %{"error" => %{"code" => -32002, "data" => [^not_cancelable]}} =
+                 rpc_json(ctx.url, "tasks/cancel", %{"id" => task_id}, "tok-alice")
 
-      assert %{"error" => %{"code" => -32002, "data" => [^not_cancelable]}} =
-               rpc_json(ctx.url, "tasks/cancel", %{"id" => task_id}, "tok-alice")
+        send(worker_pid, :release)
+        done = Task.await(slow, 10_000)
 
-      done = Task.await(slow, 10_000)
+        assert %{"result" => %{"task" => %{"status" => %{"state" => "TASK_STATE_COMPLETED"}}}} =
+                 done
 
-      assert %{"result" => %{"task" => %{"status" => %{"state" => "TASK_STATE_COMPLETED"}}}} =
-               done
+        assert %{"released" => true} = artifact_data(done)
 
-      assert %{"slept" => 1200} = artifact_data(done)
-
-      assert %{"result" => %{"status" => %{"state" => "TASK_STATE_COMPLETED"}}} =
-               rpc_json(ctx.url, "tasks/get", %{"id" => task_id}, "tok-alice")
+        assert %{"result" => %{"status" => %{"state" => "TASK_STATE_COMPLETED"}}} =
+                 rpc_json(ctx.url, "tasks/get", %{"id" => task_id}, "tok-alice")
+      end)
     end
 
     test "an anonymous caller cannot enumerate other anonymous callers' tasks" do

@@ -123,7 +123,7 @@ defmodule AshA2A.Protocol.V1CancellationConformanceTest do
     (a) cancel a COMPLETED task → `-32002 TaskNotCancelable` (terminal
         states are not cancelable);
     (b) cancel a WORKING task whose real handler is genuinely in flight
-        (a slow `Process.sleep` handler running in a real off-mailbox
+        (a slow receive-gated handler running in a real off-mailbox
         worker) → the repo's documented race-safety refusal
         (`AshA2A.Transport.Runtime.in_flight?/1` → `:not_cancelable`,
         `lib/ash_a2a/agent.ex:149-153`) → wire `-32002`;
@@ -152,7 +152,7 @@ defmodule AshA2A.Protocol.V1CancellationConformanceTest do
   * **In-flight cancel:** the spec says the server "will attempt to cancel
     the task, but success is not guaranteed". Reality (default): the worker
     is killed, the cancel and the pending send both answer CANCELED, and the
-    handler's post-sleep effect never commits (court b). The opt-in
+    handler's post-gate effect never commits (court b). The opt-in
     `execution: [cancel_in_flight: :refuse]` keeps the old `-32002` refusal
     (court b'). `:inline` mode and `adapter: :pplan` can only be cancelled
     after the run finished (terminal answer, court a).

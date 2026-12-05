@@ -1,8 +1,8 @@
 defmodule AshA2A.WorkerExitLog.Note do
   @moduledoc """
   Real ETS fixture resource: `:fast` answers at once (the worker exits right
-  after delivering its result), `:slow` sleeps long enough to be canceled
-  while it runs.
+  after delivering its result), `:slow` blocks on a `receive` gate so it can
+  be deterministically canceled while running.
   """
 
   use Ash.Resource,
@@ -16,9 +16,18 @@ defmodule AshA2A.WorkerExitLog.Note do
     end
 
     action :slow, :map do
-      run(fn _input, _context ->
-        # SLEEP-CLASS: SIMULATED-SLOW-HANDLER (canceled mid-flight)
-        Process.sleep(5_000)
+      argument(:probe, :string)
+
+      run(fn input, _context ->
+        with name when is_binary(name) <- input.arguments[:probe],
+             pid when is_pid(pid) <- Process.whereis(String.to_existing_atom(name)) do
+          send(pid, {:handler_started, self()})
+        end
+
+        receive do
+          :release -> :ok
+        end
+
         {:ok, %{done: true}}
       end)
     end
@@ -135,33 +144,50 @@ defmodule AshA2A.Transport.WorkerExitLogTest do
   defp do_await_drained(agent, deadline) do
     {:dictionary, dict} = Process.info(agent, :dictionary)
 
-    live =
-      for {_k, sup} <- dict, is_pid(sup), Process.alive?(sup), reduce: 0 do
+    children =
+      for {_k, sup} <- dict, is_pid(sup), Process.alive?(sup), reduce: [] do
         acc ->
           try do
-            acc + length(Task.Supervisor.children(sup))
+            acc ++ Task.Supervisor.children(sup)
           catch
             :exit, _ -> acc
           end
       end
 
-    cond do
-      live == 0 ->
+    case children do
+      [] ->
         :ok
 
-      System.monotonic_time(:millisecond) >= deadline ->
-        flunk("agent worker supervisor still has #{live} live children at the deadline")
+      pids ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          flunk("agent worker supervisor still has #{length(pids)} live children at the deadline")
+        end
 
-      true ->
-        # SLEEP-CLASS: POLL-STEP (deadline-bounded poll on supervisor children)
-        Process.sleep(5)
+        pids
+        |> Enum.map(&Process.monitor/1)
+        |> await_downs(deadline)
+
         do_await_drained(agent, deadline)
     end
   end
 
-  defp send_params(skill, extra \\ %{}) do
+  defp await_downs([], _deadline), do: :ok
+
+  defp await_downs([ref | rest], deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {:DOWN, ^ref, :process, _pid, _reason} ->
+        await_downs(rest, deadline)
+    after
+      remaining ->
+        flunk("agent worker supervisor child did not exit before the deadline")
+    end
+  end
+
+  defp send_params(skill, data \\ %{}, extra \\ %{}) do
     message =
-      [Part.Data.new(%{})]
+      [Part.Data.new(data)]
       |> Message.new_user()
       |> JSON.encode!()
       |> Map.put("metadata", %{"skill" => skill})
@@ -191,18 +217,33 @@ defmodule AshA2A.Transport.WorkerExitLogTest do
 
   test "canceling a task while its handler runs logs no worker_exit error",
        %{plug_opts: plug_opts, agent_name: agent_name} do
+    probe = :"worker_exit_probe_#{System.unique_integer([:positive])}"
+    Process.register(self(), probe)
+
+    on_exit(fn ->
+      if Process.whereis(probe) == self(), do: Process.unregister(probe)
+    end)
+
     log =
       capture_log(fn ->
         task =
           plug_opts
           |> rpc(
             "message/send",
-            send_params("slow", %{"configuration" => %{"returnImmediately" => true}})
+            send_params(
+              "slow",
+              %{"probe" => Atom.to_string(probe)},
+              %{"configuration" => %{"returnImmediately" => true}}
+            )
           )
           |> task_of()
 
+        assert_receive {:handler_started, worker}, 2_000
+        worker_ref = Process.monitor(worker)
+
         canceled = plug_opts |> rpc("tasks/cancel", %{"id" => task["id"]}) |> task_of()
         assert canceled["status"]["state"] == "TASK_STATE_CANCELED"
+        assert_receive {:DOWN, ^worker_ref, :process, ^worker, _}, 2_000
         await_workers_drained(agent_name)
       end)
 

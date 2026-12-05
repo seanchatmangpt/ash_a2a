@@ -4,16 +4,32 @@
 
 defmodule AshA2A.A2ATransport.ResubscribeTest.SlowStreamAgent do
   @moduledoc false
-  # Real AshA2A.Protocol.Agent GenServer whose handle_message/2 returns a slow lazy stream
-  # (5 parts, 60 ms apart) so a second subscriber can attach mid-stream.
+  # Real AshA2A.Protocol.Agent GenServer whose handle_message/2 returns a lazy stream
+  # of 5 parts. When `metadata["gate"]` names a registered test probe, the stream
+  # pauses via message handshake before part 1 and before part 3 so a second
+  # subscriber can attach deterministically mid-stream.
   use AshA2A.Protocol.Agent, name: "slow-stream", description: "streams five parts slowly"
 
   @impl AshA2A.Protocol.Agent
-  def handle_message(_message, _context) do
+  def handle_message(message, _context) do
+    gate_pid =
+      with name when is_binary(name) <- (message.metadata || %{})["gate"],
+           pid when is_pid(pid) <- Process.whereis(String.to_existing_atom(name)) do
+        pid
+      else
+        _ -> nil
+      end
+
     {:stream,
      Stream.map(1..5, fn i ->
-       # SLEEP-CLASS: SIMULATED-SLOW-HANDLER (stream fixture models real inter-part latency)
-       Process.sleep(60)
+       if is_pid(gate_pid) and i in [1, 3] do
+         send(gate_pid, {:stream_paused, i, self()})
+
+         receive do
+           :continue -> :ok
+         end
+       end
+
        AshA2A.Protocol.Part.Text.new("part #{i}")
      end)}
   end
@@ -106,19 +122,21 @@ defmodule AshA2A.A2ATransport.ResubscribeTest do
       "params" => params
     }
 
-  defp message do
-    {:ok, encoded} = AshA2A.Protocol.JSON.encode(AshA2A.Protocol.Message.new_user("go"))
+  defp message(metadata) do
+    {:ok, encoded} =
+      AshA2A.Protocol.JSON.encode(%{AshA2A.Protocol.Message.new_user("go") | metadata: metadata})
+
     encoded
   end
 
   # Opens message/stream in a separate process that forwards each raw chunk to
   # the test process; returns that process.
-  defp open_stream(url) do
+  defp open_stream(url, metadata \\ %{}) do
     parent = self()
 
     spawn(fn ->
       Req.post!(url,
-        json: envelope("message/stream", %{"message" => message()}),
+        json: envelope("message/stream", %{"message" => message(metadata)}),
         headers: auth_headers(),
         retry: false,
         receive_timeout: 10_000,
@@ -130,6 +148,43 @@ defmodule AshA2A.A2ATransport.ResubscribeTest do
 
       send(parent, {:stream_closed, self()})
     end)
+  end
+
+  defp with_gate(fun) do
+    gate = :"resubscribe_gate_#{System.unique_integer([:positive])}"
+    Process.register(self(), gate)
+
+    try do
+      fun.(Atom.to_string(gate))
+    after
+      if Process.whereis(gate) == self(), do: Process.unregister(gate)
+    end
+  end
+
+  defp subscriber_pids(transport, task_id) do
+    transport
+    |> AshA2A.A2ATransport.registry_name()
+    |> Registry.lookup(task_id)
+    |> MapSet.new(&elem(&1, 0))
+  end
+
+  defp await_new_subscriber(transport, task_id, before_pids, timeout_ms \\ 5_000) do
+    registry = AshA2A.A2ATransport.registry_name(transport)
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_await_new_subscriber(registry, task_id, before_pids, deadline)
+  end
+
+  defp do_await_new_subscriber(registry, task_id, before_pids, deadline) do
+    if Enum.any?(Registry.lookup(registry, task_id), fn {pid, _} -> pid not in before_pids end) do
+      :ok
+    else
+      if System.monotonic_time(:millisecond) >= deadline do
+        flunk("new subscriber did not register for #{task_id} before deadline")
+      end
+
+      :erlang.yield()
+      do_await_new_subscriber(registry, task_id, before_pids, deadline)
+    end
   end
 
   defp frames(body) do
@@ -209,51 +264,82 @@ defmodule AshA2A.A2ATransport.ResubscribeTest do
   defp state(%{"statusUpdate" => %{"status" => %{"state" => s}}}),
     do: s |> String.downcase() |> String.replace_prefix("task_state_", "")
 
-  test "a second subscriber attached mid-stream sees the same tail and final state", %{url: url} do
-    a = open_stream(url)
-    task_id = await_task_id(a)
+  test "a second subscriber attached mid-stream sees the same tail and final state", %{
+    url: url,
+    transport: transport
+  } do
+    with_gate(fn gate ->
+      a = open_stream(url, %{"gate" => gate})
+      assert_receive {:stream_paused, 1, worker}, 5_000
+      task_id = await_task_id(a)
 
-    resub = resubscribe(url, task_id)
-    a_results = a |> collect() |> frames()
+      send(worker, :continue)
+      assert_receive {:stream_paused, 3, ^worker}, 5_000
 
-    assert resub.status == 200
-    assert hd(Req.Response.get_header(resub, "content-type")) =~ "text/event-stream"
-    b_results = frames(resub.body)
+      before_pids = subscriber_pids(transport, task_id)
+      resub_task = Task.async(fn -> resubscribe(url, task_id) end)
+      await_new_subscriber(transport, task_id, before_pids)
+      send(worker, :continue)
 
-    # first resubscribe frame is the task snapshot (StreamResponse {"task": ...})
-    assert %{"task" => %{"id" => ^task_id, "status" => _}} = hd(b_results)
+      resub = Task.await(resub_task, 10_000)
+      a_results = a |> collect() |> frames()
 
-    # v1.0: no frame carries a "final" boolean — finality is the terminal state.
-    for frame <- a_results ++ b_results do
-      case unwrap(frame) do
-        {:status, event} -> refute Map.has_key?(event, "final")
-        {:task, _task} -> :ok
-        {:artifact, event} -> refute Map.has_key?(event, "final")
+      assert resub.status == 200
+      assert hd(Req.Response.get_header(resub, "content-type")) =~ "text/event-stream"
+      b_results = frames(resub.body)
+
+      # first resubscribe frame is the task snapshot (StreamResponse {"task": ...})
+      assert %{"task" => %{"id" => ^task_id, "status" => _}} = hd(b_results)
+
+      # v1.0: no frame carries a "final" boolean — finality is the terminal state.
+      for frame <- a_results ++ b_results do
+        case unwrap(frame) do
+          {:status, event} -> refute Map.has_key?(event, "final")
+          {:task, _task} -> :ok
+          {:artifact, event} -> refute Map.has_key?(event, "final")
+        end
       end
-    end
 
-    # backlog replay + live: the resubscriber sees every part, in order
-    assert artifact_texts(a_results) == for(i <- 1..5, do: "part #{i}")
-    assert artifact_texts(b_results) == artifact_texts(a_results)
-    assert state(final(a_results)) == "completed"
-    assert final(b_results) == final(a_results)
+      # backlog replay + live: the resubscriber sees every part, in order
+      assert artifact_texts(a_results) == for(i <- 1..5, do: "part #{i}")
+      assert artifact_texts(b_results) == artifact_texts(a_results)
+      assert state(final(a_results)) == "completed"
+      assert final(b_results) == final(a_results)
+    end)
   end
 
   test "the originating client disconnecting does not truncate the task", %{
     url: url,
-    agent: agent
+    agent: agent,
+    transport: transport
   } do
-    a = open_stream(url)
-    task_id = await_task_id(a)
-    Process.exit(a, :kill)
+    with_gate(fn gate ->
+      a = open_stream(url, %{"gate" => gate})
+      assert_receive {:stream_paused, 1, worker}, 5_000
+      task_id = await_task_id(a)
 
-    b_results = url |> resubscribe(task_id) |> Map.fetch!(:body) |> frames()
+      send(worker, :continue)
+      assert_receive {:stream_paused, 3, ^worker}, 5_000
 
-    assert artifact_texts(b_results) == for(i <- 1..5, do: "part #{i}")
-    assert state(final(b_results)) == "completed"
+      before_pids = subscriber_pids(transport, task_id)
+      a_server_refs = Enum.map(before_pids, &Process.monitor/1)
+      a_ref = Process.monitor(a)
+      Process.exit(a, :kill)
+      assert_receive {:DOWN, ^a_ref, :process, ^a, :killed}, 2_000
 
-    assert {:ok, %AshA2A.Protocol.Task{status: %{state: :completed}}} =
-             GenServer.call(agent, {:get_task, task_id})
+      resub_task = Task.async(fn -> resubscribe(url, task_id) end)
+      await_new_subscriber(transport, task_id, before_pids)
+      send(worker, :continue)
+
+      b_results = resub_task |> Task.await(10_000) |> Map.fetch!(:body) |> frames()
+      for ref <- a_server_refs, do: assert_receive({:DOWN, ^ref, :process, _, _}, 2_000)
+
+      assert artifact_texts(b_results) == for(i <- 1..5, do: "part #{i}")
+      assert state(final(b_results)) == "completed"
+
+      assert {:ok, %AshA2A.Protocol.Task{status: %{state: :completed}}} =
+               GenServer.call(agent, {:get_task, task_id})
+    end)
   end
 
   test "Last-Event-ID skips already-seen events", %{url: url} do

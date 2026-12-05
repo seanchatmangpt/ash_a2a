@@ -4,16 +4,32 @@
 
 defmodule AshA2A.Protocol.StreamOrderingTest.SlowStreamAgent do
   @moduledoc false
-  # Real agent whose handle_message/2 returns a slow lazy stream (5 parts,
-  # 40 ms apart) so concurrent subscribers can attach mid-stream.
+  # Real agent whose handle_message/2 returns a lazy stream of 5 parts. When
+  # `metadata["gate"]` names a registered test probe, the stream pauses via
+  # message handshake before part 1 and before part 3 so concurrent subscribers
+  # can attach deterministically mid-stream.
   use AshA2A.Protocol.Agent, name: "slow-ordering", description: "streams five parts slowly"
 
   @impl AshA2A.Protocol.Agent
-  def handle_message(_message, _context) do
+  def handle_message(message, _context) do
+    gate_pid =
+      with name when is_binary(name) <- (message.metadata || %{})["gate"],
+           pid when is_pid(pid) <- Process.whereis(String.to_existing_atom(name)) do
+        pid
+      else
+        _ -> nil
+      end
+
     {:stream,
      Stream.map(1..5, fn i ->
-       # SLEEP-CLASS: SIMULATED-SLOW-HANDLER (stream fixture models real inter-part latency)
-       Process.sleep(40)
+       if is_pid(gate_pid) and i in [1, 3] do
+         send(gate_pid, {:stream_paused, i, self()})
+
+         receive do
+           :continue -> :ok
+         end
+       end
+
        AshA2A.Protocol.Part.Text.new("part #{i}")
      end)}
   end
@@ -64,9 +80,48 @@ defmodule AshA2A.Protocol.StreamOrderingTest do
       "params" => params
     }
 
-  defp message do
-    {:ok, encoded} = AshA2A.Protocol.JSON.encode(AshA2A.Protocol.Message.new_user("go"))
+  defp message(metadata \\ %{}) do
+    {:ok, encoded} =
+      AshA2A.Protocol.JSON.encode(%{AshA2A.Protocol.Message.new_user("go") | metadata: metadata})
+
     encoded
+  end
+
+  defp with_gate(fun) do
+    gate = :"stream_ordering_gate_#{System.unique_integer([:positive])}"
+    Process.register(self(), gate)
+
+    try do
+      fun.(Atom.to_string(gate))
+    after
+      if Process.whereis(gate) == self(), do: Process.unregister(gate)
+    end
+  end
+
+  defp subscriber_pids(transport, task_id) do
+    transport
+    |> AshA2A.A2ATransport.registry_name()
+    |> Registry.lookup(task_id)
+    |> MapSet.new(&elem(&1, 0))
+  end
+
+  defp await_new_subscriber(transport, task_id, before_pids, timeout_ms \\ 5_000) do
+    registry = AshA2A.A2ATransport.registry_name(transport)
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    do_await_new_subscriber(registry, task_id, before_pids, deadline)
+  end
+
+  defp do_await_new_subscriber(registry, task_id, before_pids, deadline) do
+    if Enum.any?(Registry.lookup(registry, task_id), fn {pid, _} -> pid not in before_pids end) do
+      :ok
+    else
+      if System.monotonic_time(:millisecond) >= deadline do
+        flunk("new subscriber did not register for #{task_id} before deadline")
+      end
+
+      :erlang.yield()
+      do_await_new_subscriber(registry, task_id, before_pids, deadline)
+    end
   end
 
   # Opens a streaming request in a separate process; each raw chunk is
@@ -165,42 +220,69 @@ defmodule AshA2A.Protocol.StreamOrderingTest do
   end
 
   test "STREAM-ORDER-002/003: two concurrent subscribers receive the same events in the same order",
-       %{url: url} do
-    a = open_stream(url, "message/stream", %{"message" => message()})
-    task_id = await_task_id(a)
+       %{url: url, transport: transport} do
+    with_gate(fn gate ->
+      a = open_stream(url, "message/stream", %{"message" => message(%{"gate" => gate})})
+      assert_receive {:stream_paused, 1, worker}, 5_000
+      task_id = await_task_id(a)
 
-    # B attaches mid-stream through tasks/resubscribe: backlog replay + live.
-    b = open_stream(url, "tasks/resubscribe", %{"id" => task_id})
+      send(worker, :continue)
+      assert_receive {:stream_paused, 3, ^worker}, 5_000
 
-    a_results = drain(a)
-    b_results = drain(b)
+      # B attaches mid-stream through tasks/resubscribe: backlog replay + live.
+      before_pids = subscriber_pids(transport, task_id)
+      b = open_stream(url, "tasks/resubscribe", %{"id" => task_id})
+      await_new_subscriber(transport, task_id, before_pids)
+      send(worker, :continue)
 
-    a_artifacts = artifact_texts(a_results)
-    b_artifacts = artifact_texts(b_results)
+      a_results = drain(a)
+      b_results = drain(b)
 
-    assert a_artifacts == for(i <- 1..5, do: "part #{i}")
-    assert b_artifacts == a_artifacts
+      a_artifacts = artifact_texts(a_results)
+      b_artifacts = artifact_texts(b_results)
 
-    # Same events, same order: identical seq tokens across subscribers. The
-    # resubscriber's opening snapshot carries the synthetic seq "0" (it
-    # replaces the logged snapshot event), and A consumed its seq-1 snapshot
-    # in await_task_id/1, so both lists cover seqs 2..7.
-    assert seqs(b_results) -- ["0"] == seqs(a_results)
-    assert state(final(a_results)) == "completed"
-    assert final(b_results) == final(a_results)
+      assert a_artifacts == for(i <- 1..5, do: "part #{i}")
+      assert b_artifacts == a_artifacts
+
+      # Same events, same order: identical seq tokens across subscribers. The
+      # resubscriber's opening snapshot carries the synthetic seq "0" (it
+      # replaces the logged snapshot event), and A consumed its seq-1 snapshot
+      # in await_task_id/1, so both lists cover seqs 2..7.
+      assert seqs(b_results) -- ["0"] == seqs(a_results)
+      assert state(final(a_results)) == "completed"
+      assert final(b_results) == final(a_results)
+    end)
   end
 
-  test "STREAM-ORDER-004: closing one stream does not affect the other", %{url: url} do
-    a = open_stream(url, "message/stream", %{"message" => message()})
-    task_id = await_task_id(a)
-    b = open_stream(url, "tasks/resubscribe", %{"id" => task_id})
+  test "STREAM-ORDER-004: closing one stream does not affect the other", %{
+    url: url,
+    transport: transport
+  } do
+    with_gate(fn gate ->
+      a = open_stream(url, "message/stream", %{"message" => message(%{"gate" => gate})})
+      assert_receive {:stream_paused, 1, worker}, 5_000
+      task_id = await_task_id(a)
 
-    # Kill A's connection mid-stream; B must still run to completion.
-    Process.exit(a, :kill)
-    b_results = drain(b)
+      send(worker, :continue)
+      assert_receive {:stream_paused, 3, ^worker}, 5_000
 
-    assert artifact_texts(b_results) == for(i <- 1..5, do: "part #{i}")
-    assert state(final(b_results)) == "completed"
+      before_pids = subscriber_pids(transport, task_id)
+      a_server_refs = Enum.map(before_pids, &Process.monitor/1)
+      b = open_stream(url, "tasks/resubscribe", %{"id" => task_id})
+      await_new_subscriber(transport, task_id, before_pids)
+
+      # Kill A's connection mid-stream; B must still run to completion.
+      a_ref = Process.monitor(a)
+      Process.exit(a, :kill)
+      assert_receive {:DOWN, ^a_ref, :process, ^a, :killed}, 2_000
+      send(worker, :continue)
+
+      b_results = drain(b)
+      for ref <- a_server_refs, do: assert_receive({:DOWN, ^ref, :process, _, _}, 2_000)
+
+      assert artifact_texts(b_results) == for(i <- 1..5, do: "part #{i}")
+      assert state(final(b_results)) == "completed"
+    end)
   end
 
   test "STREAM-SUB-002: the stream terminates at the terminal state", %{url: url} do
