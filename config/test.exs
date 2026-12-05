@@ -63,6 +63,8 @@ config :ash_a2a, AshA2A.Test.Repo,
 # The broker process itself is started in `test/test_helper.exs`; tests issue
 # their own real grants into it via
 # `AshA2A.Test.AuthorityGrantCase.grant!/1`.
+config :ash_a2a, c2_allow_test_plug: true
+
 config :ash_a2a, :authority_policy, :broker
 config :ash_a2a, :authority_broker, AshA2A.Authority.Broker.InMemory
 
@@ -71,6 +73,14 @@ config :ash_a2a, :authority_broker, AshA2A.Authority.Broker.InMemory
 # transport court passes `require_authenticated_caller: true` explicitly per
 # case, so fail-closed behavior stays witnessed there.
 config :ash_a2a, :require_authenticated_caller, false
+
+# Test-only: anonymous callers are denied, matching the library default.
+# Suites that drive a transport authenticate explicitly (a real
+# AshA2A.Protocol.Plug.Auth pass or put_identity/2); a suite that needs
+# anonymous callers must pass `allow_anonymous: true` as a per-plug option.
+# The default-false path is proven by
+# test/ash_a2a/transport/allow_anonymous_court_test.exs.
+config :ash_a2a, :allow_anonymous, false
 
 # CR2 (v26.10.2): `:chicago_topology_root` has no library default anymore —
 # unset refuses `:chicago_topology_root_unset`. The suite pins the checkout

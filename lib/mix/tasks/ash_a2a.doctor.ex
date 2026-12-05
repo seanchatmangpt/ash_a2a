@@ -28,8 +28,8 @@ defmodule Mix.Tasks.AshA2a.Doctor do
 
   @impl Mix.Task
   def run(args) do
-    {opts, _, _} =
-      OptionParser.parse(args, strict: [strict: :boolean, json: :boolean, domain: :keep])
+    {opts, _} =
+      OptionParser.parse!(args, strict: [strict: :boolean, json: :boolean, domain: :keep])
 
     Mix.Task.run("app.config")
 

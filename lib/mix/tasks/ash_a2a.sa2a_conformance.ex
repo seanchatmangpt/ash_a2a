@@ -68,13 +68,12 @@ defmodule Mix.Tasks.AshA2a.Sa2aConformance do
       {:error, %{"profile" => _} = receipt} ->
         emit(receipt, opts[:out], quiet?)
         unless quiet?, do: summarise(receipt, "FAIL")
-        exit({:shutdown, 1})
+        Mix.raise("SA2A conformance failed")
 
       {:error, reason} ->
         # The run never started: identical runtimes, an unavailable runtime,
         # or a missing/empty corpus. Not a skip -- a failure.
-        IO.puts(:stderr, "SA2A conformance could not run: #{inspect(reason, pretty: true)}")
-        exit({:shutdown, 1})
+        Mix.raise("SA2A conformance could not run: #{inspect(reason, pretty: true)}")
     end
   end
 
@@ -84,14 +83,14 @@ defmodule Mix.Tasks.AshA2a.Sa2aConformance do
     if quiet? do
       IO.puts(json)
     else
-      IO.puts("")
-      IO.puts(json)
-      IO.puts("")
+      Mix.shell().info("")
+      Mix.shell().info(json)
+      Mix.shell().info("")
     end
 
     if out_path do
       File.write!(out_path, json)
-      unless quiet?, do: IO.puts("receipt written to #{out_path}")
+      unless quiet?, do: Mix.shell().info("receipt written to #{out_path}")
     end
   end
 
@@ -99,17 +98,17 @@ defmodule Mix.Tasks.AshA2a.Sa2aConformance do
     a = receipt["runtime_a"]
     b = receipt["runtime_b"]
 
-    IO.puts("SA2A conformance court -- #{receipt["profile"]}")
-    IO.puts("  graphlaw_version : #{receipt["graphlaw_version"]}")
+    Mix.shell().info("SA2A conformance court -- #{receipt["profile"]}")
+    Mix.shell().info("  graphlaw_version : #{receipt["graphlaw_version"]}")
 
-    IO.puts(
+    Mix.shell().info(
       "  wasm_digest      : #{receipt["wasm_digest"]} (#{receipt["wasm_digest_algorithm"]})"
     )
 
-    IO.puts("  corpus           : #{receipt["corpus"]["vector_count"]} vectors")
-    IO.puts("  runtime_a        : #{a["host"]} / #{a["engine"]}")
-    IO.puts("  runtime_b        : #{b["host"]} / #{b["engine"]}")
-    IO.puts("")
+    Mix.shell().info("  corpus           : #{receipt["corpus"]["vector_count"]} vectors")
+    Mix.shell().info("  runtime_a        : #{a["host"]} / #{a["engine"]}")
+    Mix.shell().info("  runtime_b        : #{b["host"]} / #{b["engine"]}")
+    Mix.shell().info("")
 
     Enum.each(Conformance.assertion_names(), fn name ->
       assertion = receipt["assertions"][Atom.to_string(name)]
@@ -121,17 +120,17 @@ defmodule Mix.Tasks.AshA2a.Sa2aConformance do
           true -> "false"
         end
 
-      IO.puts("  #{String.pad_trailing(Atom.to_string(name), 22)} #{status}")
+      Mix.shell().info("  #{String.pad_trailing(Atom.to_string(name), 22)} #{status}")
 
-      if assertion["detail"], do: IO.puts("    #{assertion["detail"]}")
+      if assertion["detail"], do: Mix.shell().info("    #{assertion["detail"]}")
 
       Enum.each(assertion["divergences"], fn divergence ->
-        IO.puts("    #{inspect(divergence)}")
+        Mix.shell().info("    #{inspect(divergence)}")
       end)
     end)
 
-    IO.puts("")
-    IO.puts("  result           : #{verdict}")
+    Mix.shell().info("")
+    Mix.shell().info("  result           : #{verdict}")
   end
 
   defp put_if(opts, nil, _key), do: opts

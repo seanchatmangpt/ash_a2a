@@ -5,7 +5,7 @@
 defmodule AshA2A.MixProject do
   use Mix.Project
 
-  @version "26.11.17"
+  @version "26.12.1"
 
   # Whole-suite line-coverage floor, enforced by `mix test.all --cover`.
   @coverage_threshold 75
@@ -13,6 +13,7 @@ defmodule AshA2A.MixProject do
   def cli do
     [
       preferred_envs: [
+        "test.v1_1": :test,
         "test.all": :test,
         "test.serial": :test,
         "test.live": :test,
@@ -59,7 +60,9 @@ defmodule AshA2A.MixProject do
       # The tier tags are excluded too: files tagged only `:serial_shard` /
       # `:serial_solo` carry no `:serial` tag, so excluding `:serial` alone let
       # them run in the default tier and again in their own lane.
-      test: "test --exclude serial --exclude serial_shard --exclude serial_solo",
+      test: "test --exclude serial --exclude serial_shard --exclude serial_solo --exclude slow",
+      "test.v1_1":
+        "test test/ash_a2a_v1_1_proto_corpus_test.exs test/protocol_codec_v1_1_test.exs test/card_dsl_v1_1_fields_test.exs test/dsl_verifiers_v1_1_test.exs test/task_generation_lifecycle_test.exs test/sse_generation_frames_test.exs test/generation_plug_wiring_test.exs test/generation_gating_courts_test.exs test/http_json_generation_stream_test.exs test/http_json_live_session_test.exs test/live_session_streaming_test.exs test/grpc_live_session_test.exs test/client_live_transport_test.exs test/push_config_protocol_version_test.exs test/ash_a2a_byte_server_conformance_test.exs --include serial --include serial_shard --include serial_solo",
       "test.all":
         "test --include serial --exclude graphlaw --exclude graphlaw_engine --exclude sibling_repos",
       "test.serial": "test --only serial --only serial_shard --only serial_solo",
@@ -189,9 +192,6 @@ defmodule AshA2A.MixProject do
             "docs/reference/agent-card-honesty.md",
             "docs/reference/event-journal.md",
             "docs/reference/environment-setup.md",
-            "docs/reference/fuzz-findings-v26.11.15.md",
-            "docs/reference/security-review-v26.11.15.md",
-            "docs/reference/release-readiness-v26.11.15.md",
             # Explanation
             "docs/explanation/architecture.md",
             "docs/explanation/message-lifecycle.md",
@@ -312,8 +312,45 @@ defmodule AshA2A.MixProject do
         do: "native/#{crate}/#{file}"
   end
 
-  defp elixirc_paths(:test), do: ["lib", "sa2a_crypto/lib", "test/support", "test/conference_sim"]
-  defp elixirc_paths(_), do: ["lib", "sa2a_crypto/lib"]
+  defp fmam_popcorn?, do: System.get_env("FMAM_POPCORN") == "1"
+
+  defp elixirc_paths(env) do
+    cond do
+      fmam_popcorn?() ->
+        [
+          "lib/ash_a2a/task_lifecycle.ex",
+          "lib/ash_a2a/consequence_class.ex",
+          "lib/ash_a2a/protocol/task.ex",
+          "lib/ash_a2a/protocol/task/status.ex",
+          "lib/ash_a2a/protocol/task/delta.ex",
+          "lib/ash_a2a/protocol/task/filter.ex",
+          "lib/ash_a2a/protocol/task/generation.ex",
+          "lib/ash_a2a/protocol/event.ex",
+          "lib/ash_a2a/protocol/push_notification_config.ex",
+          "lib/ash_a2a/protocol/message.ex",
+          "lib/ash_a2a/protocol/part.ex",
+          "lib/ash_a2a/protocol/file_content.ex",
+          "lib/ash_a2a/protocol/artifact.ex",
+          "lib/ash_a2a/protocol/id.ex",
+          "lib/ash_a2a/protocol/version.ex",
+          "lib/ash_a2a/protocol/agent_extension.ex",
+          "lib/ash_a2a/protocol/timeline_entry.ex",
+          "lib/ash_a2a/protocol/event_journal.ex",
+          "lib/ash_a2a/protocol/task_store.ex",
+          "lib/ash_a2a/protocol/task_store/ets.ex",
+          "lib/ash_a2a/task_store/event_journal_ets.ex",
+          "lib/ash_a2a/authority/source.ex",
+          "lib/ash_a2a/authority/source/deny_all.ex",
+          "lib/ash_a2a/authority/source/allow_all.ex"
+        ]
+
+      env == :test ->
+        ["lib", "sa2a_crypto/lib", "test/support", "test/conference_sim"]
+
+      true ->
+        ["lib", "sa2a_crypto/lib"]
+    end
+  end
 
   # Unset => nil => Mix default ("test"); set => comma-separated scoped oracle.
   defp muzak_test_paths do
@@ -325,10 +362,14 @@ defmodule AshA2A.MixProject do
   end
 
   def application do
-    [
-      extra_applications: [:logger, :crypto],
-      mod: {AshA2A.Application, []}
-    ]
+    if fmam_popcorn?() do
+      [extra_applications: [:logger, :crypto]]
+    else
+      [
+        extra_applications: [:logger, :crypto],
+        mod: {AshA2A.Application, []}
+      ]
+    end
   end
 
   # Sibling-checkout override for cross-repo development: with
@@ -336,28 +377,61 @@ defmodule AshA2A.MixProject do
   # ../ash_graphlaw and ../ash_pplan instead of Hex. Versions are unchanged.
   defp local_deps?, do: System.get_env("ASH_A2A_LOCAL_DEPS") == "1"
 
+  # Publish order: graphlaw_ex -> ash_r2rml -> ash_a2a.
   defp ash_graphlaw_dep do
     if local_deps?(),
+      # SWAP_TO_HEX_ON_RELEASE
       do: {:ash_graphlaw, path: "../ash_graphlaw"},
       else: {:ash_graphlaw, "~> 26.10"}
   end
 
   defp ash_pplan_dep do
     if local_deps?(),
-      do: {:ash_pplan, path: "../ash_pplan", only: :test},
-      else: {:ash_pplan, "~> 26.11", only: :test}
+      # SWAP_TO_HEX_ON_RELEASE
+      do: {:ash_pplan, path: "../ash_pplan", optional: true},
+      else: {:ash_pplan, "~> 26.11", optional: true}
+  end
+
+  # Optional (see the deps/0 note: lib/ reaches AshR2RML only through
+  # Code.ensure_loaded?/1). Path form only under ASH_A2A_LOCAL_DEPS=1.
+  defp ash_r2rml_dep do
+    if local_deps?(),
+      # SWAP_TO_HEX_ON_RELEASE: path form only under ASH_A2A_LOCAL_DEPS=1 (ash_r2rml 26.11.x
+      # unreleased); override: true lets the sibling path win over Hex requirers. Drop override
+      # with the path.
+      do: {:ash_r2rml, path: "../ash_r2rml", optional: true, override: true},
+      else: {:ash_r2rml, "~> 26.11", optional: true}
   end
 
   defp pm4exunit_dep do
     if local_deps?(),
+      # SWAP_TO_HEX_ON_RELEASE: path form only under ASH_A2A_LOCAL_DEPS=1
       do: {:pm4exunit, path: "../pm4exunit", only: :test},
       else: {:pm4exunit, "~> 26.11", only: :test}
   end
 
   defp deps do
+    if fmam_popcorn?() do
+      [
+        {:ash, "~> 3.0 and >= 3.38.0"},
+        {:db_connection, "~> 2.0 and >= 2.10.3"},
+        {:ash_state_machine, "~> 0.2"},
+        {:jason, "~> 1.4"},
+        {:telemetry, "~> 1.0"},
+        {:spark, "~> 2.2"},
+        {:reactor, "~> 1.0"},
+        {:stream_data, "~> 1.0"}
+      ]
+    else
+      full_deps()
+    end
+  end
+
+  defp full_deps do
     [
       # >= 3.33.11: EEF-CVE-2026-93477 (private action args settable via bulk update/destroy)
-      {:ash, "~> 3.33 and >= 3.33.11"},
+      {:ash, "~> 3.0 and >= 3.38.0"},
+      {:db_connection, "~> 2.0 and >= 2.10.3"},
       {:igniter, "~> 0.6"},
       # Dev only: its transitive Rustler/RocksDB NIF needs a Rust toolchain
       # and libclang, and nothing in lib/ or test/ references it.
@@ -382,9 +456,13 @@ defmodule AshA2A.MixProject do
       # Mutation testing (`mix muzak.sec`); needs :test because its oracle is
       # the ExUnit suite. Compatibility shims live in `.muzak.exs`.
       {:muzak, "~> 1.1", only: :test, runtime: false},
-      {:opentelemetry_api, "~> 1.4", only: :test},
+      {:opentelemetry_api, "~> 1.4", only: [:dev, :test]},
       {:req_llm, "~> 1.18", optional: true},
-      {:ash_r2rml, "~> 26.8"},
+      # Optional: lib/ only reaches AshR2RML through Code.ensure_loaded?/1
+      # (AshA2A.SemanticProjection, AshA2A.CallbackRegistry). A required dep
+      # pulled :sparql, :json_ld and :sparql_client into every consumer's prod
+      # closure, against the rule stated at `{:rdf, ...}` below.
+      ash_r2rml_dep(),
       # Required in the prod closure by :phoenix, :ash_json_api and
       # :open_api_spex, so it cannot be `only: :test`.
       {:plug, "~> 1.16"},
@@ -426,7 +504,7 @@ defmodule AshA2A.MixProject do
       # In-BEAM Wasmtime host for the vendored priv/graphlaw wasm
       # (AshA2A.GraphLaw.WasmexHost, AshA2A.GraphLaw.WasmexSession). Uses a
       # precompiled NIF, so no Rust toolchain is needed at build time.
-      {:wasmex, "~> 0.15.1"},
+      {:wasmex, ">= 0.15.1 and < 0.19.0", override: true},
       # gRPC binding: :protobuf runs the generated lib/ash_a2a/transport/grpc/pb
       # modules (from priv/proto/a2a.proto); :grpc_server is the server runtime;
       # :grpc supplies the client stub used by the generated service module.

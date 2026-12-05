@@ -41,7 +41,7 @@ if Code.ensure_loaded?(Igniter) do
 
         mix ash_a2a.install --with-pplan
 
-    Also adds `{:ash_pplan, "~> 26.10"}` to the project's dependencies (the
+    Also adds `{:ash_pplan, "~> 26.11"}` to the project's dependencies (the
     same constraint ash_a2a itself pins for integration testing) and prints
     the `AshA2A.Providers.PPlan` provider config snippet in the post-install
     notice. `AshA2A.Providers.PPlan` is referenced by name only; the
@@ -65,8 +65,8 @@ if Code.ensure_loaded?(Igniter) do
 
     ## Router forward
 
-    The post-install notice always carries the exact router snippet
-    (`forward "/a2a", AshA2A.Protocol.Plug, agent: MyApp.Agent`).
+    The post-install notice always carries the auth-wrapped router snippet
+    (`AshA2A.Protocol.Plug.Auth` + `AshA2A.Transport.Plug`).
     When a Phoenix router is detectable, the notice names it; the snippet
     is disclosed as a manual step either way (the same honest fallback
     shape as the no-target notice -- router-body injection has no safe,
@@ -306,11 +306,11 @@ if Code.ensure_loaded?(Igniter) do
     end
 
     # `--with-pplan` adds the plan-provider dependency, mirroring ash_a2a's own
-    # test-only pin (mix.exs: `{:ash_pplan, "~> 26.10", only: :test}`; ash_pplan
-    # is at 26.10.3). Consumer projects get it as a real dependency (no `only:`,
-    # since the AshA2A.Providers.PPlan provider is runtime, not test-only).
+    # test-only pin (mix.exs: `{:ash_pplan, "~> 26.11", only: :test}`).
+    # Consumer projects get it as a real dependency (no `only:`, since the
+    # AshA2A.Providers.PPlan provider is runtime, not test-only).
     defp maybe_add_pplan_dep(igniter, true) do
-      Igniter.Project.Deps.add_dep(igniter, {:ash_pplan, "~> 26.10"})
+      Igniter.Project.Deps.add_dep(igniter, {:ash_pplan, "~> 26.11"})
     end
 
     defp maybe_add_pplan_dep(igniter, _with_pplan?), do: igniter
@@ -385,9 +385,17 @@ if Code.ensure_loaded?(Igniter) do
     defp router_section([]) do
       """
 
-      No Phoenix router was detected. To serve A2A over HTTP, add to your router:
+      No Phoenix router was detected. To serve A2A over HTTP, wire authentication
+      (`AshA2A.Protocol.Plug.Auth`) in front of `AshA2A.Transport.Plug` in your router:
 
-          forward "/a2a", AshA2A.Protocol.Plug, agent: MyApp.Agent
+          pipeline :a2a_auth do
+            plug AshA2A.Protocol.Plug.Auth, authenticator: MyApp.A2AAuthenticator
+          end
+
+          scope "/a2a" do
+            pipe_through :a2a_auth
+            forward "/", AshA2A.Transport.Plug, domains: [MyApp.Domain]
+          end
       """
     end
 
@@ -396,9 +404,17 @@ if Code.ensure_loaded?(Igniter) do
 
       """
 
-      Phoenix router detected: #{inspect(router)}. To serve A2A over HTTP, add to it:
+      Phoenix router detected: #{inspect(router)}. To serve A2A over HTTP, wire
+      authentication (`AshA2A.Protocol.Plug.Auth`) in front of `AshA2A.Transport.Plug`:
 
-          forward "/a2a", AshA2A.Protocol.Plug, agent: MyApp.Agent
+          pipeline :a2a_auth do
+            plug AshA2A.Protocol.Plug.Auth, authenticator: MyApp.A2AAuthenticator
+          end
+
+          scope "/a2a" do
+            pipe_through :a2a_auth
+            forward "/", AshA2A.Transport.Plug, domains: [MyApp.Domain]
+          end
       """
     end
 
@@ -407,7 +423,7 @@ if Code.ensure_loaded?(Igniter) do
     defp pplan_section(true) do
       """
 
-      `ash_pplan` was added to your dependencies (`{:ash_pplan, "~> 26.10"}`).
+      `ash_pplan` was added to your dependencies (`{:ash_pplan, "~> 26.11"}`).
       To enable the plan-provider integration, configure the provider by name:
 
           # config/config.exs
@@ -473,38 +489,12 @@ if Code.ensure_loaded?(Igniter) do
     end
 
     # Detects an existing `extensions:` option on the target module's `use
-    # Ash.Resource` / `use Ash.Domain` call and merges `AshA2A` into it rather
-    # than inserting a second, separate `extensions:` option. `AshA2A` is the
-    # one extension module for both target kinds -- there is no separate
-    # `AshA2A.Domain` module (see `AshA2A.Dsl`'s moduledoc and
-    # `test/support/fixture.ex`'s `use Ash.Domain, extensions: [AshA2A]`, the
-    # only real domain-extension usage in this repo) -- so searching for either
-    # `Ash.Resource` or `Ash.Domain`'s `use` clause covers both targets without
-    # needing to branch on the `--type` option here.
+    # Ash.Resource` / `use Ash.Domain` call and merges the appropriate extension
+    # into it (`AshA2A.Domain` for `--type domain`, `AshA2A` for resources)
+    # rather than inserting a second, separate `extensions:` option.
     #
-    # Delegates to `Spark.Igniter.add_extension/5` (`igniter`, target module,
-    # use-clause type(s), option key, extension module) instead of hand-composing
-    # `Igniter.Code.Keyword.keyword_has_path?/2` +
-    # `Igniter.Code.Keyword.get_key/2` + `Igniter.Code.List.append_new_to_list/3`
-    # directly: `Spark.Igniter.add_extension/5` already *is* that detect-and-merge
-    # composition (real, already-vendored via this project's `:ash`/`:spark`
-    # deps, and used for the identical job by every other Ash extension
-    # installer in this dependency tree -- `ash_r2rml.install.ex`, the sibling
-    # installer this file's header already cites as its model, `ash.extend.ex`,
-    # `ash_ai.gen.chat.ex`, and `ash_json_api`'s resource/domain wiring all call
-    # it this same way). It merges idempotently
-    # (`Igniter.Code.List.prepend_new_to_list/3`, deduped by AST equality) when
-    # `extensions:` is already present, adds a fresh `extensions: [AshA2A]`
-    # option when the `use` call has other options but no `extensions:` key yet,
-    # and appends `extensions: [AshA2A]` as the call's second argument when the
-    # `use` call has no options at all -- covering the "no prior `extensions:`"
-    # case without a separate fallback branch here.
-    # `--type domain` injects `AshA2A.Domain` (the domain-target extension,
-    # being built in parallel -- referenced by name only) onto the target's
-    # `use Ash.Domain` call. The default resource path is unchanged: `AshA2A`
-    # is merged into the `use Ash.Resource` / `use Ash.Domain` call exactly as
-    # before, keeping `Spark.Igniter.add_extension/5`'s idempotent
-    # detect-and-merge behavior on both paths.
+    # Delegates to `Spark.Igniter.add_extension/5` for idempotent detect-and-merge
+    # behavior on both paths.
     defp add_extension(igniter, target_module, "domain") do
       Spark.Igniter.add_extension(
         igniter,
@@ -657,8 +647,8 @@ else
       2. Add `import_deps: [:ash_a2a]` and `plugins: [Spark.Formatter]` to your
          `.formatter.exs`.
 
-      3. Add `extensions: [AshA2A]` to your Ash.Resource or Ash.Domain modules
-         (the same `AshA2A` extension module works on both):
+      3. Add `extensions: [AshA2A]` to your `Ash.Resource` modules (or
+         `extensions: [AshA2A.Domain]` to your `Ash.Domain` modules):
 
              use Ash.Resource,
                extensions: [AshA2A]
@@ -666,7 +656,7 @@ else
              a2a do
              end
 
-      4. Optional plan provider: add `{:ash_pplan, "~> 26.10"}` to your
+      4. Optional plan provider: add `{:ash_pplan, "~> 26.11"}` to your
          dependencies and `config :ash_a2a, :providers, [AshA2A.Providers.PPlan]`
          to your config (the same steps `--with-pplan` would automate).
       """)

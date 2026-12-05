@@ -299,7 +299,10 @@ defmodule TckSut.Router do
     with 200 <- conn.status,
          {:ok, %{"task" => %{"id" => task_id}} = task} <- Jason.decode(conn.resp_body || ""),
          {:ok, config} <-
-           AshA2A.Protocol.JSON.decode(decoded["configuration"]["taskPushNotificationConfig"], :push_notification_config) do
+           AshA2A.Protocol.JSON.decode(
+             decoded["configuration"]["taskPushNotificationConfig"],
+             :push_notification_config
+           ) do
       config = %{config | task_id: task_id, id: config.id || AshA2A.Protocol.ID.generate("pcfg")}
       {:ok, _} = GenServer.call(TckSut.Agent, {:set_push_config, config})
       GenServer.cast(TckSut.Agent, {:deliver_push, task_id})
@@ -329,7 +332,7 @@ defmodule TckSut.Router do
     state
     |> String.downcase()
     |> String.replace_prefix("task_state_", "")
-    |> then(& &1 in ~w(completed canceled cancelled failed rejected))
+    |> then(&(&1 in ~w(completed canceled cancelled failed rejected)))
   end
 
   # CARD-EXT over JSON-RPC: GetExtendedAgentCard (PascalCase alias, the name
@@ -368,7 +371,10 @@ defmodule TckSut.Router do
     conn
     |> put_resp_header("cache-control", "private, no-store")
     |> put_resp_content_type("application/json")
-    |> send_resp(200, Jason.encode!(%{"jsonrpc" => "2.0", "id" => decoded["id"], "result" => json}))
+    |> send_resp(
+      200,
+      Jason.encode!(%{"jsonrpc" => "2.0", "id" => decoded["id"], "result" => json})
+    )
   end
 
   defp serve_public_card(conn, opts) do
@@ -392,14 +398,18 @@ defmodule TckSut.Router do
   end
 
   defp base_url(opts),
-    do: opts |> get_in([:jsonrpc, Access.elem(1), :base_url]) ||
-          "http://127.0.0.1:#{System.get_env("TCK_SUT_PORT", "9999")}"
+    do:
+      opts |> get_in([:jsonrpc, Access.elem(1), :base_url]) ||
+        "http://127.0.0.1:#{System.get_env("TCK_SUT_PORT", "9999")}"
 
   defp interfaces(opts) do
-    opts |> get_in([:jsonrpc, Access.elem(1), :agent_card_opts]) |> get_in([:supported_interfaces])
+    opts
+    |> get_in([:jsonrpc, Access.elem(1), :agent_card_opts])
+    |> get_in([:supported_interfaces])
   end
 
-  defp etag(body), do: ~s(") <> (:crypto.hash(:sha256, body) |> Base.encode16(case: :lower)) <> ~s(")
+  defp etag(body),
+    do: ~s(") <> (:crypto.hash(:sha256, body) |> Base.encode16(case: :lower)) <> ~s(")
 
   defp last_modified do
     Calendar.strftime(DateTime.utc_now(), "%a, %d %b %Y %H:%M:%S GMT")
@@ -441,8 +451,10 @@ interfaces = [
 {:ok, _} =
   TckSut.Agent.start_link(
     push_sender:
-      {AshA2A.Protocol.PushNotificationSender.HTTP, require_https: false, block_private_ips: false}
+      {AshA2A.Protocol.PushNotificationSender.HTTP,
+       require_https: false, block_private_ips: false}
   )
+
 {:ok, _} = TckSut.CardKeys.start_link([])
 
 # Set-time webhook admission (WebhookPolicy via the transport's push opts)
@@ -467,23 +479,31 @@ interfaces = [
 
 {:ok, srv} =
   Bandit.start_link(
-    plug:
-      {TckSut.Router,
-       jsonrpc:
-         {AshA2A.Protocol.Plug, agent: TckSut.Agent, base_url: base_url,
-          transport: TckSut.Transport,
-          agent_card_opts: [supported_interfaces: interfaces,
-                            capabilities: %{streaming: true, push_notifications: true}]},
-       rest:
-         # Media type stays at the library default `application/json`: TCK
-         # 104a7b4 HTTP_JSON-ERR-001 (MUST) requires "application/json" as a
-         # substring of the error Content-Type, while HTTP_JSON-SVC-001 (SHOULD)
-         # wants exactly `application/a2a+json`; both cannot hold for an error
-         # response, and v1.1.0-rc spec §11.6 shows errors as problem+json.
-         # The MUST wins; `content_type: "application/a2a+json"` (or an Accept
-         # of that type) is supported by the library.
-         {AshA2A.Transport.HTTPJSON, agent: TckSut.Agent, base_url: base_url,
-          transport: TckSut.Transport, push_notifications: true}},
+    plug: {
+      TckSut.Router,
+      # Media type stays at the library default `application/json`: TCK
+      # 104a7b4 HTTP_JSON-ERR-001 (MUST) requires "application/json" as a
+      # substring of the error Content-Type, while HTTP_JSON-SVC-001 (SHOULD)
+      # wants exactly `application/a2a+json`; both cannot hold for an error
+      # response, and v1.1.0-rc spec §11.6 shows errors as problem+json.
+      # The MUST wins; `content_type: "application/a2a+json"` (or an Accept
+      # of that type) is supported by the library.
+      jsonrpc:
+        {AshA2A.Protocol.Plug,
+         agent: TckSut.Agent,
+         base_url: base_url,
+         transport: TckSut.Transport,
+         agent_card_opts: [
+           supported_interfaces: interfaces,
+           capabilities: %{streaming: true, push_notifications: true}
+         ]},
+      rest:
+        {AshA2A.Transport.HTTPJSON,
+         agent: TckSut.Agent,
+         base_url: base_url,
+         transport: TckSut.Transport,
+         push_notifications: true}
+    },
     port: port,
     ip: {127, 0, 0, 1}
   )
@@ -519,14 +539,18 @@ defmodule TckSut.GrpcHandler do
     %{
       transport: TckSut.Transport,
       metadata: %{},
-      authorize_task: nil,
+      authorize_task: :allow_all,
       agent_card_opts: [capabilities: %{streaming: true, push_notifications: true}]
     }
   end
 
   defp agent_ctx do
-    %{agent: TckSut.Agent, opts: plug_opts(), conn: %Plug.Conn{private: %{}},
-      principal: :anonymous}
+    %{
+      agent: TckSut.Agent,
+      opts: plug_opts(),
+      conn: %Plug.Conn{private: %{}},
+      principal: :anonymous
+    }
   end
 
   # The HTTP side's handle_json_rpc publish_result/1 equivalent for unary
@@ -540,7 +564,10 @@ defmodule TckSut.GrpcHandler do
       task.status.state in [
         # Hard-terminal states only: input-required keeps the subscribe
         # stream open (more input is expected), so it must not carry final?.
-        :completed, :canceled, :failed, :rejected
+        :completed,
+        :canceled,
+        :failed,
+        :rejected
       ]
 
     {:ok, wire} = AshA2A.Protocol.JSON.encode(task)
@@ -582,10 +609,12 @@ defmodule TckSut.GrpcHandler do
   defp wire_result(other), do: other
 
   @impl AshA2A.Protocol.JSONRPC
-  def handle_get(task_id, params, _ctx), do: AshA2A.Transport.Plug.handle_get(task_id, params, ctx())
+  def handle_get(task_id, params, _ctx),
+    do: AshA2A.Transport.Plug.handle_get(task_id, params, ctx())
 
   @impl AshA2A.Protocol.JSONRPC
-  def handle_cancel(task_id, params, _ctx), do: AshA2A.Transport.Plug.handle_cancel(task_id, params, ctx())
+  def handle_cancel(task_id, params, _ctx),
+    do: AshA2A.Transport.Plug.handle_cancel(task_id, params, ctx())
 
   @impl AshA2A.Protocol.JSONRPC
   def handle_list(params, _ctx), do: AshA2A.Transport.Plug.handle_list(params, ctx())
@@ -623,7 +652,11 @@ defmodule TckSut.GrpcHandler do
   defp base_url, do: "http://127.0.0.1:#{System.get_env("TCK_SUT_PORT", "9999")}"
 
   defp grpc_interfaces do
-    grpc_port = System.get_env("TCK_SUT_GRPC_PORT", "#{String.to_integer(System.get_env("TCK_SUT_PORT", "9999")) + 1}")
+    grpc_port =
+      System.get_env(
+        "TCK_SUT_GRPC_PORT",
+        "#{String.to_integer(System.get_env("TCK_SUT_PORT", "9999")) + 1}"
+      )
 
     [
       %{url: base_url(), protocol_binding: "JSONRPC", protocol_version: "1.0"},
@@ -633,8 +666,13 @@ defmodule TckSut.GrpcHandler do
   end
 
   defp ctx do
-    %{agent: TckSut.Agent, opts: [], transport: TckSut.Transport,
-      conn: %Plug.Conn{private: %{}}, principal: :anonymous}
+    %{
+      agent: TckSut.Agent,
+      opts: [],
+      transport: TckSut.Transport,
+      conn: %Plug.Conn{private: %{}},
+      principal: :anonymous
+    }
   end
 end
 

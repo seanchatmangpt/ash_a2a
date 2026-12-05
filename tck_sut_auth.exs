@@ -89,17 +89,25 @@ defmodule TckSutAuth.Observed do
   auth-exempt `GET /__tck_observed` endpoint.
   """
 
+  use Agent
+
+  def start_link(_opts \\ []) do
+    Agent.start_link(fn -> [] end, name: __MODULE__)
+  end
+
   def record(nil), do: :ok
 
   def record(version) do
-    :persistent_term.put({__MODULE__, :versions}, [version | versions()])
+    Agent.update(__MODULE__, &[version | &1])
   end
 
   def versions do
-    :persistent_term.get({__MODULE__, :versions}, [])
+    Agent.get(__MODULE__, & &1)
   end
 
-  def reset, do: :persistent_term.put({__MODULE__, :versions}, [])
+  def reset do
+    Agent.update(__MODULE__, fn _ -> [] end)
+  end
 end
 
 defmodule TckSutAuth.JWT do
@@ -223,9 +231,7 @@ defmodule TckSutAuth.Router do
   end
 
   def call(conn, opts) do
-    TckSutAuth.Observed.record(
-      List.first(Plug.Conn.get_req_header(conn, "a2a-version")) || ""
-    )
+    TckSutAuth.Observed.record(List.first(Plug.Conn.get_req_header(conn, "a2a-version")) || "")
 
     conn
     |> AshA2A.Protocol.Plug.Auth.call(opts.auth)
@@ -271,8 +277,10 @@ defmodule TckSutAuth.TLS do
       step(~w(req -newkey rsa:2048 -nodes -keyout server.key -out server.csr
                     -subj /CN=localhost))
 
-      File.write!(Path.join(@dir, "san.ext"),
-                  "subjectAltName=DNS:localhost,IP:127.0.0.1\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n")
+      File.write!(
+        Path.join(@dir, "san.ext"),
+        "subjectAltName=DNS:localhost,IP:127.0.0.1\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
+      )
 
       step(~w(x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial
                     -out server.crt -days 2 -extfile san.ext))
@@ -322,7 +330,8 @@ defmodule TckSutAuth.GrpcHandler do
   end
 
   @impl AshA2A.Protocol.JSONRPC
-  def handle_get(task_id, params, _ctx), do: AshA2A.Transport.Plug.handle_get(task_id, params, ctx())
+  def handle_get(task_id, params, _ctx),
+    do: AshA2A.Transport.Plug.handle_get(task_id, params, ctx())
 
   @impl AshA2A.Protocol.JSONRPC
   def handle_cancel(task_id, params, _ctx),
@@ -351,8 +360,13 @@ defmodule TckSutAuth.GrpcHandler do
   defp maybe_put(opts, key, value), do: [{key, value} | opts]
 
   defp ctx do
-    %{agent: TckSutAuth.Agent, opts: [], transport: TckSutAuth.Transport,
-      conn: %Plug.Conn{private: %{}}, principal: :anonymous}
+    %{
+      agent: TckSutAuth.Agent,
+      opts: [],
+      transport: TckSutAuth.Transport,
+      conn: %Plug.Conn{private: %{}},
+      principal: :anonymous
+    }
   end
 end
 
@@ -362,11 +376,12 @@ defmodule TckSutAuth.Main do
   def run do
     :ok = TckSutAuth.TLS.ensure!()
     {:ok, _} = TckSutAuth.Agent.start_link([])
+    {:ok, _} = TckSutAuth.Observed.start_link([])
     TckSutAuth.Observed.reset()
 
     http_port = System.get_env("TCK_SUT_AUTH_PORT", "9998") |> String.to_integer()
     tls_port = System.get_env("TCK_SUT_AUTH_TLS_PORT", "9443") |> String.to_integer()
-grpc_port = System.get_env("TCK_SUT_AUTH_GRPC_PORT", "9997") |> String.to_integer()
+    grpc_port = System.get_env("TCK_SUT_AUTH_GRPC_PORT", "9997") |> String.to_integer()
     base_url = "http://localhost:#{http_port}"
 
     interfaces = [

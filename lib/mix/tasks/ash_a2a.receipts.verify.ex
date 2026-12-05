@@ -39,8 +39,17 @@ defmodule Mix.Tasks.AshA2a.Receipts.Verify do
 
     legacy_path = Path.expand(opts[:legacy] || "receipts/legacy-receipts.json", root)
 
+    legacy =
+      case Verifier.load_legacy(legacy_path) do
+        {:ok, entries} ->
+          entries
+
+        {:error, reason} ->
+          Mix.raise("cannot load legacy allowlist #{legacy_path}: #{inspect(reason)}")
+      end
+
     vopts =
-      [root: root, legacy: Verifier.load_legacy(legacy_path)] ++
+      [root: root, legacy: legacy] ++
         if(opts[:git], do: [commit_exists: &commit_exists?(&1, root)], else: [])
 
     files = if paths == [], do: default_files(root), else: paths

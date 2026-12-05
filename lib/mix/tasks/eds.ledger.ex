@@ -4,15 +4,14 @@
 
 defmodule Mix.Tasks.Eds.Ledger do
   @moduledoc """
-  Print this repo's real ERC (Executable Research Claim) ledger --
-  one row per distinct claim id, its current evidence state, and what
-  it depends on. Reads real receipt files under `research/erc/`; prints
+  Internal maintainer task: print this repo's real ERC (Executable Research
+  Claim) ledger -- one row per distinct claim id, its current evidence state,
+  and what it depends on. Reads real receipt files under `research/erc/`; prints
   nothing fabricated. An empty ledger (no receipts emitted yet) prints
   a real, honest "no receipts" line rather than an empty table.
 
       mix eds.ledger
   """
-  @shortdoc "Print the real ERC ledger for this repo"
   use Mix.Task
 
   @impl Mix.Task
