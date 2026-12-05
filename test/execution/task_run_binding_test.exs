@@ -192,8 +192,7 @@ defmodule AshA2A.Execution.TaskRunBindingTest do
           flunk("cancel did not settle to :cancelled within the deadline")
         end
 
-        # SLEEP-CLASS: POLL-STEP (deadline-bounded settle poll)
-        Process.sleep(20)
+        :erlang.yield()
         settle_cancel(store, task_id, opts, deadline)
 
       other ->
@@ -293,16 +292,35 @@ defmodule AshA2A.Execution.TaskRunBindingTest do
              ]
 
     # 5 concurrent follow-up messages on the SAME task id.
-    results =
-      1..5
-      |> Enum.map(fn i ->
+    parent = self()
+
+    tasks =
+      for i <- 1..5 do
         Task.async(fn ->
-          # SLEEP-CLASS: RACE-JITTER (staggers concurrent resumes to vary interleaving)
-          Process.sleep(rem(i, 3))
+          send(parent, {:ready, self()})
+
+          receive do
+            :go -> :ok
+          end
+
+          case rem(i, 3) do
+            0 -> :ok
+            n -> Enum.each(1..n, fn _ -> :erlang.yield() end)
+          end
+
           Provider.resume(task_id, %{"worker" => i}, opts)
         end)
-      end)
-      |> Task.await_many(30_000)
+      end
+
+    for %{pid: pid} <- tasks do
+      assert_receive {:ready, ^pid}, 5_000
+    end
+
+    for %{pid: pid} <- tasks do
+      send(pid, :go)
+    end
+
+    results = Task.await_many(tasks, 30_000)
 
     # Exactly ONE consumer executed the finish step; the run completed once.
     assert {:ok, :completed, %{run_status: :completed}} = Provider.status(task_id, opts)

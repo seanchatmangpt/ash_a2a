@@ -17,7 +17,13 @@ defmodule AshA2AAgentSubs13Test do
   end
 
   test "add_subscriber de-duplicates the same pid per task" do
-    sub = spawn(fn -> Process.sleep(:infinity) end)
+    sub =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
     on_exit(fn -> Process.exit(sub, :kill) end)
 
     state = %State{}

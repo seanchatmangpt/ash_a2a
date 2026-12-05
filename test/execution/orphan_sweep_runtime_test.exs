@@ -36,7 +36,13 @@ defmodule AshA2A.Execution.OrphanSweepRuntimeTest do
   end
 
   defp register_live_worker(task_id) do
-    pid = spawn(fn -> Process.sleep(:infinity) end)
+    pid =
+      spawn(fn ->
+        receive do
+          :stop -> :ok
+        end
+      end)
+
     mref = Process.monitor(pid)
     Process.put(:ash_a2a_in_flight, %{make_ref() => {mref, nil, task_id, false}})
     on_exit(fn -> Process.exit(pid, :kill) end)

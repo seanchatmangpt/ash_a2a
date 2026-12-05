@@ -57,7 +57,10 @@ defmodule AshA2A.Execution.PPlanDispatch.KillStore do
         Process.exit(self(), :kill)
       else
         Process.exit(victim, :kill)
-        Process.sleep(:infinity)
+
+        receive do
+          :stop -> :ok
+        end
       end
     end
 

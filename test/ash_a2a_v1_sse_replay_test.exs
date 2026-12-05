@@ -541,7 +541,7 @@ defmodule AshA2A.V1SSEReplayTest do
         flunk("resubscriber did not attach before timeout")
       end
 
-      Process.sleep(5)
+      :erlang.yield()
       poll_new_subscriber(reg, task_id, prior, deadline)
     end
   end
