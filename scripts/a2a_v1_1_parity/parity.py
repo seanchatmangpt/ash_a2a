@@ -662,7 +662,8 @@ def run_streams(b, env):
                         if e.WhichOneof("entry") == "status" and e.generation > opening.generation]
             streamed = [(f.status_update.generation, f.status_update.status.state) for f in result.frames
                         if f.WhichOneof("payload") == "status_update"]
-            names = lambda pairs: [f"{g}:{pb.TaskState.Name(s)}" for g, s in pairs]
+            def names(pairs):
+                return [f"{g}:{pb.TaskState.Name(s)}" for g, s in pairs]
             sem(b, op, "every recorded status is a statusUpdate", recorded == streamed,
                 f"timeline after the snapshot {names(recorded)}, streamed {names(streamed)}")
 

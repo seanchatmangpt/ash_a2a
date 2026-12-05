@@ -302,22 +302,30 @@ def selftest(swift):
         reply, _ = sub("carol", fields_for(kid["carol"], digest, audience=aud, not_before=now - 400, expires=now - 100), "carol")
         res.check("expired approval", refusal(reply), "approval_invalid")
 
-        good = lambda: json.loads(request_body(
-            "carol", (lambda f: f)(fields_for(kid["carol"], digest, audience=aud)),
-            b"\x30\x06\x02\x01\x01\x02\x01\x01", signed_bytes(fields_for(kid["carol"], digest, audience=aud))))
-        b = good(); b["approval"]["envelope"] = "x"
+        def good():
+            return json.loads(request_body(
+                "carol", (lambda f: f)(fields_for(kid["carol"], digest, audience=aud)),
+                b"\x30\x06\x02\x01\x01\x02\x01\x01", signed_bytes(fields_for(kid["carol"], digest, audience=aud))))
+        b = good()
+        b["approval"]["envelope"] = "x"
         res.check("malformed: envelope is not an object", refusal(call_uds(sock, jcs(b))), "malformed_approval")
-        b = good(); del b["approval"]["envelope"]["nonce"]
+        b = good()
+        del b["approval"]["envelope"]["nonce"]
         res.check("malformed: envelope missing a field", refusal(call_uds(sock, jcs(b))), "malformed_approval")
-        b = good(); b["approval"]["envelope"]["extra"] = 1
+        b = good()
+        b["approval"]["envelope"]["extra"] = 1
         res.check("malformed: envelope with an extra field", refusal(call_uds(sock, jcs(b))), "malformed_approval")
-        b = good(); b["approval"]["message"] = "!!not-base64url!!"
+        b = good()
+        b["approval"]["message"] = "!!not-base64url!!"
         res.check("malformed: message is not base64url", refusal(call_uds(sock, jcs(b))), "malformed_approval")
-        b = good(); b["approval"]["message"] = b64u(b"x" * 8193)
+        b = good()
+        b["approval"]["message"] = b64u(b"x" * 8193)
         res.check("malformed: message over 8192 bytes", refusal(call_uds(sock, jcs(b))), "malformed_approval")
-        b = good(); b["approval"]["envelope"]["signature"] = b64u(b"x") + "="
+        b = good()
+        b["approval"]["envelope"]["signature"] = b64u(b"x") + "="
         res.check("malformed: padded base64url signature", refusal(call_uds(sock, jcs(b))), "malformed_approval")
-        b = good(); del b["approval"]
+        b = good()
+        del b["approval"]
         res.check("malformed request: no approval", refusal(call_uds(sock, jcs(b))), "malformed_request")
         res.check("unknown op", refusal(call_uds(sock, jcs({"op": "nope"}))), "unknown_op")
 
