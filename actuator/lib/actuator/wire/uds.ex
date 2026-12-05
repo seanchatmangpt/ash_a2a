@@ -19,18 +19,19 @@ defmodule Actuator.Wire.UDS do
 
   @impl true
   def init(opts) do
+    Process.flag(:trap_exit, true)
     path = Keyword.fetch!(opts, :path)
     store = Keyword.fetch!(opts, :store)
     ctx_fun = Keyword.fetch!(opts, :ctx_fun)
     _ = File.rm(path)
 
-    case bind(path) do
-      {:ok, lsock} ->
-        parent = self()
-        conns = :counters.new(1, [])
-        pid = spawn_link(fn -> accept(lsock, store, ctx_fun, conns) end)
-        {:ok, %{lsock: lsock, path: path, acceptor: pid, parent: parent}}
-
+    with {:ok, task_sup} <- Task.Supervisor.start_link(),
+         {:ok, lsock} <- bind(path) do
+      parent = self()
+      conns = :counters.new(1, [])
+      pid = spawn_link(fn -> accept(lsock, store, ctx_fun, conns, task_sup) end)
+      {:ok, %{lsock: lsock, path: path, acceptor: pid, task_sup: task_sup, parent: parent}}
+    else
       {:error, reason} ->
         {:stop, {:uds_listen_failed, reason}}
     end
@@ -100,12 +101,25 @@ defmodule Actuator.Wire.UDS do
   end
 
   @impl true
+  def handle_info({:EXIT, pid, reason}, %{acceptor: pid} = state) do
+    {:stop, {:acceptor_exited, reason}, state}
+  end
+
+  def handle_info({:EXIT, pid, reason}, %{task_sup: pid} = state) do
+    {:stop, {:task_sup_exited, reason}, state}
+  end
+
+  def handle_info({:EXIT, _pid, _reason}, state) do
+    {:noreply, state}
+  end
+
+  @impl true
   def terminate(_, %{lsock: l, path: p}) do
     :gen_tcp.close(l)
     File.rm(p)
   end
 
-  defp accept(lsock, store, ctx_fun, conns) do
+  defp accept(lsock, store, ctx_fun, conns, task_sup) do
     case :gen_tcp.accept(lsock) do
       {:ok, sock} ->
         if :counters.get(conns, 1) >= @max_conns do
@@ -114,26 +128,33 @@ defmodule Actuator.Wire.UDS do
         else
           :counters.add(conns, 1, 1)
 
-          pid =
-            spawn(fn ->
-              receive do
-                :go ->
-                  try do
-                    serve(sock, store, ctx_fun)
-                  after
-                    :counters.sub(conns, 1, 1)
-                  end
-              end
-            end)
+          case Task.Supervisor.start_child(task_sup, fn ->
+                 receive do
+                   :go ->
+                     try do
+                       serve(sock, store, ctx_fun)
+                     after
+                       :counters.sub(conns, 1, 1)
+                     end
+                 end
+               end) do
+            {:ok, pid} ->
+              :ok = :gen_tcp.controlling_process(sock, pid)
+              send(pid, :go)
 
-          :ok = :gen_tcp.controlling_process(sock, pid)
-          send(pid, :go)
+            {:error, _} ->
+              :counters.sub(conns, 1, 1)
+              :gen_tcp.close(sock)
+          end
         end
 
-        accept(lsock, store, ctx_fun, conns)
+        accept(lsock, store, ctx_fun, conns, task_sup)
 
-      {:error, _} ->
+      {:error, :closed} ->
         :ok
+
+      {:error, reason} ->
+        exit({:accept_error, reason})
     end
   end
 

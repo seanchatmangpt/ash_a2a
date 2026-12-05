@@ -84,6 +84,7 @@ defmodule SwarmNode.Health do
   @spec drain(keyword()) :: :ok
   def drain(opts \\ []) do
     :persistent_term.put(@draining_key, true)
+    # SLEEP-CLASS: SCHEDULING (drain window)
     Process.sleep(opt(opts, :drain_ms, 15_000))
     :ok
   end

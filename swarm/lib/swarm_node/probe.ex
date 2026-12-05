@@ -14,8 +14,6 @@ defmodule SwarmNode.Probe do
   to produce.
   """
 
-  require Logger
-
   @spec run(keyword()) :: :ok | {:error, term()}
   def run(opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 15_000)
@@ -44,12 +42,20 @@ defmodule SwarmNode.Probe do
   end
 
   defp dispatch_one(peer, timeout) do
-    message = AshA2A.Protocol.Message.new_user([AshA2A.Protocol.Part.Data.new(%{"from" => to_string(node())})])
+    message =
+      AshA2A.Protocol.Message.new_user([
+        AshA2A.Protocol.Part.Data.new(%{"from" => to_string(node())})
+      ])
 
     case SwarmNode.EchoAgent.call({SwarmNode.EchoAgent, peer}, message, timeout: timeout) do
       {:ok, task} ->
         case task.artifacts do
-          [%AshA2A.Protocol.Artifact{parts: [%AshA2A.Protocol.Part.Data{data: %{node: reply_node}}]} | _] ->
+          [
+            %AshA2A.Protocol.Artifact{
+              parts: [%AshA2A.Protocol.Part.Data{data: %{node: reply_node}}]
+            }
+            | _
+          ] ->
             %{peer: peer, status: :ok, reply_node: reply_node, task_state: task.status.state}
 
           other ->

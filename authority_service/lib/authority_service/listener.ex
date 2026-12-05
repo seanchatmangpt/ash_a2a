@@ -116,23 +116,34 @@ defmodule AuthorityService.Listener do
     case do_accept(st) do
       {:ok, sock} ->
         if :counters.get(st.conns, 1) >= @max_conns do
-          body = Jason.encode!(refusal(:too_many_connections, []))
-          _ = send_(st.kind, sock, <<byte_size(body)::32, body::binary>>)
-          close(st.kind, sock)
+          refuse_over_cap(st.kind, sock)
         else
           :counters.add(st.conns, 1, 1)
 
           pid =
             spawn(fn ->
-              try do
-                handle(st, sock)
-              after
-                :counters.sub(st.conns, 1, 1)
-                close(st.kind, sock)
+              receive do
+                :go ->
+                  try do
+                    case finish_accept(st.kind, sock) do
+                      {:ok, ready_sock} ->
+                        try do
+                          handle(st, ready_sock)
+                        after
+                          close(st.kind, ready_sock)
+                        end
+
+                      {:error, _} ->
+                        close(st.kind, sock)
+                    end
+                  after
+                    :counters.sub(st.conns, 1, 1)
+                  end
               end
             end)
 
-          controlling(st.kind, sock, pid)
+          _ = controlling(st.kind, sock, pid)
+          send(pid, :go)
         end
 
         accept(st, parent)
@@ -145,14 +156,39 @@ defmodule AuthorityService.Listener do
     end
   end
 
+  defp refuse_over_cap(:unix, sock) do
+    body = Jason.encode!(refusal(:too_many_connections, []))
+    _ = send_(:unix, sock, <<byte_size(body)::32, body::binary>>)
+    close(:unix, sock)
+  end
+
+  defp refuse_over_cap(:tls, sock) do
+    pid =
+      spawn(fn ->
+        receive do
+          :go ->
+            case finish_accept(:tls, sock) do
+              {:ok, ready} ->
+                body = Jason.encode!(refusal(:too_many_connections, []))
+                _ = send_(:tls, ready, <<byte_size(body)::32, body::binary>>)
+                close(:tls, ready)
+
+              {:error, _} ->
+                close(:tls, sock)
+            end
+        end
+      end)
+
+    _ = controlling(:tls, sock, pid)
+    send(pid, :go)
+  end
+
   defp do_accept(%{kind: :unix, lsock: l}), do: :gen_tcp.accept(l)
 
-  defp do_accept(%{kind: :tls, lsock: l}) do
-    with {:ok, s} <- :ssl.transport_accept(l),
-         {:ok, s} <- :ssl.handshake(s, @recv_timeout) do
-      {:ok, s}
-    end
-  end
+  defp do_accept(%{kind: :tls, lsock: l}), do: :ssl.transport_accept(l)
+
+  defp finish_accept(:unix, sock), do: {:ok, sock}
+  defp finish_accept(:tls, sock), do: :ssl.handshake(sock, @recv_timeout)
 
   defp controlling(:unix, s, pid), do: :gen_tcp.controlling_process(s, pid)
   defp controlling(:tls, s, pid), do: :ssl.controlling_process(s, pid)
