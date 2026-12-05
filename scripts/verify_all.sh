@@ -29,6 +29,8 @@
 # (the first run compiles everything from scratch). MIX_TEST_PARTITION selects
 # the test database ash_a2a_test<N> and is passed through.
 #
+# Verdict: PASS (nothing skipped), PASS_PARTIAL (all ran gates passed, >=1 skipped),
+# FAIL (any failure, or no gate ran at all).
 # Exit status: 0 when every gate that ran passed (skips are not failures),
 # 1 when any gate failed, 2 on a usage error.
 set -uo pipefail
@@ -46,8 +48,10 @@ while [ $# -gt 0 ]; do
     --tests) [ "$TESTS" = all ] || TESTS=default ;;
     --full) TESTS=all ;;
     --mutation) MUTATION=1 ;;
-    --logs) LOGDIR="$2"; shift ;;
-    -h | --help) sed -n '2,38p' "${BASH_SOURCE[0]}"; exit 0 ;;
+    --logs)
+      [ $# -ge 2 ] || { echo "verify_all.sh: --logs requires a DIR argument" >&2; exit 2; }
+      LOGDIR="$2"; shift ;;
+    -h | --help) sed -n '2,40p' "${BASH_SOURCE[0]}"; exit 0 ;;
     *) echo "verify_all.sh: unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -115,8 +119,22 @@ case "$TESTS" in
   none) skip tests "not requested (--tests runs mix test, --full runs mix test.all)" ;;
 esac
 
-if [ "$FAILS" -eq 0 ]; then verdict=PASS; else verdict=FAIL; fi
-say "verdict   $verdict  ($FAILS failed gate(s); logs in $LOGDIR)"
+SKIPS=0
+for row in "${ROWS[@]}"; do
+  case "$row" in *'"verdict":"SKIP"'*) SKIPS=$((SKIPS + 1)) ;; esac
+done
+# A run that skipped any gate is not a full PASS: it is PASS_PARTIAL (exit 0).
+# FAILS must be an integer, and at least one gate must have run.
+case "$FAILS" in '' | *[!0-9]*) FAILS=1 ;; esac
+if [ "${#ROWS[@]}" -eq "$SKIPS" ]; then FAILS=$((FAILS + 1)); fi
+if [ "$FAILS" -ne 0 ]; then
+  verdict=FAIL
+elif [ "$SKIPS" -gt 0 ]; then
+  verdict=PASS_PARTIAL
+else
+  verdict=PASS
+fi
+say "verdict   $verdict  ($FAILS failed gate(s), $SKIPS skipped; logs in $LOGDIR)"
 if [ "$JSON" = 1 ]; then
   printf '{"verdict":"%s","failed":%d,"logs":%s,"gates":[%s]}\n' \
     "$verdict" "$FAILS" "$(json_escape "$LOGDIR")" "$(IFS=,; echo "${ROWS[*]}")"

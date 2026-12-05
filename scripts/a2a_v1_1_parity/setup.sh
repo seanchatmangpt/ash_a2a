@@ -19,7 +19,18 @@ VENV="${1:-${A2A_PARITY_VENV:-/tmp/a2a_v1_1_parity/venv}}"
 UPSTREAM="${A2A_UPSTREAM:-/home/user/a2aproject/a2a}"
 TAG="v1.1.0-rc"
 PROTO_SHA256="$(cat "$HERE/a2a.proto.sha256")"
-PYTHON="${PYTHON:-python3}"
+if [ -z "${PYTHON:-}" ]; then
+  for candidate in python3.13 python3.12 python3.11 python3.10 python3; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'; then
+      PYTHON="$candidate"
+      break
+    fi
+  done
+fi
+if [ -z "${PYTHON:-}" ] || ! "$PYTHON" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'; then
+  echo "ERROR: Python >= 3.10 is required for grpcio==1.85.1 (found: ${PYTHON:-none})" >&2
+  exit 1
+fi
 
 "$PYTHON" -m venv "$VENV"
 "$VENV/bin/pip" install --quiet --disable-pip-version-check -r "$HERE/requirements.txt"
