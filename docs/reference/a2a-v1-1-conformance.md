@@ -1,6 +1,6 @@
 # A2A v1.1 Conformance Statement
 
-Standing: PARTIAL (17 of 17 rows CONFORMANT, 0 PARTIAL, 0 GAP on the 2026-11-16 court run; no v1.1 TCK verdict exists)
+Standing: PARTIAL_ALIVE (17 of 17 rows CONFORMANT, 0 GAP; `mix test.v1_1` 132 passed / 0 failed; `mix ash_a2a.sim --parity --strict` 1076 pass / 0 fail across 12/12 RPCs on 2026-11-24; no upstream v1.1 TCK verdict exists)
 
 Target: A2A v1.1.0 (upstream tag `v1.1.0-rc`; not yet a GitHub release). Corpus:
 `priv/a2a_v1_1_spec_corpus/a2a.proto`, SHA-256

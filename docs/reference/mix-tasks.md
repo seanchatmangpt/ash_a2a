@@ -1,6 +1,6 @@
 # Mix Tasks Reference
 
-All tasks live in `lib/mix/tasks/` (26 files, 26 tasks, each listed below).
+All tasks live in `lib/mix/tasks/` (27 files, 27 tasks, each listed below).
 Run `mix help <task>` for full flags.
 
 ## Installer
@@ -28,7 +28,7 @@ These are the repo's own regression gates (run by or alongside
 | Task | Shortdoc |
 | --- | --- |
 | `mix ash_a2a.sa2a_conformance` | Runs the SA2A portable semantic execution conformance court (dual real runtimes over `priv/sa2a_conformance/`). |
-| `mix ash_a2a.v1_conformance_report` | Runs every A2A v1.0 conformance court plus the v1.1 court list and emits a machine-readable JSON verdict report. The v1.1 list is `v1_1_courts/0` (x1-x5, v1_1_codec, v2-v14 generation/live files, b3_v11_courts, t1_downgrade_wire; 57 court files by census, 36 glob + 21 v1.1; real subprocesses, missing file = FAIL; `--out`/`--only`; a report not a gate — always exits 0; NOT the official A2A TCK). |
+| `mix ash_a2a.v1_conformance_report` | Runs every A2A v1.0 conformance court plus the v1.1 court list and emits a machine-readable JSON verdict report. The v1.1 list is `v1_1_courts/0` (x1-x5, v1_1_codec, v2-v14 generation/live files, b3_v11_courts, t1_downgrade_wire; 60 court files by census, 39 glob + 21 v1.1; real subprocesses, missing file = FAIL; `--out`/`--only`; a report not a gate — always exits 0; NOT the official A2A TCK). |
 | `mix ash_a2a.eval` | Runs a golden-dataset skill eval suite against a live agent and emits a scored JSON report (per-case verdicts, aggregate pass rate, latency percentiles) — every case is a real `message/send` over the real transport. One step past the v1.0 conformance runner: conformance proves the agent speaks the protocol; evaluation asks whether the agent is good at its skills (`--suite`/`--url`/`--save-baseline`; see `mix help ash_a2a.eval`). |
 | `mix ash_a2a.pplan_courts` | One-command runner for the ash_pplan integration courts (tag: :pplan_court): discovers ExUnit files tagged `:pplan_court` under `test/`, runs `mix test` with that filter, and writes `receipts/pplan-courts-<date>.md` with a Standing line and per-file exits. A court that fails to compile exits nonzero; zero discovered courts is reported `UNVERIFIED`, not a pass. `--only TAG`, `--with-oracle`, `--ash-pplan-path PATH`. |
 | `mix ash_a2a.chicago` | Runs the RFC-SA2A-002 Chicago conformance court. |
@@ -50,7 +50,7 @@ These are the repo's own regression gates (run by or alongside
 | `mix ash_a2a.receipts.verify` | Verify receipt hashes, cited tests, standing and run-log consistency for Markdown receipts (default `receipts/**/*.md` and `docs/archive/jira-releases/*/RECEIPT.md`); read-only, `--root`/`--git`, exits non-zero on any error-severity finding. See `docs/how-to/verify-receipts.md`. |
 | `mix ash_a2a.self_card` | Generate ash_a2a's own A2A agent card from its shipped protocol surface (`--output PATH`, `--url URL`; writes `priv/sa2a/self-agent-card.json`). |
 | `scripts/tck_assert.py` (not a mix task) | Gates an a2a-tck `compatibility.json`: fails on a failed MUST, and with `--expected-failures scripts/tck_expected_failures.json --tck-sha SHA` tolerates only the listed ids (fails if a listed id starts passing or any unlisted id fails). See [TCK suite](tck-suite.md) and the [unposted upstream issue draft](tck-upstream-issue-draft.md). |
-| `mix ash_a2a.sim` | Serve the simulation server, or prove every served surface over the wire (`--prove` runs every probe against real listeners and exits non-zero on a failure; `--json` prints the matrix as JSON; see [run the simulation server](../how-to/run-the-simulation-server.md)). |
+| `mix ash_a2a.sim` | Serve the simulation server, or prove every served surface over the wire (`--prove` runs every probe against real listeners and exits non-zero on a failure; `--json` prints the matrix as JSON; `--parity` runs the A2A v1.1 parity script (`scripts/a2a_v1_1_parity/parity.py`) against the booted server, exits 1 on a failing row except known defects in `docs/reference/a2a-v1-1-parity-findings.md`, and exits 2 if the `scripts/a2a_v1_1_parity/setup.sh` Python venv is missing; `--strict` makes known defects exit 1 too; `--http-port`/`--grpc-port`/`--push-port` pick listen ports, default `0` = free port; see [run the simulation server](../how-to/run-the-simulation-server.md)). |
 | `mix ash_a2a.sim.mcp` | Serve the simulation server to an MCP client over stdio or Streamable HTTP (`--http PORT` serves `http://127.0.0.1:PORT/mcp` instead of stdio; `bin/a2a-sim-mcp` is the stdio launcher `.mcp.json` registers; see [control the simulation server over MCP](../how-to/control-the-sim-over-mcp.md)). |
 | `mix eds.ledger` | Print the real ERC ledger for this repo — the ERC (Executable Research Claim) receipts written from this project's own test-run evidence. |
 

@@ -11,11 +11,23 @@ are unverified. See `docs/reference/a2a-v1-1-conformance.md` for row-level statu
 
 ## [Unreleased]
 
+- gRPC: an auth interceptor returning `:ok` (no identity) is anonymous and is now refused
+  (UNAUTHENTICATED) unless `allow_anonymous` is set. The gRPC supervisor deletes its
+  `allow_anonymous` env value on stop and on a start that omits the option. HTTPJSON serves
+  GETs of the schema endpoints without the caller gate (public docs); POST stays gated.
+  Unverified: no test run cited.
+
+## [26.12.1] - 2026-12-02
+
+- Version bump 26.11.17 -> 26.12.1 (mix.exs, README, CITATION.cff, tutorials). No behavior
+  change. Cross-repo dependency constraints (`ash_graphlaw`, `ash_pplan`, `ash_r2rml`,
+  `pm4exunit`) are unchanged.
+
 ## [26.11.17] - 2026-11-17
 
 Package version is 26.11.17; the 26.11.14/15/16 notes were never published and are folded into
 this release. 26.11.13 remains the only version already published. Open blockers and the
-verification commands are in `docs/reference/release-readiness-v26.11.15.md`.
+verification commands are in `docs/archive/v26.11.15/release-readiness-v26.11.15.md`.
 
 How to read the evidence: an entry that names a test file means that file was run with
 `mix test <file>` (or `mix test.all <file>` for `serial` files, which excludes the `serial_solo` and `serial_shard` ones such as the two-node event journal tests) and passed; the dates are

@@ -19,7 +19,7 @@ inside the package — no separate protocol dependency):
 ```elixir
 def deps do
   [
-    {:ash_a2a, "~> 26.11.17"}
+    {:ash_a2a, "~> 26.12.1"}
   ]
 end
 ```

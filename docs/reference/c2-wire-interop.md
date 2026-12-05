@@ -15,7 +15,7 @@ what had to be reconciled, and what remains open. Last updated 2026-09-30 (v26.9
 
 | surface | merged control plane (PR #65) | separate releases |
 |---|---|---|
-| transport | HTTP JSON via `Req.post` to `:authority_endpoint` / `:actuator_endpoint` | authority: `<<len::32, json>>` on a unix socket or mTLS; actuator: 4-byte-length JSON on UDS or mTLS; no HTTP |
+| transport | HTTP JSON via `Req` POST to `:authority_endpoint` / `:actuator_endpoint`; https only (non-https refused before any request), no redirect follow, no retry; `c2_req_options` admits only `:plug`, and only when `:c2_allow_test_plug` is set (test config); timeout only from `c2_receive_timeout` | authority: `<<len::32, json>>` on a unix socket or mTLS; actuator: 4-byte-length JSON on UDS or mTLS; no HTTP |
 | authority reply | `{"decision": "admit", "certificate": ...}` | `{"ok": true, "certificate": {"envelope", "message"}}` or `{"ok": false, "refusal"}` |
 | effect | five-key `PreparedEffect` view, digest over that view | authority parsed `effect_class` + `amount`; actuator required an exact 10-key set and refused `effect_class`/`amount` |
 | certificate | `version`, ms times, `threshold` | seconds, `v`, per-signature kid/alg/nonce |

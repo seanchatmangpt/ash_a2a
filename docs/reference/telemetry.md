@@ -161,6 +161,7 @@ What the catalog does and does not promise:
 | `[:ash_a2a, :receipt_outbox, :reconciler, :tick]` | `committed`, `remaining`, `corrupt` | - | outbox reconciler drain summary |
 | `[:ash_a2a, :receipt_outbox, :reconciler, :corrupt]` | `count` | `filenames`, `reasons` | undecodable journal files |
 | `[:ash_a2a, :receipt_outbox, :reconciler, :stuck]` | `attempts` | `command_id`, `receipt_id`, `threshold` | journal entry stuck past threshold |
+| `[:ash_a2a, :receipt_outbox, :reconciler, :migrate_failed]` | `count` | `cause` | outbox legacy migration failed |
 | `[:ash_a2a, :replay, :chain_sealed]` | `system_time` | `chain_id`, `chain_ref`, `length`, `commands`, `evidence_bytes`, `link_root`, `basis_root` | evidence chain sealed |
 | `[:ash_a2a, :replay, :verified]` | `system_time`, `verify_us`, `total_us`, `startup_us`, `peak_memory_bytes` | `outcome`, `mode` | offline replay verdict |
 | `[:ash_a2a, :router, :tier_refused]` | - | `tier`, `reason` | request router tier refused |
@@ -268,6 +269,7 @@ What the catalog does and does not promise:
 | `[:ash_a2a, :receipt_outbox, :reconciler, :tick]` | `committed`, `remaining`, `corrupt` | — (drain summary; opt-in reconciler) | `AshA2A.ReceiptOutbox.Reconciler` |
 | `[:ash_a2a, :receipt_outbox, :reconciler, :corrupt]` | `count` | `filenames`, `reasons` — undecodable journal files, once per tick | `AshA2A.ReceiptOutbox.Reconciler` |
 | `[:ash_a2a, :receipt_outbox, :reconciler, :stuck]` | `attempts` | `command_id`, `receipt_id`, `threshold` — one event per stuck journal entry past the threshold (opt-in reconciler) | `AshA2A.ReceiptOutbox.Reconciler` |
+| `[:ash_a2a, :receipt_outbox, :reconciler, :migrate_failed]` | `count` | `cause` (error rescuing legacy migration) | `AshA2A.ReceiptOutbox.Reconciler` |
 | `[:ash_a2a, :reconciliation, :classified / :reconciled / :compensated]` | `system_time` | `command_id`, `receipt_id`, receipt status, `resolved_as`, label | `AshA2A.Reconciliation` |
 
 ### Authority

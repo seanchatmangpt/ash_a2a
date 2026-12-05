@@ -60,9 +60,9 @@ The external v1.1.0-rc protobuf/gRPC oracle (`test/support/a2a_v1_1_oracle/oracl
 `test/ash_a2a_byte_server_conformance_test.exs`) runs in the `oracle` CI job with uv on PATH; see
 [A2A v1.1 conformance statement](a2a-v1-1-conformance.md).
 
-## Court inventory (36 courts)
+## Court inventory (39 courts)
 
-The court set is **36 files**: the 38 files matching
+The court set is **39 files**: the 41 files matching
 `test/ash_a2a_v1_*_test.exs` minus the 2 explicit exclusions below. It is
 derived by glob at run time (`v1_courts/0` in
 `lib/mix/tasks/ash_a2a.v1_conformance_report.ex`); there is no

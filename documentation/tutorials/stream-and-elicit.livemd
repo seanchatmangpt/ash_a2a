@@ -15,7 +15,7 @@ hasn't supplied enough to act on — then resuming the same task once they do.
 ## Setup
 
 ```elixir
-Mix.install([{:ash, "~> 3.0"}, {:ash_a2a, "~> 26.11.17"}],
+Mix.install([{:ash, "~> 3.0"}, {:ash_a2a, "~> 26.12.1"}],
   consolidate_protocols: false,
   config: [
     ash: [
@@ -177,8 +177,8 @@ From here:
 - [Secure Your Agent](secure-your-agent.livemd) if you landed here first —
   streaming and eliciting both inherit its authentication and authority
   rules;
-- [A2A endpoint contract](../docs/reference/a2a-endpoint-contract.md) for how
+- [A2A endpoint contract](../../docs/reference/a2a-endpoint-contract.md) for how
   these map onto the wire (`message/stream` SSE frames,
   `TASK_STATE_INPUT_REQUIRED`, resume-by-task-id);
-- [Message lifecycle](../docs/explanation/message-lifecycle.md) for the
+- [Message lifecycle](../../docs/explanation/message-lifecycle.md) for the
   dispatch-to-receipt pipeline underneath it all.

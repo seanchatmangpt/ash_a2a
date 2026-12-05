@@ -20,7 +20,7 @@ two are configured separately and fail closed independently.
 ## Setup
 
 ```elixir
-Mix.install([{:ash, "~> 3.0"}, {:ash_a2a, "~> 26.11.17"}, {:plug, "~> 1.16"}],
+Mix.install([{:ash, "~> 3.0"}, {:ash_a2a, "~> 26.12.1"}, {:plug, "~> 1.16"}],
   consolidate_protocols: false,
   config: [
     ash: [
@@ -277,8 +277,8 @@ From here:
 
 - [Stream and Elicit](stream-and-elicit.livemd) for lazy reads and
   `:input_required` resumes;
-- [Authenticate inbound A2A requests](../docs/how-to/authenticate-agent-requests.md)
+- [Authenticate inbound A2A requests](../../docs/how-to/authenticate-agent-requests.md)
   for the full trust-boundary discussion, broker backends, and the async
   (Oban) re-verification requirement;
-- [A2A endpoint reference](../docs/reference/a2a-endpoint-contract.md) for
+- [A2A endpoint reference](../../docs/reference/a2a-endpoint-contract.md) for
   error codes and metadata merge order.

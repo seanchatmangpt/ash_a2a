@@ -128,8 +128,9 @@ or internal network reach leaves the process.
 Steps:
 
 1. Cap body size. The standalone `AshA2A.Transport.Plug` HTTP+JSON surface refuses
-   bodies over `:max_body_bytes` (default 1_000_000) with 400
-   `invalid_request("Body too large")` (`lib/ash_a2a/transport/http_json.ex`).
+   bodies over `:max_body_bytes` (default 1_000_000) with 413
+   `invalid_request("Body too large")`
+   (`lib/ash_a2a/transport/http_json.ex:2366`).
    The owned transport wrapper reads with `Plug.Conn.read_body/2` and answers a
    body that overflows the read limit with the JSON-RPC parse error
    ("Body too large") instead of buffering it

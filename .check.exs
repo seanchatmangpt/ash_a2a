@@ -89,9 +89,20 @@ stages =
          File.mkdir_p!("tmp")
          V1ConformanceReport.run(["--out", out])
          totals = out |> File.read!() |> JSON.decode!() |> Map.fetch!("totals")
-         fail = Map.get(totals, "fail")
-         IO.puts("[conformance] totals.fail = " <> to_string(fail))
-         if fail in [nil, 0], do: IO.puts("[conformance] GATE PASS"), else: exit({:shutdown, 1})
+         # Fail-closed verdict: an integer fail count AND total > 0 are both
+         # required, so a missing key or an empty report cannot pass.
+         verdict = fn
+           %{"fail" => 0, "total" => total} when is_integer(total) and total > 0 -> :pass
+           _ -> :refuse
+         end
+         # Control: the verdict must refuse these shapes, else the gate is vacuous.
+         controls = [%{}, %{"fail" => nil, "total" => 3}, %{"fail" => 0, "total" => 0}, %{"fail" => 0}, %{"fail" => 1, "total" => 3}]
+         if Enum.any?(controls, &(verdict.(&1) == :pass)) do
+           IO.puts("[conformance] VACUOUS GATE: control shape passed")
+           exit({:shutdown, 1})
+         end
+         IO.puts("[conformance] totals = " <> inspect(totals))
+         if verdict.(totals) == :pass, do: IO.puts("[conformance] GATE PASS"), else: exit({:shutdown, 1})
          """
        ]
      ]},
@@ -183,7 +194,7 @@ Enum.each(results, fn
 end)
 
 if failed? do
-  skipped = full -- (requested -- Enum.map(results, fn {s, _} -> s end))
+  skipped = requested -- Enum.map(results, fn {s, _} -> s end)
 
   if skipped != [] do
     IO.puts("  SKIPPED (halted after first failure): #{Enum.join(skipped, ", ")}")

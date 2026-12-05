@@ -8,8 +8,8 @@ supported.
 
 | Version | Supported | Notes |
 |---|---|---|
-| latest `26.11.x` on Hex | yes | fixes are backported only to the newest release |
-| older `26.11.x`, and all `26.9.x`/`26.10.x` | no | upgrade to the newest release |
+| latest `26.12.x` on Hex | yes | fixes are backported only to the newest release |
+| older `26.12.x`, all `26.11.x`, and all `26.9.x`/`26.10.x` | no | upgrade to the newest release |
 | `main` (unreleased) | best effort | may be ahead of Hex; see [CHANGELOG](CHANGELOG.md) |
 
 The [CHANGELOG](CHANGELOG.md) names the first Hex version that carries each
@@ -119,6 +119,32 @@ Production hardening checklist (see
   if the semantic surface is enabled.
 - Never set `:allow_legacy_authority_policy` in production.
 - Bound request bodies at the endpoint (`Plug.Parsers`, `length:`).
+
+### `allow_anonymous`
+
+Default `false`. `AshA2A.Transport.Principal.allow_anonymous?/1` takes a boolean
+`:allow_anonymous` from call opts, else `config :ash_a2a, :allow_anonymous`; non-`true`
+junk is `false`, and it is resolved at call time (`lib/ash_a2a/transport/principal.ex:77-82`).
+The gRPC server refuses an anonymous caller with `UNAUTHENTICATED` (status 16) unless it is
+allowed (`lib/ash_a2a/transport/grpc/server.ex:923-956`). `AshA2A.Doctor` warns when the
+application config is `true` (`lib/ash_a2a/doctor.ex:274-280`).
+
+### `:fetch_policy`
+
+Egress admission for URLs taken from remote documents (agent cards, OIDC `jwks_uri`,
+discovery and introspection endpoints), in `lib/ash_a2a/protocol/fetch_policy.ex`:
+
+- `require_https` and `block_private_ips` both default to `true` (`fetch_policy.ex:57-59`).
+- Per-module overrides nest under `:card_cache`, `:security_validators`, `:oidc_discovery`.
+- Also accepts `:allow_cidrs` and `:resolver`, forwarded to `WebhookPolicy`
+  (`fetch_policy.ex:26-27, 57-59`).
+- Redirects are never followed by callers (`fetch_policy.ex:29-30`).
+
+### `max_body_bytes`
+
+Default `1_000_000` on both `AshA2A.Transport.Plug` (`lib/ash_a2a/transport/plug.ex:142`)
+and the HTTP+JSON transport (`lib/ash_a2a/transport/http_json.ex:194,261`). An over-cap
+HTTP+JSON body is refused with 413 (`http_json.ex:2366`).
 
 - The default receipt store is in-memory; production durability wants
   `config :ash_a2a, :receipt_store, AshA2A.ReceiptStore.Ekv` with a real
