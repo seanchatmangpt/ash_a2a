@@ -90,12 +90,12 @@ Reference pages in this quadrant:
   and its writer, for per-task event replay.
 - [Environment setup](environment-setup.md) — build a development environment and run the
   verification script.
-- [Fuzz findings v26.11.15](fuzz-findings-v26.11.15.md) — wire decoder fuzz findings.
-- [Security review v26.11.15](security-review-v26.11.15.md) — adversarial review of the
+- [Fuzz findings v26.11.15](../archive/v26.11.15/fuzz-findings-v26.11.15.md) — wire decoder fuzz findings.
+- [Security review v26.11.15](../archive/v26.11.15/security-review-v26.11.15.md) — adversarial review of the
   v26.11.15 code.
-- [Release readiness v26.11.15](release-readiness-v26.11.15.md) — remaining release
+- [Release readiness v26.11.15](../archive/v26.11.15/release-readiness-v26.11.15.md) — remaining release
   blockers and the verification commands; a checklist, not a release claim.
-- [Generated reference](generated/README.md) — machine-rendered skeletons; never
+- [Code surface reference](code_surface/README.md) — machine-rendered skeletons; never
   hand-edited.
 
 The module rows below cover the dispatch-relevant public surface with its

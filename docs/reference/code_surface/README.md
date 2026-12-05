@@ -16,7 +16,7 @@ GENERATED — do not hand-edit the reference tables.
   /Users/sac/ggen-marketplace/packs/rust-doc-hdit-pack/target/release/doc-hdit scaffold \
     --code /tmp/hdit/ash_a2a.code.v3.json \
     --templates /Users/sac/ggen-marketplace/packs/rust-doc-hdit-pack/templates \
-    --out /Users/sac/ash_a2a/docs/reference/generated
+    --out /Users/sac/ash_a2a/docs/reference/code_surface
   ```
 
 - The reference tables under `reference.md` are rigid (see the

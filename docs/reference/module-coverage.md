@@ -5,7 +5,7 @@ Standing: PARTIAL
 Index of public module families under `lib/ash_a2a` that lack a dedicated
 reference doc. Entries list file and directory names only; no behavior is
 described here. Standing `undocumented` means no per-module doc exists
-outside `docs/reference/generated/reference.md` (generated) and the
+outside `docs/reference/code_surface/reference.md` (generated) and the
 excluded `docs/archive`, `docs/sjira` trees.
 
 Method: `ls lib/ash_a2a/<family>`; `grep -rlE` for the module namespace and
@@ -256,5 +256,5 @@ Existing coverage: partial: referenced by RFC/assurance/conformance docs; no per
 ## See Also
 
 - [Reference index](index.md)
-- Generated reference (`generated/reference.md`)
+- Code surface reference (`code_surface/reference.md`)
 - [Ingress attestation](ingress-attestation.md)
