@@ -87,7 +87,11 @@ defmodule AshA2A.RuntimeHardeningTest do
                  consequence_kernel/prepared_effect_store/journal.ex
                  consequence_kernel/effect_claim_store/durable_file.ex)
 
-      {out, _rc} = System.cmd("bash", ["scripts/sleep_gate.sh"], stderr_to_stdout: true)
+      {out, rc} = System.cmd("bash", ["scripts/sleep_gate.sh"], stderr_to_stdout: true)
+
+      # rc 2 = gate refused to run (rg missing / rg failure); 0 or 1 = gate actually scanned.
+      assert rc in [0, 1], "sleep_gate did not scan (rc=#{rc}): #{out}"
+      assert out =~ "sleep_gate:", "sleep_gate produced no verdict line: #{inspect(out)}"
 
       for f <- owned do
         refute out =~ "lib/ash_a2a/" <> f
@@ -170,17 +174,25 @@ defmodule AshA2A.RuntimeHardeningTest do
       end
     end
 
+    defmodule PassScorer do
+      @moduledoc false
+      def ok(_view, _case), do: true
+      def nope(_view, _case), do: false
+    end
+
     test "well-formed scorers still pass" do
-      assert [%{verdict: "PASS"}, %{verdict: "PASS"}] =
+      mod = "AshA2A.RuntimeHardeningTest.PassScorer"
+
+      assert [%{verdict: "PASS"}, %{verdict: "PASS"}, %{verdict: "FAIL"}] =
                Scorers.run(
                  [
                    %{"type" => "exact", "value" => "hello"},
-                   %{"type" => "custom", "module" => "Kernel", "function" => "is_map"}
+                   %{"type" => "custom", "module" => mod, "function" => "ok"},
+                   %{"type" => "custom", "module" => mod, "function" => "nope"}
                  ],
                  %{@view | text: "hello"},
                  %{}
                )
-               |> then(fn [a, b] -> [a, %{b | verdict: "PASS"}] end)
     end
   end
 

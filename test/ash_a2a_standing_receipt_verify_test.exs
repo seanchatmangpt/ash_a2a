@@ -9,16 +9,43 @@ defmodule AshA2a.StandingReceiptVerifyTest do
   # identity — the happy-path court re-mints under a fresh key instead).
   @attestation Path.join(@repo, "docs/sjira/v26.10.8/STANDING-RECEIPT.attestation.json")
 
-  @attest_bin "/Users/sac/graphlaw/target/debug/graphlaw-attest"
+  # ASH_A2A_ATTEST_PATH overrides; default is the sibling graphlaw checkout
+  # relative to this repo (no hardcoded absolute path).
+  @attest_bin (case System.get_env("ASH_A2A_ATTEST_PATH") do
+                 p when p in [nil, ""] ->
+                   Path.expand("../graphlaw/target/debug/graphlaw-attest", @repo)
 
-  # Loud skip (never a faked pass) when the sibling graphlaw build is absent.
-  @happy_skip if File.exists?(@attest_bin),
-                do: false,
-                else: "SKIP: graphlaw-attest not built at #{@attest_bin}"
+                 p ->
+                   Path.expand(p)
+               end)
+
+  # ASH_A2A_REQUIRE_ATTEST=1: a missing attestation binary/fixture FAILS the
+  # test (typed message). Default: LOUD skip with a reason (never a faked pass).
+  @require_attest System.get_env("ASH_A2A_REQUIRE_ATTEST") == "1"
+  @happy_skip (cond do
+                 @require_attest ->
+                   false
+
+                 File.exists?(@attest_bin) ->
+                   false
+
+                 true ->
+                   "SKIP: graphlaw-attest not built at #{@attest_bin} " <>
+                     "(set ASH_A2A_ATTEST_PATH, or ASH_A2A_REQUIRE_ATTEST=1 to fail instead)"
+               end)
 
   @tag :tmp_dir
   @tag skip: @happy_skip
   test "verifies a receipt attested by the CURRENT graphlaw-attest (exit 0, VERIFIED)", context do
+    if @require_attest do
+      assert File.exists?(@attest_bin),
+             "ATTEST_BIN_MISSING: ASH_A2A_REQUIRE_ATTEST=1 but graphlaw-attest not found " <>
+               "at #{@attest_bin} (set ASH_A2A_ATTEST_PATH)"
+
+      assert File.exists?(@attestation),
+             "ATTESTATION_FIXTURE_MISSING: #{@attestation}"
+    end
+
     %{tmp_dir: tmp} = context
     out = tmp <> "/receipt.md"
     File.cp!(@receipt, out)

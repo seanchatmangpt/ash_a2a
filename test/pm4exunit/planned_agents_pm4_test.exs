@@ -2,6 +2,38 @@
 #
 # SPDX-License-Identifier: MIT
 
+defmodule AshA2A.PlannedAgentsPm4Test.AuthedBinding do
+  @moduledoc """
+  Real `AshA2A.Protocol.Plug.Auth` (Bearer, real verify callback accepting
+  exactly one token) in front of the real HTTP+JSON binding: every caller must
+  present the token, nothing is admitted anonymously.
+  """
+
+  @behaviour Plug
+
+  @token "pm4-planned-agents-token"
+  @schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+
+  def headers, do: [{"authorization", "Bearer " <> @token}]
+
+  def verify("bearer_auth", @token, _conn), do: {:ok, %{id: "pm4-planner"}}
+  def verify(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  @impl Plug
+  def init(opts) do
+    %{
+      auth: AshA2A.Protocol.Plug.Auth.init(schemes: @schemes, verify: &__MODULE__.verify/3),
+      binding: AshA2A.Transport.HTTPJSON.init(opts)
+    }
+  end
+
+  @impl Plug
+  def call(conn, %{auth: auth, binding: binding}) do
+    conn = AshA2A.Protocol.Plug.Auth.call(conn, auth)
+    if conn.halted, do: conn, else: AshA2A.Transport.HTTPJSON.call(conn, binding)
+  end
+end
+
 defmodule AshA2A.PlannedAgentsPm4Test do
   @moduledoc """
   Plan-driven multi-agent interaction, no LLM and no hard-coded hand-off.
@@ -23,7 +55,7 @@ defmodule AshA2A.PlannedAgentsPm4Test do
 
   alias AshA2A.Protocol.{Client, Task}
   alias AshA2A.Test.{AgentSupervisorCase, EphemeralHttp}
-  alias AshA2A.Transport.HTTPJSON, as: Binding
+  alias AshA2A.PlannedAgentsPm4Test.AuthedBinding, as: Binding
   alias AshPPlan.FOND
   alias AshPPlan.FOND.Synthesis
 
@@ -91,11 +123,9 @@ defmodule AshA2A.PlannedAgentsPm4Test do
     clients =
       Map.new(@agents, fn {role, agent} ->
         server =
-          EphemeralHttp.start!(
-            {Binding, Binding.init(agent: agent, base_url: "http://127.0.0.1/#{role}")}
-          )
+          EphemeralHttp.start!({Binding, agent: agent, base_url: "http://127.0.0.1/#{role}"})
 
-        {role, Client.new(server.base_url, transport: :http_json)}
+        {role, Client.new(server.base_url, transport: :http_json, headers: Binding.headers())}
       end)
 
     %{clients: clients}

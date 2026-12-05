@@ -2,6 +2,39 @@
 #
 # SPDX-License-Identifier: MIT
 
+defmodule AshA2A.MultiAgentPm4Test.AuthedBinding do
+  @moduledoc """
+  Real `AshA2A.Protocol.Plug.Auth` (Bearer, real verify callback accepting
+  exactly one token) in front of the real HTTP+JSON binding: every caller must
+  present the token, nothing is admitted anonymously.
+  """
+
+  @behaviour Plug
+
+  @token "pm4-multi-agent-token"
+  @schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+
+  def token, do: @token
+  def headers, do: [{"authorization", "Bearer " <> @token}]
+
+  def verify("bearer_auth", @token, _conn), do: {:ok, %{id: "pm4-operator"}}
+  def verify(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  @impl Plug
+  def init(opts) do
+    %{
+      auth: AshA2A.Protocol.Plug.Auth.init(schemes: @schemes, verify: &__MODULE__.verify/3),
+      binding: AshA2A.Transport.HTTPJSON.init(opts)
+    }
+  end
+
+  @impl Plug
+  def call(conn, %{auth: auth, binding: binding}) do
+    conn = AshA2A.Protocol.Plug.Auth.call(conn, auth)
+    if conn.halted, do: conn, else: AshA2A.Transport.HTTPJSON.call(conn, binding)
+  end
+end
+
 defmodule AshA2A.MultiAgentPm4Test do
   @moduledoc """
   Process-conformance of three real `AshA2A.Agent`s (intake, review, fulfil)
@@ -21,7 +54,7 @@ defmodule AshA2A.MultiAgentPm4Test do
 
   alias AshA2A.Protocol.{Client, Task}
   alias AshA2A.Test.{AgentSupervisorCase, EphemeralHttp}
-  alias AshA2A.Transport.HTTPJSON, as: Binding
+  alias AshA2A.MultiAgentPm4Test.AuthedBinding, as: Binding
 
   @agents %{
     intake: AshA2A.MultiAgentPm4Test.IntakeAgent,
@@ -36,11 +69,12 @@ defmodule AshA2A.MultiAgentPm4Test do
     clients =
       Map.new(@agents, fn {role, agent} ->
         server =
-          EphemeralHttp.start!(
-            {Binding, Binding.init(agent: agent, base_url: "http://127.0.0.1/#{role}")}
-          )
+          EphemeralHttp.start!({Binding, agent: agent, base_url: "http://127.0.0.1/#{role}"})
 
-        {role, {server.base_url, Client.new(server.base_url, transport: :http_json)}}
+        client =
+          Client.new(server.base_url, transport: :http_json, headers: Binding.headers())
+
+        {role, {server.base_url, client}}
       end)
 
     urls = Map.new(clients, fn {r, {u, _}} -> {r, u} end)
@@ -118,10 +152,17 @@ defmodule AshA2A.MultiAgentPm4Test do
   test "agent cards are distinct per agent", %{urls: urls} do
     names =
       for {_role, url} <- urls do
-        {:ok, card} = Client.discover(url)
+        {:ok, card} = Client.discover(url, headers: Binding.headers())
         card.name
       end
 
     assert length(Enum.uniq(names)) == 3
+  end
+
+  test "an unauthenticated caller is refused by every agent", %{urls: urls} do
+    for {_role, url} <- urls do
+      anonymous = Client.new(url, transport: :http_json)
+      assert {:error, _} = Client.send_message(anonymous, "new order")
+    end
   end
 end

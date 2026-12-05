@@ -108,12 +108,16 @@ defmodule AshA2A.TelemetryBridge.PPlanHazardTest do
   describe "shared vocabulary with latency-hazard-radar ontology" do
     # A missing pack on disk is a LOUD skip (IO.warn above + skip reason),
     # never a silent pass and never an assertion failure of the pack's absence.
-    @tag skip:
-           if(is_nil(@pack_ontology_path),
-             do: "LOUD SKIP: pack ontology.ttl not on disk",
-             else: false
-           )
+    @tag :requires_hazard_ontology
     test "bridge defaults mirror the pack's pinned threshold and refusal atom" do
+      if is_nil(@pack_ontology_path) do
+        flunk(
+          "MISSING PREREQUISITE: latency-hazard-radar ontology.ttl not found in " <>
+            "#{inspect(@pack_ontology_candidates)}; exclude with " <>
+            "`mix test --exclude requires_hazard_ontology`"
+        )
+      end
+
       source = File.read!(Path.expand(@pack_ontology_path))
 
       assert source =~ "urn:latency-hazard-radar:", "pack namespace declaration missing"

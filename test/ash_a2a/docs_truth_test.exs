@@ -278,9 +278,9 @@ defmodule AshA2A.DocsTruthTest do
     @readme_dsl_contract [
       "extensions: [AshA2A]",
       "use Ash.Resource",
-      "uuid_primary_key(:id)",
-      "attribute(:message, :string, public?: true)",
-      "defaults([:read])",
+      "uuid_primary_key :id",
+      "attribute :message, :string, public?: true",
+      "defaults [:read]",
       "use Ash.Domain, extensions: [AshA2A]"
     ]
 
@@ -292,7 +292,7 @@ defmodule AshA2A.DocsTruthTest do
       missing = Enum.reject(@readme_dsl_contract, &String.contains?(dsl_block, &1))
       assert missing == [], "README DSL block lost documented parts: #{inspect(missing)}"
 
-      assert readme =~ "AshA2A.Dispatcher.dispatch(:echo, message, MyApp.Echo)"
+      assert readme =~ "use AshA2A.Agent"
     end
 
     test "the README's dispatch example result is real (executed on the identical fixture)" do

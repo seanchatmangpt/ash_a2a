@@ -13,14 +13,14 @@ defmodule AshA2A.TckAssertScriptTest do
   @fixture Path.expand("fixtures/tck/compatibility_sample.json", __DIR__)
   @root Path.expand("..", __DIR__)
 
-  defp python, do: System.find_executable("python3")
-
-  defp run_script(path) do
-    case python() do
-      nil -> {:skip, "python3 not on PATH"}
-      py -> System.cmd(py, [@script, path], stderr_to_stdout: true)
-    end
+  # V2611-530: python3 absence is a loud FAIL, never a silent pass; the TCK
+  # expected-failures gate must actually execute.
+  defp python do
+    System.find_executable("python3") ||
+      flunk("[LOUD_SKIP] python3 not on PATH: scripts/tck_assert.py gate not exercised")
   end
+
+  defp run_script(path), do: System.cmd(python(), [@script, path], stderr_to_stdout: true)
 
   defp tmp_json(map) do
     path = Path.join(System.tmp_dir!(), "w13_tck_#{System.unique_integer([:positive])}.json")
@@ -30,51 +30,36 @@ defmodule AshA2A.TckAssertScriptTest do
   end
 
   test "fixture: SHOULD failure and not_tested do not fail; counts printed" do
-    case run_script(@fixture) do
-      {:skip, why} ->
-        IO.puts("[SKIP] #{why}")
-
-      {out, status} ->
-        assert status == 0, out
-        assert out =~ "pass=2 fail=1 not_tested=1 skipped=1 manual=1 must_fail=0"
-    end
+    {out, status} = run_script(@fixture)
+    assert status == 0, out
+    assert out =~ "pass=2 fail=1 not_tested=1 skipped=1 manual=1 must_fail=0"
   end
 
   test "a failed MUST requirement exits 1" do
     path =
       tmp_json(%{"requirements" => [%{"id" => "X", "level" => "MUST", "status" => "FAILED"}]})
 
-    case run_script(path) do
-      {:skip, why} -> IO.puts("[SKIP] #{why}")
-      {out, status} -> assert {status, out =~ "must_fail=1"} == {1, true}
-    end
+    {out, status} = run_script(path)
+    assert {status, out =~ "must_fail=1"} == {1, true}
   end
 
   test "aggregate count schema with MUST failures exits 1, clean exits 0" do
     bad = tmp_json(%{"MUST" => %{"PASS" => 3, "FAILED" => 1}})
     ok = tmp_json(%{"MUST" => %{"PASS" => 3, "FAILED" => 0}, "SHOULD" => %{"FAILED" => 2}})
 
-    case {run_script(bad), run_script(ok)} do
-      {{:skip, why}, _} ->
-        IO.puts("[SKIP] #{why}")
-
-      {{_, bad_status}, {_, ok_status}} ->
-        assert bad_status == 1
-        assert ok_status == 0
-    end
+    {_, bad_status} = run_script(bad)
+    {_, ok_status} = run_script(ok)
+    assert bad_status == 1
+    assert ok_status == 0
   end
 
   test "unrecognized schema and missing file fail closed (exit 2)" do
     junk = tmp_json(%{"hello" => "world"})
 
-    case {run_script(junk), run_script("/nonexistent/compat.json")} do
-      {{:skip, why}, _} ->
-        IO.puts("[SKIP] #{why}")
-
-      {{_, s1}, {_, s2}} ->
-        assert s1 == 2
-        assert s2 == 2
-    end
+    {_, s1} = run_script(junk)
+    {_, s2} = run_script("/nonexistent/compat.json")
+    assert s1 == 2
+    assert s2 == 2
   end
 
   describe "expected failures (scripts/tck_expected_failures.json)" do
@@ -91,28 +76,19 @@ defmodule AshA2A.TckAssertScriptTest do
     end
 
     defp run_expected(path, sha \\ @sha) do
-      case python() do
-        nil ->
-          :skip
-
-        py ->
-          System.cmd(
-            py,
-            [@script, path, "--expected-failures", @expected, "--tck-sha", sha],
-            stderr_to_stdout: true
-          )
-      end
+      System.cmd(
+        python(),
+        [@script, path, "--expected-failures", @expected, "--tck-sha", sha],
+        stderr_to_stdout: true
+      )
     end
 
     test "the listed id failing is tolerated; the list names both requirements" do
-      case run_expected(report(%{"HTTP_JSON-SVC-001" => "FAIL", "CARD-DISC-001" => "PASS"})) do
-        :skip ->
-          :ok
+      {out, status} =
+        run_expected(report(%{"HTTP_JSON-SVC-001" => "FAIL", "CARD-DISC-001" => "PASS"}))
 
-        {out, status} ->
-          assert status == 0, out
-          assert out =~ "expected_fail=1 unexpected_fail=0"
-      end
+      assert status == 0, out
+      assert out =~ "expected_fail=1 unexpected_fail=0"
 
       entry =
         @expected |> File.read!() |> Jason.decode!() |> Map.fetch!("expected_failures") |> hd()
@@ -122,27 +98,20 @@ defmodule AshA2A.TckAssertScriptTest do
     end
 
     test "an unlisted failure fails, even when the listed one also fails" do
-      case run_expected(report(%{"HTTP_JSON-SVC-001" => "FAIL", "CARD-DISC-001" => "FAIL"})) do
-        :skip ->
-          :ok
+      {out, status} =
+        run_expected(report(%{"HTTP_JSON-SVC-001" => "FAIL", "CARD-DISC-001" => "FAIL"}))
 
-        {out, status} ->
-          assert {status, out} |> elem(0) == 1 and out =~ "unexpected failure CARD-DISC-001"
-      end
+      assert status == 1 and out =~ "unexpected failure CARD-DISC-001"
     end
 
     test "a listed id that starts passing fails so the list cannot rot" do
-      case run_expected(report(%{"HTTP_JSON-SVC-001" => "PASS"})) do
-        :skip -> :ok
-        {out, status} -> assert status == 1 and out =~ "no longer fails"
-      end
+      {out, status} = run_expected(report(%{"HTTP_JSON-SVC-001" => "PASS"}))
+      assert status == 1 and out =~ "no longer fails"
     end
 
     test "on a TCK commit the entry does not name, the failure is unlisted" do
-      case run_expected(report(%{"HTTP_JSON-SVC-001" => "FAIL"}), "263b9cfa") do
-        :skip -> :ok
-        {out, status} -> assert status == 1 and out =~ "unexpected failure HTTP_JSON-SVC-001"
-      end
+      {out, status} = run_expected(report(%{"HTTP_JSON-SVC-001" => "FAIL"}), "263b9cfa")
+      assert status == 1 and out =~ "unexpected failure HTTP_JSON-SVC-001"
     end
   end
 
