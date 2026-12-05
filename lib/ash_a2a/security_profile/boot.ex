@@ -91,10 +91,17 @@ defmodule AshA2A.SecurityProfile.Boot do
     }
   end
 
-  @doc "Reads the real application env into a snapshot."
-  @spec snapshot() :: snapshot()
-  def snapshot do
-    %{
+  @doc """
+  Reads the application environment into a security profile snapshot.
+
+  Accepts optional `overrides` (keyword list or map) to evaluate per-domain or
+  caller-supplied configuration without mutating global application env.
+  """
+  @spec snapshot(keyword() | map()) :: snapshot()
+  def snapshot(overrides \\ []) do
+    overrides_map = Map.new(overrides)
+
+    base = %{
       outbox_key: AshA2A.ReceiptOutbox.integrity_key(),
       claim_store: Application.get_env(:ash_a2a, :claim_store),
       claim_store_dir: Application.get_env(:ash_a2a, :claim_store_dir),
@@ -109,6 +116,14 @@ defmodule AshA2A.SecurityProfile.Boot do
       kill_switch_class: Application.get_env(:ash_a2a, :kill_switch_class),
       authority_policy: Application.get_env(:ash_a2a, :authority_policy)
     }
+
+    merged = Map.merge(base, overrides_map)
+
+    if Map.has_key?(overrides_map, :authority_broker) do
+      Map.update!(merged, :authority_broker, &broker_module/1)
+    else
+      merged
+    end
   end
 
   @doc """
@@ -274,4 +289,5 @@ defmodule AshA2A.SecurityProfile.Boot do
 
   defp broker_module({m, _}) when is_atom(m), do: m
   defp broker_module(m) when is_atom(m), do: m
+  defp broker_module(_), do: nil
 end

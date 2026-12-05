@@ -152,13 +152,44 @@ defmodule AshA2A.SPIFFE.TrustBundle do
   end
 
   @doc """
-  SHA-256 digest over the concatenated DER bundle roots — the content identity
-  of the bundle: stable across re-delivery of the same roots, changed by any
-  root substitution.
+  SHA-256 digest over the length-framed DER bundle roots (each DER is prefixed
+  with its 4-byte big-endian byte size) — the content identity of the bundle:
+  stable across re-delivery of the same roots, changed by any root
+  substitution, and changed by regrouping the same bytes into different
+  certificate boundaries.
   """
   @spec digest([der()]) :: binary()
-  def digest(certs) when is_list(certs),
-    do: :crypto.hash(:sha256, certs)
+  def digest(certs) when is_list(certs) do
+    framed = for der <- certs, into: <<>>, do: <<byte_size(der)::32-big, der::binary>>
+    :crypto.hash(:sha256, framed)
+  end
+
+  @doc """
+  URI subjectAltName entries of a DER certificate (strings, in certificate
+  order). Undecodable material or a certificate with no SAN yields `[]`
+  (fail-closed for callers requiring a SAN).
+  """
+  @spec uri_sans(der()) :: [String.t()]
+  def uri_sans(der) when is_binary(der) do
+    case :public_key.pkix_decode_cert(der, :otp) do
+      {:OTPCertificate, tbs, _sig_alg, _} ->
+        tbs
+        |> elem(10)
+        |> List.wrap()
+        |> Enum.flat_map(fn
+          {:Extension, {2, 5, 29, 17}, _critical, names} when is_list(names) ->
+            for {:uniformResourceIdentifier, uri} <- names, do: to_string(uri)
+
+          _ ->
+            []
+        end)
+
+      _ ->
+        []
+    end
+  rescue
+    _ -> []
+  end
 
   ## ------------------------------------------------------------------
   ## Certificate field extraction (:public_key OTP records)

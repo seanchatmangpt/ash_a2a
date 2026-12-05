@@ -35,6 +35,11 @@ defmodule AshA2A.SPIFFE.WorkloadWatcher do
   @default_rotation_lead_ms 30_000
   @default_reconnect_backoff_ms 500
   @connect_timeout_ms 5_000
+  @max_frame_bytes 16 * 1024 * 1024
+  @max_backoff_doublings 6
+  @max_reconnect_backoff_ms 30_000
+  @max_varint_bytes 10
+  @max_certs_per_update 256
 
   @typedoc "see `AshA2A.SPIFFE.SvidValidator` (:bundle_source contract)"
   @type bundle_projection :: %{
@@ -141,19 +146,28 @@ defmodule AshA2A.SPIFFE.WorkloadWatcher do
     state = %{
       socket_path: Keyword.get(opts, :socket_path, @default_socket_path),
       trust_domain: Keyword.get(opts, :trust_domain),
-      rotation_lead_ms: Keyword.get(opts, :rotation_lead_ms, @default_rotation_lead_ms),
+      rotation_lead_ms:
+        non_neg_int(Keyword.get(opts, :rotation_lead_ms), @default_rotation_lead_ms),
       reconnect_backoff_ms:
-        Keyword.get(opts, :reconnect_backoff_ms, @default_reconnect_backoff_ms),
+        pos_int(Keyword.get(opts, :reconnect_backoff_ms), @default_reconnect_backoff_ms),
+      reconnect_attempt: 0,
       socket: nil,
       buffer: <<>>,
       status: :connecting,
       bundle: nil,
       reconnect_ref: nil,
-      rotation_ref: nil
+      rotation_ref: nil,
+      last_rotation_ms: nil
     }
 
     {:ok, state, {:continue, :connect}}
   end
+
+  defp pos_int(v, _default) when is_integer(v) and v > 0, do: v
+  defp pos_int(_, default), do: default
+
+  defp non_neg_int(v, _default) when is_integer(v) and v >= 0, do: v
+  defp non_neg_int(_, default), do: default
 
   @impl GenServer
   def handle_continue(:connect, state) do
@@ -167,8 +181,10 @@ defmodule AshA2A.SPIFFE.WorkloadWatcher do
         # A SPIRE agent pushes the current X509SVIDUpdate immediately on stream
         # open, so every (re)connect doubles as a rotation refresh.
         Logger.info("SPIFFE WorkloadWatcher connected to #{state.socket_path}")
-        state = %{state | socket: socket, buffer: <<>>, status: :watching}
-        {:noreply, schedule_rotation(state)}
+        # No rotation is armed here: the push on stream open is admitted by
+        # apply_update/2, which arms the timer. Arming now would force-close
+        # before the push is processed (livelock when lifetime <= lead).
+        {:noreply, %{state | socket: socket, buffer: <<>>, status: :watching}}
 
       {:error, _reason} ->
         schedule_reconnect(state)
@@ -179,13 +195,20 @@ defmodule AshA2A.SPIFFE.WorkloadWatcher do
   def handle_info({:tcp, socket, data}, %{socket: socket} = state) do
     case :inet.setopts(socket, active: :once) do
       :ok ->
-        {frames, buffer} = state.buffer |> append(data) |> take_frames()
-        state = %{state | buffer: buffer}
-        state = Enum.reduce(frames, state, &apply_update/2)
-        {:noreply, state}
+        case state.buffer |> append(data) |> take_frames() do
+          {:ok, frames, buffer} ->
+            state = %{state | buffer: buffer}
+            {:noreply, Enum.reduce(frames, state, &apply_update/2)}
+
+          {:error, :frame_too_large} ->
+            Logger.warning("SPIFFE WorkloadWatcher refused oversized frame; reconnecting")
+            _ = :gen_tcp.close(socket)
+            schedule_reconnect(%{state | socket: nil, buffer: <<>>, status: :degraded})
+        end
 
       {:error, _closed} ->
-        schedule_reconnect(%{state | socket: nil, status: :degraded})
+        _ = :gen_tcp.close(socket)
+        schedule_reconnect(%{state | socket: nil, buffer: <<>>, status: :degraded})
     end
   end
 
@@ -215,20 +238,32 @@ defmodule AshA2A.SPIFFE.WorkloadWatcher do
   def handle_info(:rotate, %{bundle: %TrustBundle{} = bundle} = state) do
     now = System.system_time(:second)
 
-    if TrustBundle.due?(bundle, now, state.rotation_lead_ms) do
+    mono = System.monotonic_time(:millisecond)
+
+    interval_ok? =
+      is_nil(state.last_rotation_ms) or
+        mono - state.last_rotation_ms >= min_rotation_interval_ms(state)
+
+    if TrustBundle.due?(bundle, now, state.rotation_lead_ms) and interval_ok? do
       # Rotation due BEFORE expiry: force the agent to re-push fresh material
       # by dropping and reopening the stream — a SPIRE agent resends current
       # state on stream open. While the socket is already down the reconnect
-      # loop is the rotation path.
-      Logger.info("SPIFFE WorkloadWatcher forcing rotation before bundle expiry")
-
+      # loop is the rotation path (no further forced close; re-arm the timer).
       case state.socket do
         nil ->
-          schedule_reconnect(state)
+          {:noreply, schedule_rotation(state)}
 
         socket ->
-          :ok = :gen_tcp.close(socket)
-          schedule_reconnect(%{state | socket: nil, buffer: <<>>, status: :degraded})
+          Logger.info("SPIFFE WorkloadWatcher forcing rotation before bundle expiry")
+          _ = :gen_tcp.close(socket)
+
+          schedule_reconnect(%{
+            state
+            | socket: nil,
+              buffer: <<>>,
+              status: :degraded,
+              last_rotation_ms: mono
+          })
       end
     else
       {:noreply, schedule_rotation(state)}
@@ -236,6 +271,9 @@ defmodule AshA2A.SPIFFE.WorkloadWatcher do
   end
 
   def handle_info(:rotate, state), do: {:noreply, state}
+
+  # unknown messages never crash the watcher (it owns the only trust cache)
+  def handle_info(_other, state), do: {:noreply, state}
 
   @impl GenServer
   def handle_call(:trust_bundle, _from, state) do
@@ -253,15 +291,19 @@ defmodule AshA2A.SPIFFE.WorkloadWatcher do
   defp append(buffer, data), do: <<buffer::binary, data::binary>>
 
   # gRPC message framing: 1-byte compression flag, 4-byte big-endian length.
-  defp take_frames(buffer) when byte_size(buffer) < 5, do: {[], buffer}
+  # Returns {:ok, frames, rest} or {:error, :frame_too_large} when a declared
+  # frame length exceeds @max_frame_bytes (caller refuses + reconnects).
+  defp take_frames(buffer), do: take_frames(buffer, [])
 
-  defp take_frames(<<flag::8, len::32, payload::binary>>) when byte_size(payload) < len,
-    do: {[], <<flag::8, len::32, payload::binary>>}
+  defp take_frames(<<_flag::8, len::32, _::binary>>, _acc) when len > @max_frame_bytes,
+    do: {:error, :frame_too_large}
 
-  defp take_frames(<<_flag::8, len::32, payload::binary-size(len), rest::binary>>) do
-    {frames, buffer} = take_frames(rest)
-    {[payload | frames], buffer}
-  end
+  defp take_frames(buffer, acc) when byte_size(buffer) < 5, do: {:ok, Enum.reverse(acc), buffer}
+
+  defp take_frames(<<_flag::8, len::32, payload::binary-size(len), rest::binary>>, acc),
+    do: take_frames(rest, [payload | acc])
+
+  defp take_frames(buffer, acc), do: {:ok, Enum.reverse(acc), buffer}
 
   defp apply_update(payload, state) do
     case decode_update(payload) do
@@ -277,7 +319,8 @@ defmodule AshA2A.SPIFFE.WorkloadWatcher do
   defp admit_update(svid_fields, bundle_certs, state) do
     now = System.system_time(:second)
 
-    with {:ok, svids} <- parse_svids(svid_fields),
+    with :ok <- check_cert_count(svid_fields, bundle_certs),
+         {:ok, svids} <- parse_svids(svid_fields),
          {:ok, candidate} <- TrustBundle.from_update(svids, bundle_certs, now) do
       case TrustBundle.admit(state.bundle, candidate, now) do
         {:admitted, bundle} ->
@@ -286,11 +329,15 @@ defmodule AshA2A.SPIFFE.WorkloadWatcher do
               "(digest #{Base.encode16(bundle.digest, case: :lower)})"
           )
 
-          schedule_rotation(%{state | bundle: bundle})
+          schedule_rotation(%{state | bundle: bundle, reconnect_attempt: 0})
 
         {:retained, bundle} ->
           Logger.warning("SPIFFE WorkloadWatcher retained last-known-good bundle")
           schedule_rotation(%{state | bundle: bundle})
+
+        {:error, reason} ->
+          Logger.warning("SPIFFE WorkloadWatcher refused first delivery (#{inspect(reason)})")
+          state
       end
     else
       {:error, reason} ->
@@ -303,17 +350,52 @@ defmodule AshA2A.SPIFFE.WorkloadWatcher do
     end
   end
 
-  defp schedule_reconnect(state) do
-    ref = Process.send_after(self(), :reconnect, state.reconnect_backoff_ms)
-    {:noreply, %{state | reconnect_ref: ref, socket: nil, status: :degraded}}
+  # Exponential backoff bounded at base * 2^@max_backoff_doublings and
+  # @max_reconnect_backoff_ms; the attempt counter resets on an admitted push.
+  defp check_cert_count(svid_fields, bundle_certs) do
+    if length(svid_fields) > @max_certs_per_update or length(bundle_certs) > @max_certs_per_update,
+      do: {:error, :too_many_certificates},
+      else: :ok
   end
 
-  defp schedule_rotation(%{bundle: nil} = state), do: state
+  defp schedule_reconnect(state) do
+    if is_reference(state.reconnect_ref), do: Process.cancel_timer(state.reconnect_ref)
+    attempt = min(state.reconnect_attempt, @max_backoff_doublings)
+
+    delay =
+      min(
+        state.reconnect_backoff_ms * Bitwise.bsl(1, attempt),
+        max(@max_reconnect_backoff_ms, state.reconnect_backoff_ms)
+      )
+
+    ref = Process.send_after(self(), :reconnect, delay)
+
+    {:noreply,
+     %{
+       state
+       | reconnect_ref: ref,
+         socket: nil,
+         status: :degraded,
+         reconnect_attempt: state.reconnect_attempt + 1
+     }}
+  end
+
+  defp min_rotation_interval_ms(state), do: max(2 * state.reconnect_backoff_ms, 1_000)
 
   defp schedule_rotation(%{bundle: bundle} = state) do
     now = System.system_time(:second)
-    due_at = TrustBundle.rotation_due_at(bundle, now, state.rotation_lead_ms)
-    delay = max(due_at - now, 0)
+    # `rotation_due_at/3` is in epoch SECONDS; `Process.send_after/3` takes
+    # milliseconds. Due now -> fire at once; otherwise re-check no sooner
+    # than 1s (a sub-second lead would otherwise spin the mailbox). A due
+    # bundle waits the minimum rotation interval (>= reconnect backoff) so a
+    # fresh push is never discarded by an immediate forced rotate.
+    delay =
+      if TrustBundle.due?(bundle, now, state.rotation_lead_ms) do
+        min_rotation_interval_ms(state)
+      else
+        due_at = TrustBundle.rotation_due_at(bundle, now, state.rotation_lead_ms)
+        max(due_at - now, 1) * 1000
+      end
 
     if is_reference(state.rotation_ref), do: Process.cancel_timer(state.rotation_ref)
 
@@ -355,24 +437,35 @@ defmodule AshA2A.SPIFFE.WorkloadWatcher do
       case parse_svid(payload) do
         {:ok, svid} -> {:cont, {:ok, [svid | acc]}}
         :error -> {:halt, {:error, :invalid_svid_frame}}
+        {:error, _} = error -> {:halt, error}
       end
     end)
   end
 
+  # The protobuf spiffe_id is only admitted when it equals the leaf
+  # certificate's single URI SAN; mismatch or missing SAN refuses the delivery
+  # (caller retains last-known-good).
   defp parse_svid(payload) do
     with {:ok, fields} <- walk(payload, %{}, &collect_svid_field/4),
          spiffe_id when is_binary(spiffe_id) <- Map.get(fields, :spiffe_id),
          {:ok, identity} <- Identity.parse(spiffe_id),
          cert when is_binary(cert) <- Map.get(fields, :cert) do
-      expires_at = TrustBundle.earliest_expiry([cert])
+      case TrustBundle.uri_sans(cert) do
+        [^spiffe_id] ->
+          {:ok,
+           %{
+             identity: identity,
+             cert: cert,
+             chain: Map.get(fields, :chain, []),
+             expires_at: TrustBundle.earliest_expiry([cert])
+           }}
 
-      {:ok,
-       %{
-         identity: identity,
-         cert: cert,
-         chain: Map.get(fields, :chain, []),
-         expires_at: expires_at
-       }}
+        [] ->
+          {:error, :svid_san_missing}
+
+        _ ->
+          {:error, :svid_san_mismatch}
+      end
     else
       _ -> :error
     end
@@ -460,6 +553,11 @@ defmodule AshA2A.SPIFFE.WorkloadWatcher do
   defp varint(<<0::1, value::7, rest::binary>>, shift, acc) do
     {:ok, acc ||| value <<< shift, rest}
   end
+
+  # unbounded continuation bytes would build a bignum from attacker input
+  defp varint(<<1::1, _value::7, _rest::binary>>, shift, _acc)
+       when shift >= 7 * (@max_varint_bytes - 1),
+       do: :error
 
   defp varint(<<1::1, value::7, rest::binary>>, shift, acc) do
     varint(rest, shift + 7, acc ||| value <<< shift)

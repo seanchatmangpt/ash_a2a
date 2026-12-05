@@ -73,6 +73,11 @@ defmodule AshA2A.Security.CMEK do
   AAD) is a typed refusal — never a crash, never a plaintext guess.
   """
   @spec decrypt_payload(envelope(), dek()) :: {:ok, binary()} | refusal()
+  def decrypt_payload(_envelope, dek) when not is_binary(dek) or byte_size(dek) != 32 do
+    {:error, :refused_cmek_tamper_detected,
+     "unwrapped DEK is not a 256-bit key; refusing without decryption"}
+  end
+
   def decrypt_payload(envelope, dek) do
     with :ok <- validate_envelope(envelope) do
       try do
@@ -86,7 +91,7 @@ defmodule AshA2A.Security.CMEK do
           false
         )
       rescue
-        _ ->
+        ErlangError ->
           {:error, :refused_cmek_tamper_detected,
            "AES-256-GCM authentication failed; ciphertext, tag, or IV was modified"}
       else

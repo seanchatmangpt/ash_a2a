@@ -100,10 +100,15 @@ defmodule AshA2A.AuthZEN.Monotonic do
   """
   @spec set(term()) :: set()
   def set(ids) when is_list(ids) do
-    ids |> Enum.map(&to_string/1) |> Enum.uniq() |> Enum.sort()
+    ids |> Enum.map(&stringify/1) |> Enum.uniq() |> Enum.sort()
   end
 
   def set(id), do: set([id])
+
+  # Total and fail-closed: a non-String.Chars term becomes its inspect form, which
+  # never equals a granted capability id, so it surfaces as excess -- never a raise.
+  defp stringify(id) when is_binary(id) or is_atom(id) or is_number(id), do: to_string(id)
+  defp stringify(other), do: inspect(other)
 
   @doc """
   The always-lawful projection: the child's effective set is the intersection

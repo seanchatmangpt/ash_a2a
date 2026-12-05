@@ -131,14 +131,14 @@ if Code.ensure_loaded?(Plug) do
            {:ok, _workload} <- workload_or_refuse(identity) do
         digest = Base.encode16(:crypto.hash(:sha256, root_der), case: :lower)
 
-        {:ok, attested} =
-          AttestedIdentity.from_verified(identity.uri,
-            svid_type: :x509,
-            bundle_digest: digest,
-            observed_at: System.system_time(:millisecond)
-          )
-
-        %{conn | assigns: Map.put(conn.assigns, opts.assign, attested)}
+        case AttestedIdentity.from_verified(identity.uri,
+               svid_type: :x509,
+               bundle_digest: digest,
+               observed_at: System.system_time(:millisecond)
+             ) do
+          {:ok, attested} -> assign(conn, opts.assign, attested)
+          {:error, _} -> refuse(conn, 401, :svid_malformed)
+        end
       else
         {:refuse, status, reason} -> refuse(conn, status, reason)
       end
@@ -147,8 +147,8 @@ if Code.ensure_loaded?(Plug) do
     # -- Accessors ----------------------------------------------------------------
 
     @doc "The verified SPIFFE identity stamped by this plug, or `nil`."
-    @spec get_spiffe_identity(Plug.Conn.t()) :: AttestedIdentity.t() | nil
-    def get_spiffe_identity(conn), do: conn.assigns[@default_assign]
+    @spec get_spiffe_identity(Plug.Conn.t(), atom()) :: AttestedIdentity.t() | nil
+    def get_spiffe_identity(conn, key \\ @default_assign), do: conn.assigns[key]
 
     @doc """
     The `/ns/<namespace>/sa/<service-account>` segments of a
@@ -270,12 +270,7 @@ if Code.ensure_loaded?(Plug) do
 
       results =
         for root <- roots do
-          {root,
-           case :public_key.pkix_path_validation(root, path, []) do
-             {:ok, _state} -> {:ok, root}
-             {:error, {:bad_cert, :cert_expired}} -> :svid_expired
-             {:error, _other} -> :svid_untrusted
-           end}
+          {root, validate_path(root, path)}
         end
 
       case Enum.find(results, &match?({_root, {:ok, _}}, &1)) do
@@ -291,6 +286,19 @@ if Code.ensure_loaded?(Plug) do
             {:refuse, 401, :svid_untrusted}
           end
       end
+    end
+
+    # Malformed anchor/intermediate DER from a bundle source must refuse, never raise.
+    defp validate_path(root, path) do
+      case :public_key.pkix_path_validation(root, path, []) do
+        {:ok, _state} -> {:ok, root}
+        {:error, {:bad_cert, :cert_expired}} -> :svid_expired
+        {:error, _other} -> :svid_untrusted
+      end
+    rescue
+      _ -> :svid_untrusted
+    catch
+      _kind, _reason -> :svid_untrusted
     end
 
     # -- Refusal response ----------------------------------------------------------

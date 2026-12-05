@@ -69,8 +69,8 @@ defmodule AshA2A.Egress.EndpointPolicy do
 
   defp basic_auth(_), do: []
 
-  defp ip_host({_, _, _, _} = ip), do: ip |> :inet.ntoa() |> to_string()
-  defp ip_host(ip), do: "[" <> (ip |> :inet.ntoa() |> to_string()) <> "]"
+  # Bare address; URI.to_string/1 adds the IPv6 brackets itself.
+  defp ip_host(ip), do: AshA2A.Protocol.FetchPolicy.pinned_host(ip)
 
   defp host_header(%URI{host: host, port: port, scheme: scheme}) do
     if URI.default_port(scheme) == port, do: host, else: "#{host}:#{port}"

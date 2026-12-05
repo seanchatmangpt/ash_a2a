@@ -190,7 +190,7 @@ defmodule AshA2A.Security.DataResidency do
   """
   @spec jurisdiction(workload(), keyword()) :: String.t() | nil
   def jurisdiction(workload, opts) when is_map(workload) do
-    opts[:data_jurisdiction] ||
+    normalize(opts[:data_jurisdiction]) ||
       fetch_tag(workload) ||
       fetch_metadata_tag(workload) ||
       nil
@@ -201,11 +201,11 @@ defmodule AshA2A.Security.DataResidency do
   # --- internals ---
 
   defp fetch_tag(workload) do
-    normalize(workload["data_jurisdiction"] || workload[:data_jurisdiction])
+    normalize(Map.get(workload, "data_jurisdiction") || Map.get(workload, :data_jurisdiction))
   end
 
   defp fetch_metadata_tag(workload) do
-    metadata = workload["metadata"] || workload[:metadata] || %{}
+    metadata = Map.get(workload, "metadata") || Map.get(workload, :metadata) || %{}
 
     metadata =
       case metadata do
@@ -213,19 +213,22 @@ defmodule AshA2A.Security.DataResidency do
         _ -> %{}
       end
 
-    normalize(metadata["data_jurisdiction"] || metadata[:data_jurisdiction])
+    normalize(Map.get(metadata, "data_jurisdiction") || Map.get(metadata, :data_jurisdiction))
   end
 
   defp normalize(nil), do: nil
 
-  defp normalize(tag) do
-    case to_string(tag) |> String.trim() do
+  defp normalize(tag) when is_binary(tag) or is_atom(tag) or is_number(tag) do
+    case tag |> to_string() |> String.trim() do
       "" -> nil
       tag -> tag
     end
-  rescue
-    _ -> nil
   end
+
+  # A tag of an unsupported shape (map, list, tuple...) is still a tag:
+  # inspect it so it cannot match any region and the workload is refused,
+  # never silently treated as untagged (fail-open).
+  defp normalize(tag), do: inspect(tag)
 
   defp node_region(opts) do
     region_from(opts[:node_region]) ||
@@ -251,9 +254,15 @@ defmodule AshA2A.Security.DataResidency do
         nil
 
       mod when is_atom(mod) ->
-        case mod.region() do
-          {:ok, region} -> region_from(region)
-          _ -> nil
+        # A raising/exiting provider is an unknown region (fail closed),
+        # never a crash in the admission path.
+        try do
+          case mod.region() do
+            {:ok, region} -> region_from(region)
+            _ -> nil
+          end
+        catch
+          _kind, _reason -> nil
         end
 
       _ ->

@@ -12,7 +12,16 @@ defmodule AshA2A.AuthZEN.Projection do
   alias AshA2A.AuthZEN.Types
   alias AshA2A.C2.PreparedEffect
 
-  def from_effect(%PreparedEffect{} = effect, context \\ %{}) when is_map(context) do
+  def from_effect(effect, context \\ %{})
+
+  def from_effect(%PreparedEffect{principal: p, capability: c}, context)
+      when is_map(context) and
+             (is_nil(p) or is_nil(c) or not (is_binary(p) or is_atom(p)) or
+                not (is_binary(c) or is_atom(c))) do
+    {:error, :invalid_effect}
+  end
+
+  def from_effect(%PreparedEffect{} = effect, context) when is_map(context) do
     with {:ok, portable} <- PreparedEffect.portable_view(effect) do
       {:ok,
        %Types.Request{
@@ -34,4 +43,6 @@ defmodule AshA2A.AuthZEN.Projection do
        }}
     end
   end
+
+  def from_effect(_effect, _context), do: {:error, :invalid_effect}
 end

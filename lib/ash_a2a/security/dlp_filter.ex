@@ -53,7 +53,7 @@ defmodule AshA2A.Security.DLPFilter do
   Redaction is idempotent: the filter never re-tokenizes its own `dlt1_`
   tokens, so a tokenized payload can be re-inspected safely.
 
-  Telemetry: `[:ash_a2a, :security, :dlp]` with `%{duration_ms, findings}`
+  Telemetry: `[:ash_a2a, :security, :dlp]` with `%{duration_ns, findings}` (native-unit monotonic delta)
   measurements and `%{types}` count metadata (no plaintext, no keys).
   """
 
@@ -189,12 +189,15 @@ defmodule AshA2A.Security.DLPFilter do
 
   defp redact_binary(binary, cfg) do
     case spans(binary, cfg) do
-      [] ->
+      {:error, _reason} ->
+        # Fail closed: never emit unscanned plaintext.
+        {"[dlp_scan_failed]",
+         [%{type: :phi, token: "", span: {0, max(byte_size(binary), 1)}, pattern: :scan_failed}]}
+
+      {:ok, []} ->
         {binary, []}
 
-      spans ->
-        spans = Enum.sort_by(spans, fn %{span: {start, _}} -> start end)
-
+      {:ok, spans} ->
         {rev_parts, rev_findings, offset} =
           Enum.reduce(spans, {[], [], 0}, fn finding, {parts, fs, off} ->
             {start, len} = finding.span
@@ -280,25 +283,61 @@ defmodule AshA2A.Security.DLPFilter do
 
     results =
       if ranges == [{0, size}] do
-        Enum.map(ranges, &scan_chunk(binary, &1, cfg, size))
+        Enum.map(ranges, &safe_scan(binary, &1, cfg, size))
       else
         ranges
-        |> Task.async_stream(&scan_chunk(binary, &1, cfg, size),
+        |> Task.async_stream(&safe_scan(binary, &1, cfg, size),
           max_concurrency: System.schedulers_online(),
           timeout: 30_000,
+          on_timeout: :kill_task,
           ordered: true
         )
-        |> Enum.map(fn {:ok, result} -> result end)
+        |> Enum.map(fn
+          {:ok, result} -> result
+          {:exit, reason} -> {:error, {:exit, reason}}
+        end)
       end
 
-    {pans, ssns, phis, keys} =
-      Enum.reduce(results, {[], [], [], []}, fn {p, s, ph, k}, {ap, as, aph, ak} ->
-        {ap ++ p, as ++ s, aph ++ ph, ak ++ k}
-      end)
+    case Enum.find(results, &match?({:error, _}, &1)) do
+      {:error, reason} ->
+        {:error, reason}
 
-    [pans, ssns, phis, keys]
-    |> claim_non_overlapping()
-    |> Enum.sort_by(fn %{span: {start, _}} -> start end)
+      nil ->
+        {pans, ssns, phis, keys} =
+          Enum.reduce(results, {[], [], [], []}, fn {p, s, ph, k}, {ap, as, aph, ak} ->
+            {ap ++ p, as ++ s, aph ++ ph, ak ++ k}
+          end)
+
+        {:ok,
+         [pans, ssns, phis, keys]
+         |> claim_non_overlapping()
+         |> coalesce()}
+    end
+  end
+
+  defp safe_scan(binary, range, cfg, size) do
+    scan_chunk(binary, range, cfg, size)
+  rescue
+    e -> {:error, {:raised, e.__struct__}}
+  end
+
+  # Sorts spans and merges any that overlap (chunk-window overlap can yield
+  # overlapping spans of one detector type), so redaction offsets are monotone.
+  defp coalesce(spans) do
+    spans
+    |> Enum.sort_by(fn %{span: {start, len}} -> {start, -len} end)
+    |> Enum.reduce([], fn
+      finding, [] ->
+        [finding]
+
+      %{span: {start, len}}, [%{span: {pstart, plen}} = prev | rest] when start < pstart + plen ->
+        merged_end = max(pstart + plen, start + len)
+        [%{prev | span: {pstart, merged_end - pstart}} | rest]
+
+      finding, acc ->
+        [finding | acc]
+    end)
+    |> Enum.reverse()
   end
 
   defp chunk_ranges(size) when size <= @chunk_size, do: [{0, size}]
@@ -454,6 +493,20 @@ defmodule AshA2A.Security.DLPFilter do
   end
 
   defp compile_phi(patterns) do
+    cache_key = {__MODULE__, :phi, :erlang.md5(:erlang.term_to_binary(patterns))}
+
+    case :persistent_term.get(cache_key, :missing) do
+      :missing ->
+        compiled = do_compile_phi(patterns)
+        :persistent_term.put(cache_key, compiled)
+        compiled
+
+      compiled ->
+        compiled
+    end
+  end
+
+  defp do_compile_phi(patterns) do
     Enum.map(patterns, fn
       %{id: id, pattern: %Regex{} = pattern} ->
         %{id: id, pattern: pattern}

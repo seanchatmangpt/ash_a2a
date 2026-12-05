@@ -90,15 +90,10 @@ defmodule AshA2A.Security.DLP.Pseudonym do
   defp aes_key(key), do: :crypto.mac(:hmac, :sha256, key, "ash_a2a/dlp/aes-256-gcm")
 
   defp decode(token) do
-    case String.split_at(token, byte_size(@prefix)) do
-      {@prefix, rest} ->
-        case Base.url_decode64(rest, padding: false) do
-          {:ok, bin} -> {:ok, bin}
-          :error -> :error
-        end
-
-      _ ->
-        :error
+    # Byte-wise prefix match (String.split_at splits on graphemes).
+    case token do
+      @prefix <> rest -> Base.url_decode64(rest, padding: false)
+      _ -> :error
     end
   end
 end

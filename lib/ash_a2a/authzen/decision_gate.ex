@@ -23,13 +23,29 @@ defmodule AshA2A.AuthZEN.DecisionGate do
   alias AshA2A.AuthZEN.PolicyEvidence
   alias AshA2A.C2.PreparedEffect
 
+  @doc """
+  Admits `evidence` against `effect` and `expected_pdp`. Fails closed: a missing
+  (`nil`) expected PDP, effect digest, or principal never matches a missing
+  value on the evidence side (`nil == nil` is not a binding).
+  """
+  @spec admit(%PolicyEvidence{}, %PreparedEffect{}, term()) ::
+          :ok | {:error, :denied | :pdp_mixup | :effect_digest_mismatch | :principal_mismatch}
   def admit(%PolicyEvidence{} = evidence, %PreparedEffect{} = effect, expected_pdp) do
     cond do
-      evidence.decision != true -> {:error, :denied}
-      evidence.policy_decision_point != expected_pdp -> {:error, :pdp_mixup}
-      evidence.effect_digest != effect.digest -> {:error, :effect_digest_mismatch}
-      evidence.principal != effect.principal -> {:error, :principal_mismatch}
-      true -> :ok
+      evidence.decision != true ->
+        {:error, :denied}
+
+      is_nil(expected_pdp) or evidence.policy_decision_point != expected_pdp ->
+        {:error, :pdp_mixup}
+
+      is_nil(effect.digest) or evidence.effect_digest != effect.digest ->
+        {:error, :effect_digest_mismatch}
+
+      is_nil(effect.principal) or evidence.principal != effect.principal ->
+        {:error, :principal_mismatch}
+
+      true ->
+        :ok
     end
   end
 

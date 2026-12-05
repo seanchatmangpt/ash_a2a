@@ -34,6 +34,8 @@ defmodule AshA2A.AuthZEN.Wire do
     }
   end
 
+  @doc "Decodes a raw PDP decision map; a non-boolean `decision` is `{:error, :invalid_decision}`."
+  @spec decode_decision(term()) :: {:ok, %Types.Decision{}} | {:error, :invalid_decision}
   def decode_decision(raw) when is_map(raw) do
     decision = Map.get(raw, "decision", Map.get(raw, :decision))
 

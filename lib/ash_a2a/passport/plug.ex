@@ -61,19 +61,19 @@ defmodule AshA2A.Passport.Plug do
     if rev do
       serve(conn, fn -> Revocation.to_json(resolve(rev)) end)
     else
-      send_resp(conn, 404, "Not Found")
+      conn |> send_resp(404, "Not Found") |> halt()
     end
   end
 
   def call(%{path_info: path} = conn, %{passport_path: path}) do
-    conn |> put_resp_header("allow", "GET") |> send_resp(405, "Method Not Allowed")
+    conn |> put_resp_header("allow", "GET") |> send_resp(405, "Method Not Allowed") |> halt()
   end
 
   def call(%{path_info: path} = conn, %{revocation_path: path}) do
-    conn |> put_resp_header("allow", "GET") |> send_resp(405, "Method Not Allowed")
+    conn |> put_resp_header("allow", "GET") |> send_resp(405, "Method Not Allowed") |> halt()
   end
 
-  def call(conn, _opts), do: send_resp(conn, 404, "Not Found")
+  def call(conn, _opts), do: conn |> send_resp(404, "Not Found") |> halt()
 
   # ------------------------------------------------------------------
 
@@ -84,6 +84,7 @@ defmodule AshA2A.Passport.Plug do
     conn
     |> put_resp_content_type("application/json")
     |> send_resp(200, body_fn.())
+    |> halt()
   end
 
   defp path(list) when is_list(list), do: list

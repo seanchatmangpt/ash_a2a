@@ -22,6 +22,7 @@ defmodule AshA2A.AuthZEN.DecisionPool do
 
   @finch Module.concat(__MODULE__, "Finch")
   @table Module.concat(__MODULE__, "Cache")
+  @max_entries 10_000
   @default_timeout 5_000
 
   @doc "Supervision child spec: one GenServer owning one Finch pool and the ETS cache."
@@ -114,17 +115,58 @@ defmodule AshA2A.AuthZEN.DecisionPool do
   """
   @spec cache_put(String.t(), iodata(), AshA2A.AuthZEN.Types.Decision.t(), keyword()) :: boolean()
   def cache_put(endpoint, encoded_request, decision, opts) do
+    cache_insert(endpoint, encoded_request, decision, opts) == :ok
+  end
+
+  @doc """
+  Like `cache_put/4` but with a typed result. The 10_000-entry cap is hard:
+  the check-and-insert runs inside the owning GenServer, so concurrent
+  callers are serialized and the table can never exceed the cap.
+
+  Returns `:ok`, `{:error, :cache_full}` (cap reached after sweeping expired
+  entries), `{:error, :ttl_not_positive}`, or `{:error, :pool_unavailable}`
+  (owner not running).
+  """
+  @spec cache_insert(String.t(), iodata(), AshA2A.AuthZEN.Types.Decision.t(), keyword()) ::
+          :ok
+          | {:error, :cache_full}
+          | {:error, :ttl_not_positive}
+          | {:error, :pool_unavailable}
+  def cache_insert(endpoint, encoded_request, decision, opts) do
     now_ms = Keyword.fetch!(opts, :now_ms)
     ttl_ms = Keyword.fetch!(opts, :ttl_ms)
 
     if is_integer(ttl_ms) and ttl_ms > 0 do
-      :ets.insert(@table, {cache_key(endpoint, encoded_request), {decision, now_ms + ttl_ms}})
+      key = cache_key(endpoint, encoded_request)
+
+      try do
+        GenServer.call(__MODULE__, {:insert, key, decision, now_ms, now_ms + ttl_ms})
+      catch
+        :exit, _ -> {:error, :pool_unavailable}
+      end
+    else
+      {:error, :ttl_not_positive}
+    end
+  end
+
+  # Runs only inside the owning process. Replacing an existing key never grows
+  # the table; at capacity, expired entries are swept first.
+  defp insert_bounded(key, decision, now_ms, expires_at) do
+    if :ets.member(@table, key) or room_for_entry?(now_ms) do
+      :ets.insert(@table, {key, {decision, expires_at}})
+      :ok
+    else
+      {:error, :cache_full}
+    end
+  end
+
+  defp room_for_entry?(now_ms) do
+    if :ets.info(@table, :size) < @max_entries do
       true
     else
-      false
+      :ets.select_delete(@table, [{{:_, {:_, :"$1"}}, [{:"=<", :"$1", now_ms}], [true]}])
+      :ets.info(@table, :size) < @max_entries
     end
-  rescue
-    ArgumentError -> false
   end
 
   @doc "Drops all cached decisions. Real invalidation witness for tests and operators."
@@ -149,6 +191,11 @@ defmodule AshA2A.AuthZEN.DecisionPool do
     :ets.new(@table, [:named_table, :public, :set, read_concurrency: true])
 
     {:ok, %{}}
+  end
+
+  @impl GenServer
+  def handle_call({:insert, key, decision, now_ms, expires_at}, _from, state) do
+    {:reply, insert_bounded(key, decision, now_ms, expires_at), state}
   end
 
   defp cache_key(endpoint, encoded_request) do

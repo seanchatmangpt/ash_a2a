@@ -33,6 +33,9 @@ defmodule AshA2A.SPIFFE.Identity do
       not is_nil(uri.userinfo) or not is_nil(uri.port) ->
         {:error, :spiffe_authority_invalid}
 
+      not path_segments_valid?(uri.path || "") ->
+        {:error, :spiffe_path_invalid}
+
       true ->
         path = uri.path || ""
         {:ok, %__MODULE__{uri: "spiffe://#{uri.host}#{path}", trust_domain: uri.host, path: path}}
@@ -40,4 +43,10 @@ defmodule AshA2A.SPIFFE.Identity do
   end
 
   def parse(_), do: {:error, :invalid_spiffe_id}
+
+  # SPIFFE ID spec: no dot segments and no empty interior segments.
+  defp path_segments_valid?(path) do
+    not String.contains?(path, "//") and
+      not Enum.any?(String.split(path, "/"), &(&1 in [".", ".."]))
+  end
 end

@@ -10,11 +10,11 @@ defmodule AshA2A.AuthZEN.AuthorityPolicy do
   issuer. A PDP allow never substitutes for the certificate.
   """
 
-  alias AshA2A.AuthZEN.DecisionGate
-  alias AshA2A.C2.AuthorityRequest
+  alias AshA2A.AuthZEN.{DecisionGate, PolicyEvidence}
+  alias AshA2A.C2.{AuthorityRequest, PreparedEffect}
 
-  def admit(%AuthorityRequest{} = request, ctx) do
-    with evidence when not is_nil(evidence) <- Map.get(ctx, :authzen_evidence),
+  def admit(%AuthorityRequest{effect: %PreparedEffect{}} = request, ctx) when is_map(ctx) do
+    with %PolicyEvidence{} = evidence <- Map.get(ctx, :authzen_evidence),
          expected when is_binary(expected) <- Map.get(ctx, :authzen_expected_pdp),
          true <- request.effect_digest == request.effect.digest,
          :ok <- DecisionGate.admit(evidence, request.effect, expected) do
@@ -27,10 +27,21 @@ defmodule AshA2A.AuthZEN.AuthorityPolicy do
     end
   end
 
-  def issue(%AuthorityRequest{} = request, ctx) do
+  def admit(_request, _ctx), do: {:error, :invalid_policy_context}
+
+  def issue(%AuthorityRequest{} = request, ctx) when is_map(ctx) do
     case Map.get(ctx, :local_certificate_issuer) do
-      issuer when is_atom(issuer) -> issuer.issue(request, ctx)
-      _ -> {:error, :missing_local_certificate_issuer}
+      issuer when is_atom(issuer) and not is_nil(issuer) ->
+        if Code.ensure_loaded?(issuer) and function_exported?(issuer, :issue, 2) do
+          issuer.issue(request, ctx)
+        else
+          {:error, :missing_local_certificate_issuer}
+        end
+
+      _ ->
+        {:error, :missing_local_certificate_issuer}
     end
   end
+
+  def issue(_request, _ctx), do: {:error, :missing_local_certificate_issuer}
 end

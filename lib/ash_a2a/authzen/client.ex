@@ -49,11 +49,10 @@ defmodule AshA2A.AuthZEN.Client do
   # Transport failures and non-2xx pass through fail-closed.
   defp default_transport(timeout) do
     fn endpoint, body ->
-      payload = if is_binary(body), do: body, else: Jason.encode!(body)
-
-      with {:ok, _status, response} <-
+      with {:ok, payload} <- encode_json(body),
+           {:ok, _status, response} <-
              DecisionPool.post(endpoint, payload, @headers, receive_timeout: timeout),
-           {:ok, raw} <- Jason.decode(response) do
+           {:ok, raw} <- decode_json(response) do
         {:ok, raw}
       end
     end
@@ -68,10 +67,23 @@ defmodule AshA2A.AuthZEN.Client do
         %Types.Request{} = request
       )
       when is_function(transport, 2) do
-    with {:ok, raw} <- transport.(metadata.access_evaluation_endpoint, Wire.request(request)) do
-      decode_and_stamp(metadata, raw)
+    result =
+      try do
+        transport.(metadata.access_evaluation_endpoint, Wire.request(request))
+      rescue
+        _ -> {:error, :pdp_unreachable}
+      catch
+        _, _ -> {:error, :pdp_unreachable}
+      end
+
+    case result do
+      {:ok, raw} -> decode_and_stamp(metadata, raw)
+      {:error, _} = error -> error
+      _ -> {:error, :invalid_decision}
     end
   end
+
+  def evaluate(%__MODULE__{}, _request), do: {:error, :invalid_request}
 
   @doc """
   Real-PDP evaluation (FR-01.3): builds the AuthZEN evaluation request from
@@ -96,7 +108,8 @@ defmodule AshA2A.AuthZEN.Client do
 
     with {:ok, wire} <- wire_request(subject, action, resource, context),
          :ok <- DecisionPool.ensure_started([]),
-         {:ok, decision} <- resolve(client, endpoint, Jason.encode!(wire), ttl, opts) do
+         {:ok, encoded} <- encode_json(wire),
+         {:ok, decision} <- resolve(client, endpoint, encoded, ttl, opts) do
       {:ok, decision}
     end
   end
@@ -142,7 +155,7 @@ defmodule AshA2A.AuthZEN.Client do
   defp fetch(client, endpoint, encoded, ttl) do
     with {:ok, _status, body} <-
            DecisionPool.post(endpoint, encoded, @headers, receive_timeout: client.timeout),
-         {:ok, raw} <- Jason.decode(body),
+         {:ok, raw} <- decode_json(body),
          {:ok, decision} <- Wire.decode_decision(raw) do
       decision =
         %{decision | source: client.metadata.policy_decision_point}
@@ -158,6 +171,28 @@ defmodule AshA2A.AuthZEN.Client do
 
       {:ok, decision}
     end
+  end
+
+  # A non-JSON PDP body is a typed refusal, never a raw Jason.DecodeError.
+  defp decode_json(body) when is_binary(body) do
+    case Jason.decode(body) do
+      {:ok, _} = ok -> ok
+      {:error, _} -> {:error, :invalid_decision}
+    end
+  end
+
+  defp decode_json(_), do: {:error, :invalid_decision}
+
+  # Caller-supplied context may hold non-JSON terms: typed refusal, never a raise.
+  defp encode_json(body) when is_binary(body), do: {:ok, body}
+
+  defp encode_json(body) do
+    case Jason.encode(body) do
+      {:ok, _} = ok -> ok
+      {:error, _} -> {:error, :invalid_request}
+    end
+  rescue
+    _ -> {:error, :invalid_request}
   end
 
   defp stamp_observed_at(%Types.Decision{observed_at: nil} = decision) do
