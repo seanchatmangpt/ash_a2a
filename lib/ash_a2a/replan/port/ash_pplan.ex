@@ -68,37 +68,39 @@ defmodule AshA2A.Replan.Port.AshPPlan do
   defp legacy_propose(%{formalism: :powl} = request, opts) do
     mod = Keyword.get(opts, :ash_pplan_module, AshPPlan)
 
-    if Code.ensure_loaded?(mod) and function_exported?(mod, :plan, 1) do
-      case apply(mod, :plan, [Map.fetch!(request, :plan_iri)]) do
-        nil ->
-          {:error, :plan_not_found}
+    cond do
+      not (Code.ensure_loaded?(mod) and function_exported?(mod, :plan, 1)) ->
+        {:error, :ash_pplan_unavailable}
 
-        {:ok, plan} ->
-          {:ok,
-           %{
-             subject: Map.get(request, :subject),
-             plan: plan,
-             formalism: :powl,
-             authority: :none,
-             standing: :candidate
-           }}
+      not Map.has_key?(request, :plan_iri) ->
+        {:error, :missing_plan_iri}
 
-        plan ->
-          {:ok,
-           %{
-             subject: Map.get(request, :subject),
-             plan: plan,
-             formalism: :powl,
-             authority: :none,
-             standing: :candidate
-           }}
-      end
-    else
-      {:error, :ash_pplan_unavailable}
+      true ->
+        powl_plan(mod, request)
     end
   end
 
   defp legacy_propose(_request, _opts), do: {:error, :unsupported_formalism}
+
+  defp powl_plan(mod, request) do
+    case apply(mod, :plan, [Map.fetch!(request, :plan_iri)]) do
+      nil -> {:error, :plan_not_found}
+      {:ok, plan} -> powl_candidate(request, plan)
+      {:error, _} = error -> error
+      plan -> powl_candidate(request, plan)
+    end
+  end
+
+  defp powl_candidate(request, plan) do
+    {:ok,
+     %{
+       subject: Map.get(request, :subject),
+       plan: plan,
+       formalism: :powl,
+       authority: :none,
+       standing: :candidate
+     }}
+  end
 
   defp fetch_domain(%{domain: domain}), do: {:ok, domain}
   defp fetch_domain(_), do: {:error, :missing_domain}

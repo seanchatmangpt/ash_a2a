@@ -8,6 +8,7 @@ defmodule AshA2A.Replan.ProviderRegistry do
     ferroplan: AshA2A.Replan.Port.Ferroplan,
     ash_pplan: AshA2A.Replan.Port.AshPPlan
   ]
+  @spec defaults() :: keyword(module())
   def defaults, do: @defaults
 
   @doc """
@@ -33,6 +34,7 @@ defmodule AshA2A.Replan.ProviderRegistry do
   defp configured?(:beam4pm), do: is_binary(Application.get_env(:ash_a2a, :beam4pm_url))
   defp configured?(:ferroplan), do: is_binary(AshA2A.Replan.Port.Ferroplan.url())
 
+  @spec for(atom(), keyword(module())) :: keyword(module())
   def for(formalism, providers \\ @defaults),
     do: Enum.filter(providers, fn {_id, m} -> m.supports?(formalism) end)
 end

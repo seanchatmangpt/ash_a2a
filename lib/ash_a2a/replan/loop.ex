@@ -10,6 +10,7 @@ defmodule AshA2A.Replan.Loop do
   # in favour of the sorted (deterministic) list.
   alias AshA2A.Replan.{AttemptBudget, ProviderResult, ProviderSet, ReplayKey, SubjectLineage}
 
+  @spec run(term(), map(), term(), keyword()) :: {:ok, map()} | {:error, term()}
   def run(subject, request, providers, opts \\ []) do
     budget = AttemptBudget.new(Keyword.get(opts, :max_attempts, 3))
     step(subject, request, providers, MapSet.new(), budget, 0, opts)

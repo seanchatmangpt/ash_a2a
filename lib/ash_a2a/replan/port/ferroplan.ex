@@ -20,10 +20,17 @@ defmodule AshA2A.Replan.Port.Ferroplan do
 
   def supports?(f), do: f in [:hddl, :fond, :pddl]
 
+  @spec propose(map(), keyword()) :: {:ok, map()} | {:error, term()}
   def propose(request, opts) do
-    case url(opts) do
-      url when is_binary(url) -> propose_http(url, request, opts)
-      _ -> {:error, :ferroplan_unavailable}
+    case {url(opts), request} do
+      {url, %{domain: _, problem: _}} when is_binary(url) ->
+        propose_http(url, request, opts)
+
+      {url, _} when is_binary(url) ->
+        {:error, {:invalid_ferroplan_request, :missing_domain_or_problem}}
+
+      _ ->
+        {:error, :ferroplan_unavailable}
     end
   end
 

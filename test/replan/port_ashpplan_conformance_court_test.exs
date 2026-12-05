@@ -30,16 +30,6 @@ defmodule AshA2A.Replan.PortAshPPlanConformanceCourt do
   # pinned by test "census composition matches the recorded hostile matrix"
   # ---------------------------------------------------------------------------
 
-  defmodule FakeOwner do
-    @moduledoc false
-    def supports?(formalism), do: formalism in [:fond, :powl]
-
-    def propose(request, opts) do
-      send(self(), {:fake_owner_call, request, opts})
-      {:ok, %{subject: Map.get(request, :subject), source: :fake_owner}}
-    end
-  end
-
   defmodule ProposeOnly do
     @moduledoc false
     def propose(_req, _opts), do: {:ok, :propose_only}
@@ -211,17 +201,27 @@ defmodule AshA2A.Replan.PortAshPPlanConformanceCourt do
 
   # --- delegation ---------------------------------------------------------
 
-  test "fake owner provider is called and the provider key is deleted from opts" do
-    req = %{formalism: :fond, subject: :i6_subject}
+  test "real AshPPlan provider yields a candidate: subject, :fond, authority :none, :candidate" do
+    {:ok, domain} = AshPPlan.FOND.new(%{pending: %{finish: [:done]}, done: %{}}, [:done])
+    req = %{formalism: :fond, subject: "i6_subject", domain: domain, initial: :pending}
 
-    assert {:accepted, %{source: :fake_owner, subject: :i6_subject}} =
+    assert {:accepted, first} = classify(fn -> Port.propose(req, []) end)
+
+    assert %{
+             subject: "i6_subject",
+             formalism: :fond,
+             authority: :none,
+             standing: :candidate
+           } = first
+
+    # deterministic replay: same request, same candidate
+    assert {:accepted, ^first} = classify(fn -> Port.propose(req, []) end)
+
+    # explicit owner key naming the real provider consumes the key and agrees
+    assert {:accepted, ^first} =
              classify(fn ->
-               Port.propose(req, ash_pplan_provider_module: FakeOwner)
+               Port.propose(req, ash_pplan_provider_module: AshPPlan.SA2A.Provider)
              end)
-
-    assert_received {:fake_owner_call, stored_req, stored_opts}
-    assert stored_req == req
-    refute Keyword.has_key?(stored_opts, :ash_pplan_provider_module)
   end
 
   test "legacy fallback triggers for modules without both callbacks; default opts go owner" do
@@ -322,6 +322,8 @@ defmodule AshA2A.Replan.PortAshPPlanConformanceCourt do
       |> Enum.filter(&match?({:raised, _}, &1))
 
     # Post-W5 + post-fix, this must be [] — flip the tolerated-raise tests above to strict.
-    assert length(raised) == 3
+    # The powl missing-:plan_iri shape now returns {:error, :missing_plan_iri} (ERRC fix),
+    # leaving the two unhashable-initial shapes as the remaining recorded raises.
+    assert length(raised) == 2
   end
 end

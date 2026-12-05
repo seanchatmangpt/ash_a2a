@@ -39,7 +39,7 @@ defmodule AshA2A.Reactor.CommandWorkflow do
   never a raw unguarded `Ash` exception and never a silently-continued DAG.
   """
 
-  use Reactor
+  use Ash.Reactor
 
   middlewares do
     middleware(AshEx4pm.Reactor.OcelMiddleware)

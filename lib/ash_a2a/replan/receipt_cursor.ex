@@ -5,7 +5,10 @@
 defmodule AshA2A.Replan.ReceiptCursor do
   defstruct [:receipt_id, :terminal_status, :projection_digest]
 
-  def from(r),
+  @type t :: %__MODULE__{receipt_id: term(), terminal_status: term(), projection_digest: term()}
+
+  @spec from(map()) :: t()
+  def from(r) when is_map(r),
     do: %__MODULE__{
       receipt_id: Map.get(r, :receipt_id),
       terminal_status: Map.get(r, :terminal_status),

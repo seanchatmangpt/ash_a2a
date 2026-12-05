@@ -51,11 +51,27 @@ defmodule AshA2A.Actuation.Engine do
   alias AshA2A.Attestation.Gate
   alias AshA2A.Authority.PEP
 
+  defmodule Settlement do
+    @moduledoc """
+    Typed settlement record stored in the actuation engine's ledger.
+    """
+
+    @enforce_keys [:ticket_id, :nonce, :receipt, :receipt_digest, :settled_at]
+    defstruct [:ticket_id, :nonce, :receipt, :receipt_digest, :settled_at]
+
+    @type t :: %__MODULE__{
+            ticket_id: String.t(),
+            nonce: String.t() | nil,
+            receipt: map(),
+            receipt_digest: String.t(),
+            settled_at: integer()
+          }
+  end
+
   @typedoc """
-  In-memory settlement ledger: ticket id -> settlement record
-  (`%{ticket_id:, nonce:, receipt:, receipt_digest:, settled_at:}`).
+  In-memory settlement ledger: ticket id -> `%Settlement{}` record.
   """
-  @type ledger :: %{optional(String.t()) => map()}
+  @type ledger :: %{optional(String.t()) => Settlement.t()}
 
   @type refusal ::
           {:refused,
@@ -137,16 +153,7 @@ defmodule AshA2A.Actuation.Engine do
         ticket_id: ticket.id
       }
 
-      case dispatch(adapter, ticket, ctx) do
-        {:ok, receipt} ->
-          case do_settle(ledger, ticket, receipt, nonce) do
-            {:ok, ledger2} -> {:ok, receipt, ledger2}
-            {:refused, reason} -> {:refused, {:settlement_failed, reason, :effect_ran}}
-          end
-
-        {:refused, _} = refused ->
-          refused
-      end
+      dispatch_and_settle(adapter, ticket, ctx, ledger, nonce)
     end
   end
 
@@ -162,7 +169,7 @@ defmodule AshA2A.Actuation.Engine do
   end
 
   @doc "Fetch a settlement record from the ledger."
-  @spec settlement(ledger(), Ticket.t()) :: {:ok, map()} | {:error, :not_found}
+  @spec settlement(ledger(), Ticket.t()) :: {:ok, Settlement.t()} | {:error, :not_found}
   def settlement(ledger, %Ticket{} = ticket) do
     case Map.fetch(ledger, ticket.id) do
       {:ok, record} -> {:ok, record}
@@ -172,11 +179,20 @@ defmodule AshA2A.Actuation.Engine do
 
   # -- internals ---------------------------------------------------------
 
+  defp dispatch_and_settle(adapter, ticket, ctx, ledger, nonce) do
+    with {:ok, receipt} <- dispatch(adapter, ticket, ctx) do
+      case do_settle(ledger, ticket, receipt, nonce) do
+        {:ok, ledger2} -> {:ok, receipt, ledger2}
+        {:refused, reason} -> {:refused, {:settlement_failed, reason, :effect_ran}}
+      end
+    end
+  end
+
   defp do_settle(ledger, ticket, receipt, nonce) do
     if Map.has_key?(ledger, ticket.id) do
       {:refused, :already_settled}
     else
-      record = %{
+      record = %Settlement{
         ticket_id: ticket.id,
         nonce: nonce,
         receipt: receipt,

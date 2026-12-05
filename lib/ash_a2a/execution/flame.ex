@@ -52,15 +52,20 @@ defmodule AshA2A.Execution.FLAME do
   end
 
   @doc false
-  # Runs `fun`, converting raise/throw/exit into typed error tuples (exits
-  # included: `FLAME.call/3` exits on pool/node failure).
+  # Runs `fun`, converting raise/throw/non-shutdown exits into typed error tuples
+  # (`FLAME.call/3` exits on pool/node failure; OTP `:shutdown` signals propagate).
   @spec guarded((-> term())) :: term()
   def guarded(fun) when is_function(fun, 0) do
     fun.()
   rescue
     exception -> {:error, {:exception, exception.__struct__, Exception.message(exception)}}
   catch
-    kind, reason -> {:error, {kind, reason}}
+    :exit, reason
+    when reason != :shutdown and not (is_tuple(reason) and elem(reason, 0) == :shutdown) ->
+      {:error, {:exit, reason}}
+
+    :throw, value ->
+      {:error, {:throw, value}}
   end
 
   @doc false

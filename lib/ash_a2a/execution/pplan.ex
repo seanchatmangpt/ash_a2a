@@ -133,14 +133,21 @@ defmodule AshA2A.Execution.PPlan do
     end
   end
 
-  # A provider that raises/throws/exits still gets a placement receipt: the
-  # failure becomes a typed `{:error, {:provider_failed, ...}}` result.
+  # A provider that raises/throws/exits (other than OTP `:shutdown`) still gets a
+  # placement receipt: the failure becomes a typed `{:error, {:provider_failed, ...}}` result.
   defp safe_dispatch_or_resume(task_id, message, opts) do
     dispatch_or_resume(task_id, message, opts)
   rescue
-    exception -> {:error, {:provider_failed, {:exception, exception.__struct__}}}
+    exception ->
+      {:error,
+       {:provider_failed, {:exception, exception.__struct__, Exception.message(exception)}}}
   catch
-    kind, reason -> {:error, {:provider_failed, {kind, reason}}}
+    :exit, reason
+    when reason != :shutdown and not (is_tuple(reason) and elem(reason, 0) == :shutdown) ->
+      {:error, {:provider_failed, {:exit, reason}}}
+
+    :throw, value ->
+      {:error, {:provider_failed, {:throw, value}}}
   end
 
   # The binding-survival core: probe the run for this task id, then either
@@ -239,9 +246,15 @@ defmodule AshA2A.Execution.PPlan do
   defp call_mfa(m, f, a) do
     {:ok, apply(m, f, a)}
   rescue
-    exception -> {:error, {:mfa_failed, exception.__struct__}}
+    exception ->
+      {:error, {:mfa_failed, {exception.__struct__, Exception.message(exception)}}}
   catch
-    kind, reason -> {:error, {:mfa_failed, {kind, reason}}}
+    :exit, reason
+    when reason != :shutdown and not (is_tuple(reason) and elem(reason, 0) == :shutdown) ->
+      {:error, {:mfa_failed, {:exit, reason}}}
+
+    :throw, value ->
+      {:error, {:mfa_failed, {:throw, value}}}
   end
 
   defp required_opt(opts, key) do

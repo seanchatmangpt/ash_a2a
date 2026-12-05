@@ -9,12 +9,16 @@ defmodule AshA2A.CS2.FleetAdapter do
 
   alias AshA2A.CS2.ConsumerContract
 
+  @doc "Wraps a payload and triages it into a downstream evidence packet."
+  @spec evidence_packet(term(), map()) :: map()
   def evidence_packet(payload, provenance) do
     payload
     |> ConsumerContract.wrap(provenance)
     |> ConsumerContract.triage()
   end
 
+  @doc "Envelope for the xaas engineer workflow destination."
+  @spec xaas_packet(term(), map()) :: map()
   def xaas_packet(payload, provenance) do
     packet = evidence_packet(payload, provenance)
 

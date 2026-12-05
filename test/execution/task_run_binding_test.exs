@@ -241,25 +241,12 @@ defmodule AshA2A.Execution.TaskRunBindingTest do
     assert %{prepare: 1, finish: 1} ==
              %{prepare: Effects.count(fx, :prepare), finish: Effects.count(fx, :finish)}
 
-    # PRE-W4 EVIDENCE: the direct Engine signal to a terminal run's waiter.
-    # W4 (upstream, in flight) will make this a typed
-    # `{:error, {:run_terminal, status}}`. Today's behavior is recorded here:
-    # assert exactly what the Engine does now, so W4 flips this assertion.
-    engine_result = @engine.signal(store, task_id, "go", %{"late" => true})
-
-    assert match?({:ok, %AshPPlan.Reactor.Durable.Signal{}}, engine_result) or
-             match?({:error, {:run_terminal, _}}, engine_result),
-           "unexpected Engine.signal result on a terminal run: #{inspect(engine_result)}"
-
-    if match?({:ok, %AshPPlan.Reactor.Durable.Signal{}}, engine_result) do
-      IO.puts(
-        :stderr,
-        "[lane-i7] pre-W4 evidence: Engine.signal to terminal run silently delivers " <>
-          inspect(engine_result)
-      )
-    else
-      IO.puts(:stderr, "[lane-i7] W4 landed: typed run_terminal refusal observed")
-    end
+    # POST-W4: the direct Engine signal to a terminal run's waiter is a typed
+    # refusal (AshPPlan.Reactor.Durable.Engine.signal/5 (store, run_id, name, payload, opts) returns
+    # `{:error, {:run_terminal, status}}` for terminal statuses). One arm is
+    # pinned: a regression to silent delivery fails this assertion.
+    assert {:error, {:run_terminal, :completed}} =
+             @engine.signal(store, task_id, "go", %{"late" => true}, store_module: @dets)
   end
 
   test "resume targets the exact parked waiter; unknown-signal resumes are typed refusals",
@@ -415,7 +402,8 @@ defmodule AshA2A.Execution.TaskRunBindingTest do
     assert tape_at_cancel == @engine.steps(store, task_id, store_module: @dets)
 
     # PRE-W4 EVIDENCE: direct Engine.signal at the cancelled run.
-    engine_result = @engine.signal(store, task_id, "go", %{"late" => true})
+    engine_result =
+      @engine.signal(store, task_id, "go", %{"late" => true}, store_module: @dets)
 
     assert match?({:ok, %AshPPlan.Reactor.Durable.Signal{}}, engine_result) or
              match?({:error, {:run_terminal, _}}, engine_result),
