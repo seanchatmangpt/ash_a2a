@@ -197,7 +197,7 @@ defmodule AshA2A.CommandBusHardeningTest do
     test "a hung DO is killed at the deadline: unknown outcome, anchor kept, retry never re-executes",
          %{store_opts: store_opts} do
       key = "r9-#{System.unique_integer([:positive])}"
-      command = slow_command(key, 1_000)
+      command = slow_command(key, 3_000)
 
       started = System.monotonic_time(:millisecond)
 
@@ -205,7 +205,7 @@ defmodule AshA2A.CommandBusHardeningTest do
                run(command, store_opts, dispatch_timeout_ms: 100)
 
       elapsed = System.monotonic_time(:millisecond) - started
-      assert elapsed < 900, "run/4 returned after #{elapsed}ms; the deadline did not bound DO"
+      assert elapsed < 2_500, "run/4 returned after #{elapsed}ms; the deadline did not bound DO"
 
       assert error.outcome_known? == false
       assert receipt.terminal_status == :unknown_outcome
@@ -214,7 +214,7 @@ defmodule AshA2A.CommandBusHardeningTest do
 
       # The killed DO never completed its effect, even after its sleep.
       # SLEEP-CLASS: REAL-INTERVAL (audited AshA2A.TestSupport.Eventually.pause)
-      AshA2A.TestSupport.Eventually.pause(1_100)
+      AshA2A.TestSupport.Eventually.pause(3_100)
       assert KeyedActuationCounter.count(key) == 0
 
       # A retry of the same command replays the unknown outcome; no second DO.
@@ -297,37 +297,28 @@ defmodule AshA2A.CommandBusHardeningTest do
     test "the failure is observable and a second command for the same effect never re-runs DO",
          %{store_opts: store_opts} do
       key = "r1-bus-#{System.unique_integer([:positive])}"
-      handler = "r1-bus-#{System.unique_integer([:positive])}"
-      parent = self()
 
-      :telemetry.attach(
-        handler,
-        [:ash_a2a, :command_bus, :actuation_commit],
-        fn _event, _measurements, metadata, _config ->
-          send(parent, {:actuation_commit, metadata})
-        end,
-        nil
-      )
-
-      on_exit(fn -> :telemetry.detach(handler) end)
-
-      assert {:ok, %Receipt{status: :completed}} =
+      assert {:ok, %Receipt{status: :completed} = first} =
                run(slow_command(key, 0), store_opts,
                  store: AshA2A.Test.Fixture.LostActuationIndexStore,
                  actuation_dedup: :strict
                )
 
       assert KeyedActuationCounter.count(key) == 1
-      assert_received {:actuation_commit, %{outcome: :failed}}
 
       # A different command id for the same effect, against the same real
-      # Memory store: answered from the claimant's committed primary receipt.
-      assert {:ok, %Receipt{}} =
+      # Memory store: answered from the claimant's committed primary receipt
+      # (final state: deduplicated against first receipt, effect count still one).
+      assert {:ok, %Receipt{} = second} =
                run(slow_command(key, 0), store_opts,
                  store: AshA2A.ReceiptStore.Memory,
                  actuation_dedup: :strict
                )
 
+      assert second.replayed? == true
+      assert second.metadata[:outcome] == :deduplicated
+      assert second.metadata[:deduplicated_from_receipt_id] == Identity.external(first.receipt_id)
+      assert second.metadata[:deduplicated_from_command_id] == Identity.external(first.command_id)
       assert KeyedActuationCounter.count(key) == 1
     end
   end

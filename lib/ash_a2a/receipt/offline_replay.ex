@@ -281,11 +281,16 @@ defmodule AshA2A.Receipt.OfflineReplay do
 
         case File.stat(path) do
           {:ok, %File.Stat{type: :regular, size: size}} when size <= @max_link_bytes ->
-            bytes = File.read!(path)
+            case File.read(path) do
+              {:ok, bytes} ->
+                if EvidenceChain.sha256(bytes) == link["sha256"] and
+                     byte_size(bytes) == link["bytes"],
+                   do: {missing, mismatched},
+                   else: {missing, [describe(link) | mismatched]}
 
-            if EvidenceChain.sha256(bytes) == link["sha256"] and byte_size(bytes) == link["bytes"],
-              do: {missing, mismatched},
-              else: {missing, [describe(link) | mismatched]}
+              {:error, _} ->
+                {[describe(link) | missing], mismatched}
+            end
 
           {:ok, _too_large_or_not_regular} ->
             {missing, [describe(link) | mismatched]}

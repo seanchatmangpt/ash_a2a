@@ -3,47 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ReceiptStore.ClaimLease do
-  @moduledoc """
-  Bounded claim lease + reconciliation, shared by `AshA2A.ReceiptStore.Memory`
-  and `AshA2A.ReceiptStore.Ekv`.
-
-  Closes a real SA2A-CHAOS liveness gap: `ReceiptStore.claim/2` durably
-  records `receipt: nil` before any receipt anchor exists. If the claiming
-  process crashes before `CommandBus.prepare_receipt_anchor/4` ever runs
-  (RFC-SA2A-002 §38's own pre-DO boundary), no live executor remains to ever
-  set `receipt`, and every resubmission of that command id hits
-  `{:error, :in_flight}` forever -- a liveness bug, not a safety violation
-  (RFC-SA2A-002 §70/§71 govern at-most-once dispatch, never eventual
-  resubmission).
-
-  An in-flight claim (`receipt: nil`, matching fingerprint) becomes
-  reclaimable only when BOTH hold:
-
-    * the configured lease (`Application.get_env(:ash_a2a, :claim_lease_ms)`,
-      default #{inspect(300_000)}ms) has elapsed since the entry's
-      `claimed_at`;
-    * `AshA2A.ReceiptOutbox` holds no anchor (`:pending` or finalized, readable
-      or not yet drained) for this command id -- i.e. the claimant never
-      reached the pre-DO receipt boundary, so DO cannot have started.
-
-  A claim that DID reach the outbox is NEVER reclaimed by lease expiry alone,
-  no matter how old it is -- it may already have actuated, and reclaiming it
-  would violate BRCE's at-most-once guarantee. Its only recovery path remains
-  `AshA2A.ReceiptOutbox.reconcile/2` / `AshA2A.Reconciliation.reconcile/4`,
-  unchanged by this module.
-
-  The anchor test is `AshA2A.ReceiptOutbox.anchored_command?/1`: journal
-  files are keyed by a digest of the command id, so the check is one
-  directory listing plus a prefix match -- no decoding -- and a torn
-  (unreadable) journal file blocks reclaim only for its OWN command id. A
-  legacy-named (pre-command-keyed) entry is decoded; an unreadable legacy
-  entry still blocks every reclaim (fail closed), which is why
-  `AshA2A.ReceiptOutbox.Reconciler` migrates legacy entries on start.
-
-  The lease is injectable per call (`opts[:claim_lease_ms]`, falling back to
-  `config :ash_a2a, :claim_lease_ms`), so a caller or test never needs to
-  mutate global application env to pin it.
-  """
+  @moduledoc false
 
   alias AshA2A.{Identity, ReceiptOutbox}
 

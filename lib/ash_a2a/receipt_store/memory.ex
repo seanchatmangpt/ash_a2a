@@ -92,6 +92,7 @@ defmodule AshA2A.ReceiptStore.Memory do
 
     state = %{
       entries: %{},
+      commit_queue: :queue.new(),
       ttl_ms: ttl_ms,
       max_entries: max_entries,
       sweep_interval_ms: sweep_interval_ms
@@ -105,7 +106,19 @@ defmodule AshA2A.ReceiptStore.Memory do
 
   @impl true
   def claim(%Command{} = command, opts \\ []) do
-    call(opts, {:claim, command, Keyword.take(opts, [:claim_lease_ms, :execution_id])})
+    claim_opts = Keyword.take(opts, [:claim_lease_ms, :execution_id])
+
+    case call(opts, {:claim, command, claim_opts}) do
+      {:check_abandoned, claimed_at, stale_execution_id} ->
+        if ClaimLease.abandoned?(claimed_at, command.command_id, claim_opts) do
+          call(opts, {:reclaim, command, stale_execution_id, claim_opts})
+        else
+          {:error, :in_flight}
+        end
+
+      other ->
+        other
+    end
   end
 
   @impl true
@@ -135,7 +148,24 @@ defmodule AshA2A.ReceiptStore.Memory do
 
   @impl true
   def claim_actuation(%Actuation{} = actuation, %Command{} = command, opts \\ []) do
-    call(opts, {:claim_actuation, actuation, command.command_id, lease_opts(opts)})
+    lease = lease_opts(opts)
+
+    case call(opts, {:claim_actuation, actuation, command.command_id}) do
+      {:check_actuation_lease, primary_claim, claimant_command_id} ->
+        case ActuationClaimLease.decide(primary_claim, claimant_command_id, lease) do
+          :reclaim ->
+            call(opts, {:reclaim_actuation, actuation, command.command_id, claimant_command_id})
+
+          {:duplicate, %Receipt{} = receipt} ->
+            call(opts, {:heal_actuation, actuation, receipt})
+
+          :in_flight ->
+            {:error, :actuation_in_flight}
+        end
+
+      other ->
+        other
+    end
   end
 
   @impl true
@@ -145,8 +175,17 @@ defmodule AshA2A.ReceiptStore.Memory do
 
   @impl true
   def release_actuation(%Actuation{} = actuation, opts \\ []) do
-    call(opts, {:release_actuation, actuation})
+    call(opts, {:release_actuation, actuation, Keyword.get(opts, :command_id)})
   end
+
+  # `nil` owner = legacy caller that does not identify itself (kept for
+  # callers that predate ownership checks); any identified owner must match.
+  defp owner_matches?(nil, _claimant), do: true
+
+  defp owner_matches?(%Identity{} = owner, %Identity{} = claimant),
+    do: Identity.external(owner) == Identity.external(claimant)
+
+  defp owner_matches?(_owner, _claimant), do: false
 
   @doc "Number of entries currently held (primary claims plus actuation entries)."
   @spec size(keyword()) :: non_neg_integer()
@@ -170,21 +209,35 @@ defmodule AshA2A.ReceiptStore.Memory do
         {:reply, {:replay, Receipt.replay(receipt)}, state}
 
       %{fingerprint: fingerprint} = entry when fingerprint == command.fingerprint ->
-        # Bounded claim lease + reconciliation (closes the SA2A-CHAOS
-        # liveness gap): a crash after this claim recorded `receipt: nil`
-        # but before a receipt anchor was ever prepared leaves no live
-        # executor to ever clear it. The GenServer mailbox already
-        # serializes this decision the same way it serializes a fresh
-        # claim, so reclaiming here needs no separate CAS -- see
-        # `AshA2A.ReceiptStore.ClaimLease` for the abandonment test (lease
-        # elapsed AND no outbox anchor) and why a claim that DID reach the
-        # outbox is never reclaimed.
-        if ClaimLease.abandoned?(Map.get(entry, :claimed_at), command.command_id, claim_opts) do
-          {execution_id, fresh} = fresh_claim_entry(command, claim_opts)
-          {:reply, {:execute, execution_id}, put_entry(state, key, fresh)}
-        else
-          {:reply, {:error, :in_flight}, state}
-        end
+        # Offload ClaimLease.abandoned?/3 (which may check ReceiptOutbox on
+        # disk) to the caller process so this GenServer never blocks on I/O.
+        {:reply, {:check_abandoned, Map.get(entry, :claimed_at), Map.get(entry, :execution_id)},
+         state}
+
+      _ ->
+        {:reply, {:error, :command_conflict}, state}
+    end
+  end
+
+  def handle_call({:reclaim, command, expected_execution_id, claim_opts}, _from, state) do
+    key = Identity.external(command.command_id)
+
+    case Map.get(state.entries, key) do
+      nil ->
+        {execution_id, entry} = fresh_claim_entry(command, claim_opts)
+        {:reply, {:execute, execution_id}, put_entry(state, key, entry)}
+
+      %{fingerprint: fingerprint, receipt: %Receipt{} = receipt}
+      when fingerprint == command.fingerprint ->
+        {:reply, {:replay, Receipt.replay(receipt)}, state}
+
+      %{fingerprint: fingerprint, receipt: nil, execution_id: ^expected_execution_id}
+      when fingerprint == command.fingerprint ->
+        {execution_id, fresh} = fresh_claim_entry(command, claim_opts)
+        {:reply, {:execute, execution_id}, put_entry(state, key, fresh)}
+
+      %{fingerprint: fingerprint} when fingerprint == command.fingerprint ->
+        {:reply, {:error, :in_flight}, state}
 
       _ ->
         {:reply, {:error, :command_conflict}, state}
@@ -199,11 +252,23 @@ defmodule AshA2A.ReceiptStore.Memory do
         # Execution-id fencing (finding R4): only the execution that holds
         # the claim may commit. A stale executor whose claim was reclaimed
         # must never overwrite the new executor's receipt.
-        if Map.get(entry, :execution_id) == receipt.execution_id do
-          committed = %{entry | receipt: receipt} |> Map.put(:committed_at, now_ms())
-          {:reply, :ok, state |> put_entry(key, committed) |> enforce_max_entries()}
-        else
-          {:reply, {:error, :stale_execution}, state}
+        cond do
+          Map.get(entry, :execution_id) != receipt.execution_id ->
+            {:reply, {:error, :stale_execution}, state}
+
+          # A committed receipt is never overwritten: byte-equal is an
+          # idempotent no-op, anything else is a typed conflict.
+          match?(%Receipt{}, entry.receipt) ->
+            if entry.receipt == receipt,
+              do: {:reply, :ok, state},
+              else: {:reply, {:error, :receipt_conflict}, state}
+
+          true ->
+            at = now_ms()
+            committed = %{entry | receipt: receipt} |> Map.put(:committed_at, at)
+
+            {:reply, :ok,
+             state |> put_committed_entry(key, committed, at) |> enforce_max_entries()}
         end
 
       _ ->
@@ -226,7 +291,7 @@ defmodule AshA2A.ReceiptStore.Memory do
   end
 
   def handle_call(
-        {:claim_actuation, %Actuation{} = actuation, command_id, lease_opts},
+        {:claim_actuation, %Actuation{} = actuation, command_id},
         _from,
         state
       ) do
@@ -238,7 +303,8 @@ defmodule AshA2A.ReceiptStore.Memory do
         entry = %{
           idempotency_key: idempotency,
           command_id: command_id,
-          receipt: nil
+          receipt: nil,
+          claimed_ms: now_ms()
         }
 
         {:reply, :proceed, put_entry(state, key, entry)}
@@ -246,32 +312,66 @@ defmodule AshA2A.ReceiptStore.Memory do
       %{idempotency_key: ^idempotency, receipt: %Receipt{} = receipt} ->
         {:reply, {:duplicate, Receipt.replay(receipt)}, state}
 
-      %{idempotency_key: ^idempotency, command_id: claimant_command_id} = entry ->
-        # Bounded actuation-claim lease + reconciliation (RFC-SA2A-001 S55,
-        # ARD S40's idempotency-store liveness requirement, one index below
-        # the primary command claim). See
-        # `AshA2A.ReceiptStore.ActuationClaimLease.decide/3`: a claimant
-        # whose primary claim already carries a finalized receipt is a
-        # completed effect (duplicate, never re-run -- finding R1); one that
-        # never crossed the pre-DO boundary is reclaimable.
+      %{idempotency_key: ^idempotency, command_id: claimant_command_id} ->
+        # Offload ActuationClaimLease.decide/3 (which may check ReceiptOutbox
+        # on disk) to the caller process so this GenServer never blocks on I/O.
         primary_claim = Map.get(state.entries, Identity.external(claimant_command_id))
-
-        case ActuationClaimLease.decide(primary_claim, claimant_command_id, lease_opts) do
-          :reclaim ->
-            fresh = %{entry | command_id: command_id, receipt: nil}
-            {:reply, :proceed, put_entry(state, key, fresh)}
-
-          {:duplicate, %Receipt{} = receipt} ->
-            healed = %{entry | receipt: receipt} |> Map.put(:committed_at, now_ms())
-            {:reply, {:duplicate, Receipt.replay(receipt)}, put_entry(state, key, healed)}
-
-          :in_flight ->
-            {:reply, {:error, :actuation_in_flight}, state}
-        end
+        {:reply, {:check_actuation_lease, primary_claim, claimant_command_id}, state}
 
       _ ->
         {:reply, {:error, :actuation_conflict}, state}
     end
+  end
+
+  def handle_call(
+        {:reclaim_actuation, %Actuation{} = actuation, command_id, expected_claimant_id},
+        _from,
+        state
+      ) do
+    key = actuation_key(actuation)
+    idempotency = Identity.external(actuation.idempotency_key)
+
+    case Map.get(state.entries, key) do
+      nil ->
+        entry = %{
+          idempotency_key: idempotency,
+          command_id: command_id,
+          receipt: nil,
+          claimed_ms: now_ms()
+        }
+
+        {:reply, :proceed, put_entry(state, key, entry)}
+
+      %{idempotency_key: ^idempotency, receipt: %Receipt{} = receipt} ->
+        {:reply, {:duplicate, Receipt.replay(receipt)}, state}
+
+      %{idempotency_key: ^idempotency, receipt: nil, command_id: ^expected_claimant_id} = entry ->
+        fresh = %{entry | command_id: command_id, receipt: nil} |> Map.put(:claimed_ms, now_ms())
+        {:reply, :proceed, put_entry(state, key, fresh)}
+
+      %{idempotency_key: ^idempotency} ->
+        {:reply, {:error, :actuation_in_flight}, state}
+
+      _ ->
+        {:reply, {:error, :actuation_conflict}, state}
+    end
+  end
+
+  def handle_call({:heal_actuation, %Actuation{} = actuation, %Receipt{} = receipt}, _from, state) do
+    key = actuation_key(actuation)
+
+    next_state =
+      case Map.get(state.entries, key) do
+        %{receipt: nil} = entry ->
+          at = now_ms()
+          healed = %{entry | receipt: receipt} |> Map.put(:committed_at, at)
+          state |> put_committed_entry(key, healed, at) |> enforce_max_entries()
+
+        _ ->
+          state
+      end
+
+    {:reply, {:duplicate, Receipt.replay(receipt)}, next_state}
   end
 
   def handle_call(
@@ -285,21 +385,42 @@ defmodule AshA2A.ReceiptStore.Memory do
       nil ->
         {:reply, {:error, :unclaimed_actuation}, state}
 
-      entry ->
-        committed = %{entry | receipt: receipt} |> Map.put(:committed_at, now_ms())
-        {:reply, :ok, put_entry(state, key, committed)}
+      %{receipt: %Receipt{} = existing} ->
+        # Already committed: idempotent when byte-equal, typed conflict otherwise.
+        if existing == receipt,
+          do: {:reply, :ok, state},
+          else: {:reply, {:error, :actuation_already_committed}, state}
+
+      %{command_id: %Identity{} = claimant} = entry ->
+        # Fenced by the claimant command id, like `commit/2` is by execution id.
+        if Identity.external(claimant) == Identity.external(receipt.command_id) do
+          at = now_ms()
+          committed = %{entry | receipt: receipt} |> Map.put(:committed_at, at)
+
+          {:reply, :ok, state |> put_committed_entry(key, committed, at) |> enforce_max_entries()}
+        else
+          {:reply, {:error, :stale_claimant}, state}
+        end
+
+      _ ->
+        {:reply, {:error, :stale_claimant}, state}
     end
   end
 
-  def handle_call({:release_actuation, %Actuation{} = actuation}, _from, state) do
+  def handle_call({:release_actuation, %Actuation{} = actuation, owner}, _from, state) do
     key = actuation_key(actuation)
 
     case Map.get(state.entries, key) do
       # Only an unexecuted claim is releasable. Dropping a claim that already
       # carries a receipt would re-open a completed effect for re-actuation,
       # which is the exact thing S55 exists to prevent.
-      %{receipt: nil} -> {:reply, :ok, %{state | entries: Map.delete(state.entries, key)}}
-      _ -> {:reply, :ok, state}
+      %{receipt: nil, command_id: claimant} ->
+        if owner_matches?(owner, claimant),
+          do: {:reply, :ok, %{state | entries: Map.delete(state.entries, key)}},
+          else: {:reply, {:error, :not_claim_owner}, state}
+
+      _ ->
+        {:reply, :ok, state}
     end
   end
 
@@ -338,7 +459,18 @@ defmodule AshA2A.ReceiptStore.Memory do
           not MapSet.member?(pinned, key),
           do: key
 
-    {length(expired), %{state | entries: Map.drop(state.entries, expired)}}
+    # Abandoned actuation claims (receipt nil) past the TTL are evictable;
+    # committed actuation entries are only ever swept via the committed path.
+    abandoned =
+      for {{:actuation, _} = key, %{receipt: nil, claimed_ms: at}} <- state.entries,
+          is_integer(at) and at <= cutoff,
+          do: key
+
+    expired = expired ++ abandoned
+    entries = Map.drop(state.entries, expired)
+
+    {length(expired),
+     %{state | entries: entries, commit_queue: prune_commit_queue(entries, state.commit_queue)}}
   end
 
   defp sweep_expired(state), do: {0, state}
@@ -346,22 +478,57 @@ defmodule AshA2A.ReceiptStore.Memory do
   defp enforce_max_entries(%{max_entries: max} = state)
        when is_integer(max) and max > 0 and map_size(state.entries) > max do
     pinned = pinned_primary_keys(state.entries)
-    overflow = map_size(state.entries) - max
 
-    victims =
-      state.entries
-      |> Enum.filter(fn {key, entry} ->
-        match?(%{receipt: %Receipt{}, committed_at: at} when is_integer(at), entry) and
-          not MapSet.member?(pinned, key)
-      end)
-      |> Enum.sort_by(fn {_key, entry} -> entry.committed_at end)
-      |> Enum.take(overflow)
-      |> Enum.map(&elem(&1, 0))
+    {entries, queue} = evict_oldest(state.entries, state.commit_queue, max, pinned, [])
 
-    %{state | entries: Map.drop(state.entries, victims)}
+    %{state | entries: evict_abandoned_actuations(entries, max), commit_queue: queue}
   end
 
   defp enforce_max_entries(state), do: state
+
+  defp evict_oldest(entries, queue, max, _pinned, skipped) when map_size(entries) <= max do
+    {entries, prepend_skipped(skipped, queue)}
+  end
+
+  defp evict_oldest(entries, queue, max, pinned, skipped) do
+    case :queue.out(queue) do
+      {:empty, queue} ->
+        {entries, prepend_skipped(skipped, queue)}
+
+      {{:value, {key, at} = item}, rest} ->
+        case Map.get(entries, key) do
+          %{receipt: %Receipt{}, committed_at: ^at} ->
+            if MapSet.member?(pinned, key) do
+              evict_oldest(entries, rest, max, pinned, [item | skipped])
+            else
+              evict_oldest(Map.delete(entries, key), rest, max, pinned, skipped)
+            end
+
+          _stale_or_uncommitted ->
+            evict_oldest(entries, rest, max, pinned, skipped)
+        end
+    end
+  end
+
+  # Still over the bound after committed eviction: drop the oldest abandoned
+  # (receipt nil) actuation claims. Committed actuation entries are never
+  # touched here, so no completed effect is reopened.
+  defp evict_abandoned_actuations(entries, max) when map_size(entries) <= max, do: entries
+
+  defp evict_abandoned_actuations(entries, max) do
+    excess = map_size(entries) - max
+
+    victims =
+      for({{:actuation, _} = key, %{receipt: nil, claimed_ms: at}} <- entries, do: {at, key})
+      |> Enum.sort()
+      |> Enum.take(excess)
+      |> Enum.map(&elem(&1, 1))
+
+    Map.drop(entries, victims)
+  end
+
+  defp prepend_skipped([], queue), do: queue
+  defp prepend_skipped([item | rest], queue), do: prepend_skipped(rest, :queue.in_r(item, queue))
 
   # A committed primary claim still referenced by an in-flight actuation
   # entry is the evidence `ActuationClaimLease.decide/3` needs to answer
@@ -373,6 +540,30 @@ defmodule AshA2A.ReceiptStore.Memory do
   end
 
   defp put_entry(state, key, entry), do: %{state | entries: Map.put(state.entries, key, entry)}
+
+  # The eviction queue is only consumed by `enforce_max_entries/1`; without a
+  # `:max_entries` bound nothing would ever dequeue it, so it must not grow.
+  defp put_committed_entry(%{max_entries: max} = state, key, entry, at)
+       when is_integer(max) and max > 0 do
+    %{
+      state
+      | entries: Map.put(state.entries, key, entry),
+        commit_queue: :queue.in({key, at}, state.commit_queue)
+    }
+  end
+
+  defp put_committed_entry(state, key, entry, _at),
+    do: %{state | entries: Map.put(state.entries, key, entry)}
+
+  # Drops queue items whose entry was swept/released or re-committed since.
+  defp prune_commit_queue(entries, queue) do
+    :queue.filter(
+      fn {key, at} ->
+        match?(%{receipt: %Receipt{}, committed_at: ^at}, Map.get(entries, key))
+      end,
+      queue
+    )
+  end
 
   defp now_ms, do: System.monotonic_time(:millisecond)
 

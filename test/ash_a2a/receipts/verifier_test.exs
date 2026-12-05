@@ -144,15 +144,29 @@ defmodule AshA2A.Receipts.VerifierTest do
     end
 
     test "load_legacy reads the JSON and tolerates absence", %{tmp_dir: root} do
-      assert Verifier.load_legacy(Path.join(root, "none.json")) == []
+      assert Verifier.load_legacy(Path.join(root, "none.json")) == {:ok, []}
 
       json =
         ~s({"entries":[{"path":"a.md","sha256":"AB","code":"verified_without_run_log","reason":"r"}]})
 
       file = write!(root, "legacy.json", json)
 
-      assert [%{path: "a.md", sha256: "ab", code: :verified_without_run_log, reason: "r"}] =
+      assert {:ok, [%{path: "a.md", sha256: "ab", code: :verified_without_run_log, reason: "r"}]} =
                Verifier.load_legacy(file)
+    end
+
+    test "load_legacy returns typed errors for invalid JSON", %{tmp_dir: root} do
+      file = write!(root, "bad.json", "{not json")
+      assert {:error, {:invalid_json, _}} = Verifier.load_legacy(file)
+    end
+
+    test "load_legacy returns :missing_entries without an entries list", %{tmp_dir: root} do
+      file = write!(root, "noentries.json", ~s({"other":[]}))
+      assert {:error, :missing_entries} = Verifier.load_legacy(file)
+    end
+
+    test "load_legacy returns read_failed for an unreadable path", %{tmp_dir: root} do
+      assert {:error, {:read_failed, :eisdir}} = Verifier.load_legacy(root)
     end
   end
 end

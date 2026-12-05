@@ -245,7 +245,7 @@ defmodule AshA2A.ReceiptReplayCountingActuatorTest do
     assert first.receipt_id == Identity.external(one.receipt_id)
     assert second.receipt_id == Identity.external(two.receipt_id)
 
-    thin = %{one | actuation_id: nil}
+    thin = %{one | receipt_id: Identity.runtime("thin-receipt"), actuation_id: nil}
     assert {:error, %{code: :insufficient_replay_identity}} = Replay.basis_set([one, thin, two])
   end
 
