@@ -2,7 +2,7 @@
 # Start beam4pm's A2A agent out-of-tree (ash_a2a never compiles beam4pm).
 # usage: scripts/beam4pm_up.sh [port]   prints the agent base URL on success.
 # Records the BEAM PID in ${TMPDIR:-/tmp}/beam4pm-a2a-<port>.pid.
-set -u
+set -euo pipefail
 PORT="${1:-4211}"
 B4="${BEAM4PM_DIR:-$HOME/beam4pm}"
 TMP="${TMPDIR:-/tmp}"
@@ -28,11 +28,11 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
   fi
   for path in agent-card.json agent.json; do
     body=$(curl -sf "http://127.0.0.1:$PORT/a2a/.well-known/$path") || continue
-    if printf '%s' "$body" | grep -q '"name"'; then
+    if grep -q '"name"' <<<"$body"; then
       echo "http://127.0.0.1:$PORT/a2a"; exit 0
     fi
   done
   sleep 1  # SLEEP-CLASS: POLL-STEP bounded by the deadline above
 done
 echo "beam4pm agent card not reachable within deadline; see $LOG" >&2
-kill "$BEAM_PID" 2>/dev/null; rm -f "$PIDFILE"; exit 1
+kill "$BEAM_PID" 2>/dev/null || true; rm -f "$PIDFILE"; exit 1

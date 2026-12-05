@@ -8,7 +8,7 @@
 #
 # Overridable before sourcing:
 #   A2A_PREFIX        install prefix for OTP and Elixir (default /opt)
-#   A2A_UPSTREAM_DIR  clone of a2aproject/a2a (default /home/user/a2aproject/a2a)
+#   A2A_UPSTREAM_DIR  clone of a2aproject/a2a (default ../a2aproject-a2a if present, else $HOME/a2aproject/a2a)
 #   A2A_PARITY_VENV   parity venv (default /tmp/a2a_v1_1_parity/venv)
 #   MIX_ENV           default test
 
@@ -17,7 +17,14 @@ _a2a_otp="$(awk '$1=="erlang"{print $2}' "$_a2a_env_root/.tool-versions")"
 A2A_PREFIX="${A2A_PREFIX:-/opt}"
 A2A_OTP_VERSION="$_a2a_otp"
 A2A_ELIXIR_VERSION="$(awk '$1=="elixir"{print $2}' "$_a2a_env_root/.tool-versions")"
-A2A_UPSTREAM_DIR="${A2A_UPSTREAM_DIR:-/home/user/a2aproject/a2a}"
+if [ -z "${A2A_UPSTREAM_DIR:-}" ]; then
+  _a2a_sibling_upstream="$(dirname "$_a2a_env_root")/a2aproject-a2a"
+  if [ -d "$_a2a_sibling_upstream" ]; then
+    A2A_UPSTREAM_DIR="$_a2a_sibling_upstream"
+  else
+    A2A_UPSTREAM_DIR="$HOME/a2aproject/a2a"
+  fi
+fi
 A2A_UPSTREAM="${A2A_UPSTREAM:-$A2A_UPSTREAM_DIR}"
 A2A_PARITY_VENV="${A2A_PARITY_VENV:-/tmp/a2a_v1_1_parity/venv}"
 export A2A_PREFIX A2A_OTP_VERSION A2A_ELIXIR_VERSION A2A_UPSTREAM_DIR A2A_UPSTREAM A2A_PARITY_VENV
@@ -39,5 +46,5 @@ export MIX_ENV="${MIX_ENV:-test}"
 export A2A_PG_PORT="${A2A_PG_PORT:-55432}"
 export A2A_PG_DATA="${A2A_PG_DATA:-/var/lib/pgtest}"
 
-unset _a2a_env_root _a2a_otp
+unset _a2a_env_root _a2a_otp _a2a_sibling_upstream
 unset -f _a2a_add_path

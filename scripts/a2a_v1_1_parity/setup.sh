@@ -8,15 +8,21 @@
 # Nothing is written inside the repository.
 #
 # The proto is taken from the upstream clone when A2A_UPSTREAM (default
-# /home/user/a2aproject/a2a) holds tag v1.1.0-rc, else from the vendored copy
-# priv/a2a_v1_1_spec_corpus/a2a.proto. Either way its SHA-256 must equal the
-# pinned digest of v1.1.0-rc:specification/a2a.proto.
+# ../a2aproject-a2a if present, else $HOME/a2aproject/a2a) holds tag v1.1.0-rc,
+# else from the vendored copy priv/a2a_v1_1_spec_corpus/a2a.proto. Either way
+# its SHA-256 must equal the pinned digest of v1.1.0-rc:specification/a2a.proto.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$HERE/../.." && pwd)"
 VENV="${1:-${A2A_PARITY_VENV:-/tmp/a2a_v1_1_parity/venv}}"
-UPSTREAM="${A2A_UPSTREAM:-/home/user/a2aproject/a2a}"
+if [ -n "${A2A_UPSTREAM:-}" ]; then
+  UPSTREAM="$A2A_UPSTREAM"
+elif [ -d "$(dirname "$REPO")/a2aproject-a2a" ]; then
+  UPSTREAM="$(dirname "$REPO")/a2aproject-a2a"
+else
+  UPSTREAM="$HOME/a2aproject/a2a"
+fi
 TAG="v1.1.0-rc"
 PROTO_SHA256="$(cat "$HERE/a2a.proto.sha256")"
 if [ -z "${PYTHON:-}" ]; then
