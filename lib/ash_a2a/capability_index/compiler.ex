@@ -12,19 +12,19 @@ defmodule AshA2A.CapabilityIndex.Compiler do
   """
 
   alias AshA2A.Argument
+  alias AshA2A.Info
   alias AshA2A.Skill
-  alias Spark.Dsl.Extension
 
   @spec compile(module(), :resource | :domain, [Skill.t()]) :: [Skill.t()]
   def compile(subject, :resource, overrides) when is_list(overrides) do
-    compile_resource(subject, overrides)
+    compile_resource(subject, overrides, nil)
   end
 
   def compile(subject, :domain, domain_overrides) when is_list(domain_overrides) do
     subject
     |> Ash.Domain.Info.resources()
     |> Enum.flat_map(fn resource ->
-      compile_resource(resource, resource_overrides(resource) ++ domain_overrides)
+      compile_resource(resource, Info.skill_overrides(resource) ++ domain_overrides, subject)
     end)
     |> Enum.sort_by(& &1.id)
   end
@@ -35,11 +35,16 @@ defmodule AshA2A.CapabilityIndex.Compiler do
     "#{inspect(resource)}.#{action}"
   end
 
-  defp compile_resource(resource, overrides) do
+  defp compile_resource(resource, overrides, domain) do
     override_by_action =
       overrides
       |> Enum.filter(&(&1.resource == resource))
-      |> Map.new(fn override -> {override.action, override} end)
+      |> Enum.reduce(%{}, fn override, acc ->
+        case Map.fetch(acc, override.action) do
+          {:ok, existing} -> Map.put(acc, override.action, merge_overrides(existing, override))
+          :error -> Map.put(acc, override.action, override)
+        end
+      end)
 
     resource
     |> Ash.Resource.Info.public_actions()
@@ -49,18 +54,18 @@ defmodule AshA2A.CapabilityIndex.Compiler do
       if override && override.expose? == false do
         skills
       else
-        [project(resource, action, override) | skills]
+        [project(resource, action, override, domain) | skills]
       end
     end)
     |> Enum.sort_by(& &1.id)
   end
 
-  defp project(resource, action, override) do
+  defp project(resource, action, override, domain) do
     %Skill{
       id: capability_id(resource, action.name),
       name: override_value(override, :name, action.name),
       resource: resource,
-      domain: Ash.Resource.Info.domain(resource),
+      domain: domain || Ash.Resource.Info.domain(resource),
       action: action.name,
       description: override_value(override, :description, nil),
       tags: override_value(override, :tags, nil),
@@ -205,10 +210,31 @@ defmodule AshA2A.CapabilityIndex.Compiler do
     end
   end
 
-  defp resource_overrides(resource) do
-    case Extension.get_persisted(resource, :ash_a2a_skill_overrides, nil) do
-      overrides when is_list(overrides) -> overrides
-      _ -> []
-    end
+  defp merge_overrides(%Skill{} = base, incoming) do
+    %Skill{
+      base
+      | name: override_value(incoming, :name, base.name),
+        description: override_value(incoming, :description, base.description),
+        tags: override_value(incoming, :tags, base.tags),
+        expose?: if(incoming.expose? == false, do: false, else: base.expose?),
+        consequence: override_value(incoming, :consequence, base.consequence),
+        hddl_operators:
+          if(incoming.hddl_operators != [],
+            do: incoming.hddl_operators,
+            else: base.hddl_operators
+          ),
+        on_cancel: override_value(incoming, :on_cancel, base.on_cancel),
+        argument_mapping:
+          Map.merge(base.argument_mapping || %{}, incoming.argument_mapping || %{}),
+        get?: incoming.get? || base.get?,
+        lease_required?: incoming.lease_required? || base.lease_required?,
+        examples: override_value(incoming, :examples, base.examples),
+        input_modes: override_value(incoming, :input_modes, base.input_modes),
+        output_modes: override_value(incoming, :output_modes, base.output_modes),
+        security_requirements:
+          override_value(incoming, :security_requirements, base.security_requirements),
+        streaming?: incoming.streaming? || base.streaming?,
+        reply: if(incoming.reply not in [nil, :task], do: incoming.reply, else: base.reply)
+    }
   end
 end

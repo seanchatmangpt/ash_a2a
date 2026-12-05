@@ -29,14 +29,22 @@ defmodule AshA2A.Transformers.BuildCapabilityIndex do
   alias Spark.Dsl.Transformer
 
   @impl true
+  def after?(Ash.Resource.Transformers.SetPrimaryActions), do: true
   def after?(_), do: false
 
   @impl true
   def transform(dsl_state) do
     module = Transformer.get_persisted(dsl_state, :module)
-    resource_dsl? = resource_dsl?(module)
+
+    case subject_kind(module, dsl_state) do
+      nil -> {:error, unknown_kind_error(module)}
+      kind -> transform_kind(dsl_state, module, kind)
+    end
+  end
+
+  defp transform_kind(dsl_state, module, subject_kind) do
+    resource_dsl? = subject_kind == :resource
     own_domain = Transformer.get_persisted(dsl_state, :domain)
-    subject_kind = if resource_dsl?, do: :resource, else: :domain
 
     dsl_state
     |> Transformer.get_entities([:a2a])
@@ -207,7 +215,38 @@ defmodule AshA2A.Transformers.BuildCapabilityIndex do
     end
   end
 
-  defp resource_dsl?(module) do
-    Module.get_attribute(module, :spark_is) == Ash.Resource
+  # Kind derivation: the `:spark_is` module attribute when readable, else the
+  # persisted extension list (`AshA2A.Domain` => domain). Unknown => nil,
+  # which `transform/1` turns into a typed DslError.
+  @doc false
+  @spec subject_kind(module(), Spark.Dsl.t()) :: :resource | :domain | nil
+  def subject_kind(module, dsl_state) do
+    case spark_is(module) do
+      Ash.Resource ->
+        :resource
+
+      Ash.Domain ->
+        :domain
+
+      _ ->
+        extensions = Transformer.get_persisted(dsl_state, :extensions, []) || []
+        if AshA2A.Domain in extensions, do: :domain, else: nil
+    end
+  end
+
+  defp spark_is(module) do
+    Module.get_attribute(module, :spark_is)
+  rescue
+    _ -> nil
+  end
+
+  defp unknown_kind_error(module) do
+    Spark.Error.DslError.exception(
+      module: module,
+      path: [:a2a],
+      message:
+        "unknown_subject_kind: cannot determine whether #{inspect(module)} is an Ash " <>
+          "resource or an Ash domain; AshA2A refuses to guess"
+    )
   end
 end
