@@ -61,6 +61,7 @@ defmodule AshA2A.PackReplayCourtTest do
     on_exit(fn -> File.rm_rf(dir) end)
     File.mkdir_p!(Path.join(dir, "templates"))
     File.mkdir_p!(Path.join(dir, "priv/sa2a"))
+
     toml =
       @root
       |> Path.join("ggen.toml")
@@ -105,7 +106,8 @@ defmodule AshA2A.PackReplayCourtTest do
     assert Map.keys(replay) == Map.keys(committed)
 
     for {rel, bytes} <- replay do
-      assert bytes == Map.fetch!(committed, rel), "projections/#{rel} drifted from committed bytes"
+      assert bytes == Map.fetch!(committed, rel),
+             "projections/#{rel} drifted from committed bytes"
     end
   end
 end
