@@ -17,11 +17,7 @@ defmodule DocsTruthWave2Test do
   defp read(rel), do: File.read!(Path.join(@root, rel))
 
   defp rows(rel) do
-    if File.exists?(Path.join(@root, rel)) do
-      rel |> read() |> String.split("\n") |> Enum.filter(&String.starts_with?(&1, "|"))
-    else
-      []
-    end
+    rel |> read() |> String.split("\n") |> Enum.filter(&String.starts_with?(&1, "|"))
   end
 
   defp doc_files do
