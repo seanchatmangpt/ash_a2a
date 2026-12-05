@@ -27,7 +27,7 @@ gates = [
 ]
 
 [generation]
-output_dir = "generated"
+output_dir = "."
 
 [[generation.rules]]
 name = "crosswalk"
