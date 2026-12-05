@@ -143,7 +143,7 @@ defmodule AshA2A.ConferenceSim.ExhibitorSigningCourt do
     server =
       AshA2A.Test.EphemeralHttp.start!(AshA2A.ConferenceSim.ExhibitorSigning.ExhibitorBooth)
 
-    {:ok, _} = BoothStore.start_link(nil)
+    start_supervised!(BoothStore)
 
     # Exhibitors sign the wire-projected card with the booth's real URL, so
     # the served bytes and the signed bytes are the same document.

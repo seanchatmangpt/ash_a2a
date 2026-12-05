@@ -148,6 +148,8 @@ defmodule AshA2A.ConferenceSim.WorkshopCourt do
          agent: agent,
          base_url: "http://x/a2a",
          transport: transport,
+         authorize_task: :allow_all,
+         allow_anonymous: true,
          heartbeat_ms: 100,
          agent_card_opts: [capabilities: %{streaming: true}]}
       )

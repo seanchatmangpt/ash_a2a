@@ -873,6 +873,7 @@ defmodule AshA2A.ConferenceSim.RedTeamCourt do
           agent: agent,
           base_url: "http://x/a2a",
           transport: transport,
+          authorize_task: :allow_all,
           push_notifications: true
         )
     }

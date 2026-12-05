@@ -221,9 +221,15 @@ defmodule AshA2A.Chicago.Fixtures.RootManifestMeta do
         :lawful -> "@prefix ex: <#{@meta}> .\nex:visitor a ex:Guest .\n"
       end
 
-    with {:ok, rdf} <- RDF.Turtle.read_string(graph),
-         %SPARQL.Query.Result{results: results} <- SPARQL.execute_query(rdf, query) do
-      if results == [], do: {:ok, :graph_clear}, else: {:error, {:falsifier_tripped, results}}
+    # :sparql is not a declared dependency (post-breach closure rule); resolve it at runtime
+    # and block loudly when absent instead of failing the consumer's compile.
+    if Code.ensure_loaded?(SPARQL) do
+      with {:ok, rdf} <- RDF.Turtle.read_string(graph),
+           %{results: results} <- apply(SPARQL, :execute_query, [rdf, query]) do
+        if results == [], do: {:ok, :graph_clear}, else: {:error, {:falsifier_tripped, results}}
+      end
+    else
+      {:blocked, "sparql not available in this dependency closure"}
     end
   end
 

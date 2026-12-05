@@ -25,6 +25,12 @@ if Code.ensure_loaded?(Bandit) do
 
     @service "lf.a2a.v1.A2AService"
 
+    # Bounds on what one wire call may buffer or wait for. A peer that streams
+    # forever or a caller that asks for an hour must not pin the VM.
+    @max_response_bytes 32_000_000
+    @max_frames 10_000
+    @max_timeout 600_000
+
     @grpc_status %{
       0 => "OK",
       1 => "CANCELLED",
@@ -79,29 +85,34 @@ if Code.ensure_loaded?(Bandit) do
           decode_body: false,
           compressed: false,
           redirect: false,
-          receive_timeout: Keyword.get(opts, :timeout, 20_000),
+          receive_timeout: clamp_timeout(Keyword.get(opts, :timeout, 20_000)),
           into: fn {:data, chunk}, {req, resp} ->
             raw = (resp.private[:raw] || "") <> chunk
-            pending = (resp.private[:pending] || "") <> chunk
 
-            {events, rest} =
-              if sse?(Req.Response.get_header(resp, "content-type")),
-                do: split_events(pending),
-                else: {[], pending}
+            if byte_size(raw) > @max_response_bytes do
+              {:halt, {req, Req.Response.put_private(resp, :truncated, true)}}
+            else
+              pending = (resp.private[:pending] || "") <> chunk
 
-            for event <- events, frame <- decode_event(event), do: on_frame.(frame)
+              {events, rest} =
+                if sse?(Req.Response.get_header(resp, "content-type")),
+                  do: split_events(pending),
+                  else: {[], ""}
 
-            resp =
-              resp
-              |> Req.Response.put_private(:raw, raw)
-              |> Req.Response.put_private(:pending, rest)
+              for event <- events, frame <- decode_event(event), do: on_frame.(frame)
 
-            {:cont, {req, resp}}
+              resp =
+                resp
+                |> Req.Response.put_private(:raw, raw)
+                |> Req.Response.put_private(:pending, rest)
+
+              {:cont, {req, resp}}
+            end
           end
         ]
         |> then(fn request -> if body, do: Keyword.put(request, :body, body), else: request end)
 
-      case Req.request(request) do
+      case safe_request(request) do
         {:ok, resp} ->
           raw = resp.private[:raw] || ""
 
@@ -119,12 +130,35 @@ if Code.ensure_loaded?(Bandit) do
             end
 
           {:ok,
-           %{"status" => resp.status, "headers" => headers, "raw" => raw, "frames" => frames}}
+           %{
+             "status" => resp.status,
+             "headers" => headers,
+             "raw" => raw,
+             "frames" => frames,
+             "truncated" => resp.private[:truncated] == true
+           }}
 
-        {:error, exception} ->
+        {:error, exception} when is_exception(exception) ->
           {:error, "no HTTP response from #{url}: " <> Exception.message(exception)}
+
+        {:error, reason} ->
+          {:error, "no HTTP response from #{url}: " <> to_string_safe(reason)}
       end
     end
+
+    defp to_string_safe(reason) when is_binary(reason), do: reason
+    defp to_string_safe(reason), do: inspect(reason)
+
+    # A malformed URL or header raises inside Req; that is a refusal of the
+    # request, answered as text, not a crash of the tool.
+    defp safe_request(request) do
+      Req.request(request)
+    rescue
+      e -> {:error, "the request could not be sent: " <> Exception.message(e)}
+    end
+
+    defp clamp_timeout(ms) when is_integer(ms) and ms > 0, do: min(ms, @max_timeout)
+    defp clamp_timeout(_other), do: 20_000
 
     defp sse?(values), do: Enum.any?(List.wrap(values), &(&1 =~ "text/event-stream"))
 
@@ -191,7 +225,7 @@ if Code.ensure_loaded?(Bandit) do
     @spec grpc(String.t(), String.t(), map() | [map()], map(), keyword()) ::
             {:ok, map()} | {:error, String.t()}
     def grpc(target, rpc, request, metadata, opts \\ []) do
-      timeout = Keyword.get(opts, :timeout, 20_000)
+      timeout = clamp_timeout(Keyword.get(opts, :timeout, 20_000))
 
       with {:ok, shape} <- fetch_rpc(rpc),
            {:ok, message} <- encode_request(shape, request),
@@ -370,21 +404,30 @@ if Code.ensure_loaded?(Bandit) do
       on_frame = Keyword.get(opts, :on_frame, fn _frame -> :ok end)
 
       acc =
-        Enum.reduce(replies, %{frames: [], trailers: %{}, error: nil}, fn
-          {:ok, frame}, acc ->
-            decoded = unpb(frame)
-            on_frame.(decoded)
-            %{acc | frames: acc.frames ++ [decoded]}
+        Enum.reduce(
+          replies,
+          %{frames: [], count: 0, truncated: false, trailers: %{}, error: nil},
+          fn
+            {:ok, frame}, acc ->
+              decoded = unpb(frame)
+              on_frame.(decoded)
 
-          {:trailers, trailers}, acc ->
-            %{acc | trailers: string_map(trailers)}
+              if acc.count >= @max_frames,
+                do: %{acc | truncated: true},
+                else: %{acc | frames: [decoded | acc.frames], count: acc.count + 1}
 
-          {:error, %GRPC.RPCError{} = error}, acc ->
-            %{acc | error: error}
+            {:trailers, trailers}, acc ->
+              %{acc | trailers: string_map(trailers)}
 
-          _other, acc ->
-            acc
-        end)
+            {:error, %GRPC.RPCError{} = error}, acc ->
+              %{acc | error: error}
+
+            _other, acc ->
+              acc
+          end
+        )
+
+      acc = %{acc | frames: Enum.reverse(acc.frames)}
 
       case acc.error do
         nil ->
@@ -422,9 +465,23 @@ if Code.ensure_loaded?(Bandit) do
     @spec grpc_raw(String.t(), String.t(), [{String.t(), String.t()}], binary(), keyword()) ::
             {:ok, map()} | {:error, String.t()}
     def grpc_raw(target, path, headers, payload, opts \\ []) do
-      timeout = Keyword.get(opts, :timeout, 10_000)
-      [host, port] = String.split(target, ":")
+      timeout = clamp_timeout(Keyword.get(opts, :timeout, 10_000))
 
+      with {:ok, host, port} <- parse_target(target) do
+        grpc_raw(host, port, target, path, headers, payload, timeout, opts)
+      end
+    end
+
+    defp parse_target(target) do
+      with [host, port] <- String.split(target, ":"),
+           {number, ""} when number in 1..65_535 <- Integer.parse(port) do
+        {:ok, host, number}
+      else
+        _ -> {:error, "gRPC target #{inspect(target)} is not host:port"}
+      end
+    end
+
+    defp grpc_raw(host, port, target, path, headers, payload, timeout, opts) do
       body =
         if Keyword.get(opts, :frame, true),
           do: <<0, byte_size(payload)::32, payload::binary>>,
@@ -436,9 +493,10 @@ if Code.ensure_loaded?(Bandit) do
         |> Kernel.++(headers)
 
       with {:ok, conn} <-
-             Mint.HTTP.connect(:http, host, String.to_integer(port), protocols: [:http2]),
+             Mint.HTTP.connect(:http, host, port, protocols: [:http2]),
            {:ok, conn, ref} <- Mint.HTTP.request(conn, "POST", path, headers, body) do
-        acc = h2_loop(conn, ref, timeout, %{status: nil, headers: [], data: "", done: false})
+        deadline = System.monotonic_time(:millisecond) + timeout
+        acc = h2_loop(conn, ref, deadline, %{status: nil, headers: [], data: "", done: false})
 
         {head, trailers} =
           case Enum.reverse(acc.headers) do
@@ -469,22 +527,33 @@ if Code.ensure_loaded?(Bandit) do
       acc
     end
 
-    defp h2_loop(conn, ref, timeout, acc) do
+    # `deadline` is an absolute monotonic time: unrelated messages and a slow
+    # trickle of data do not extend the wait.
+    defp h2_loop(conn, ref, deadline, acc) do
+      remaining = deadline - System.monotonic_time(:millisecond)
+
       receive do
         message ->
           case Mint.HTTP.stream(conn, message) do
             {:ok, conn, responses} ->
-              h2_loop(conn, ref, timeout, Enum.reduce(responses, acc, &h2_response(&1, ref, &2)))
+              acc = Enum.reduce(responses, acc, &h2_response(&1, ref, &2))
+
+              if byte_size(acc.data) > @max_response_bytes do
+                Mint.HTTP.close(conn)
+                %{acc | data: binary_part(acc.data, 0, @max_response_bytes)}
+              else
+                h2_loop(conn, ref, deadline, acc)
+              end
 
             {:error, conn, _reason, responses} ->
               Mint.HTTP.close(conn)
               Enum.reduce(responses, acc, &h2_response(&1, ref, &2))
 
             :unknown ->
-              h2_loop(conn, ref, timeout, acc)
+              h2_loop(conn, ref, deadline, acc)
           end
       after
-        timeout ->
+        max(remaining, 0) ->
           Mint.HTTP.close(conn)
           acc
       end
@@ -514,21 +583,36 @@ if Code.ensure_loaded?(Bandit) do
 
       case :gen_tcp.connect(String.to_charlist(host), port, [:binary, active: false], 5_000) do
         {:ok, socket} ->
-          :ok = :gen_tcp.send(socket, bytes)
-          {raw, closed} = tcp_read(socket, idle, "")
+          result =
+            case :gen_tcp.send(socket, bytes) do
+              :ok ->
+                deadline = System.monotonic_time(:millisecond) + @max_timeout
+                {raw, closed} = tcp_read(socket, idle, deadline, "")
+                {:ok, %{"raw" => raw, "closed" => closed}}
+
+              {:error, reason} ->
+                {:error, "cannot write to #{host}:#{port}: #{inspect(reason)}"}
+            end
+
           :gen_tcp.close(socket)
-          {:ok, %{"raw" => raw, "closed" => closed}}
+          result
 
         {:error, reason} ->
           {:error, "cannot connect to #{host}:#{port}: #{inspect(reason)}"}
       end
     end
 
-    defp tcp_read(socket, idle, acc) do
-      case :gen_tcp.recv(socket, 0, idle) do
-        {:ok, data} -> tcp_read(socket, idle, acc <> data)
-        {:error, :closed} -> {acc, true}
-        {:error, _timeout} -> {acc, false}
+    # Ends on close, idle silence, the byte cap or the overall deadline, so a
+    # peer that never stops talking cannot hold the call.
+    defp tcp_read(socket, idle, deadline, acc) do
+      if byte_size(acc) >= @max_response_bytes or System.monotonic_time(:millisecond) >= deadline do
+        {acc, false}
+      else
+        case :gen_tcp.recv(socket, 0, idle) do
+          {:ok, data} -> tcp_read(socket, idle, deadline, acc <> data)
+          {:error, :closed} -> {acc, true}
+          {:error, _timeout} -> {acc, false}
+        end
       end
     end
   end

@@ -44,9 +44,10 @@ defmodule Mix.Tasks.AshA2a.Chicago.Closure do
       Closure.run(Closure.app_modules(), mode: mode, unresolved: unresolved)
 
     if path = opts[:json] do
-      File.mkdir_p!(Path.dirname(path))
-      File.write!(path, Closure.to_json(report))
-      Mix.shell().info("closure report written to #{path}")
+      case write_atomic(path, Closure.to_json(report)) do
+        :ok -> Mix.shell().info("closure report written to #{path}")
+        {:error, reason} -> Mix.raise("closure report write failed: #{inspect(reason)}")
+      end
     end
 
     s = report.summary
@@ -60,6 +61,22 @@ defmodule Mix.Tasks.AshA2a.Chicago.Closure do
       Mix.raise(
         "closure court REFUSED: #{s.violating_edges} violating, #{s.unresolved_edges} unresolved edges"
       )
+    end
+  end
+
+  # Temp file in the destination directory, then atomic rename.
+  @spec write_atomic(Path.t(), iodata()) :: :ok | {:error, {:write_failed, Path.t(), term()}}
+  defp write_atomic(path, bytes) do
+    tmp = path <> ".tmp-" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- File.write(tmp, bytes),
+         :ok <- File.rename(tmp, path) do
+      :ok
+    else
+      {:error, reason} ->
+        _ = File.rm(tmp)
+        {:error, {:write_failed, path, reason}}
     end
   end
 end

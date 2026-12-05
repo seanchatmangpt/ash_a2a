@@ -41,7 +41,7 @@ if Code.ensure_loaded?(Bandit) do
       authorizers: [Ash.Policy.Authorizer],
       extensions: [AshA2A]
 
-    @publications {__MODULE__, :publications}
+    @publications __MODULE__.PublicationStore
 
     attributes do
       uuid_primary_key :id
@@ -189,24 +189,31 @@ if Code.ensure_loaded?(Bandit) do
       end
     end
 
+    defp publication_cap, do: Application.get_env(:ash_a2a, :sim_note_publication_cap, 10_000)
+
     @doc "Titles recorded by the `publish_note` skill, oldest first."
     @spec publications() :: [String.t()]
-    def publications, do: :persistent_term.get(@publications, [])
+    def publications, do: Agent.get(store(), & &1)
 
     @doc "Forgets every recorded publication."
     @spec reset_publications() :: :ok
     def reset_publications do
-      :persistent_term.put(@publications, [])
-      :ok
+      Agent.update(store(), fn _ -> [] end)
     end
 
     @doc false
     def record_publication(title) do
-      :global.trans({@publications, self()}, fn ->
-        :persistent_term.put(@publications, publications() ++ [title])
-      end)
+      cap = publication_cap()
+      Agent.update(store(), fn list -> Enum.take(list ++ [title], -cap) end)
+    end
 
-      :ok
+    # Unlinked, name-registered Agent started lazily; no persistent_term write
+    # (global GC scan) per publication.
+    defp store do
+      case Agent.start(fn -> [] end, name: @publications) do
+        {:ok, pid} -> pid
+        {:error, {:already_started, pid}} -> pid
+      end
     end
   end
 end

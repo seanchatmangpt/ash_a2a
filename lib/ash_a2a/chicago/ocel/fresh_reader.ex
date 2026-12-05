@@ -58,24 +58,83 @@ defmodule AshA2A.Chicago.Ocel.FreshReader do
 
   @type report :: %{String.t() => term()}
 
-  @doc "Reads `path` in a fresh OS process. Returns the child's report."
-  @spec read(Path.t()) :: {:ok, report()} | {:error, term()}
-  def read(path) do
+  @default_timeout_ms 300_000
+
+  @doc """
+  Reads `path` in a fresh OS process. Returns the child's report.
+
+  Options: `:timeout_ms` (default #{@default_timeout_ms}, or
+  `config :ash_a2a, :fresh_reader_timeout_ms`). On expiry the OS process is
+  killed and `{:error, :fresh_reader_timeout}` is returned.
+  """
+  @spec read(Path.t(), keyword()) :: {:ok, report()} | {:error, term()}
+  def read(path, opts \\ []) do
+    timeout =
+      Keyword.get(opts, :timeout_ms) ||
+        Application.get_env(:ash_a2a, :fresh_reader_timeout_ms, @default_timeout_ms)
+
     case System.find_executable("elixir") do
       nil ->
         {:error, :elixir_executable_not_found}
 
       elixir ->
-        case System.cmd(elixir, ["-e", @script, Path.expand(path)],
-               stderr_to_stdout: true,
-               env: [{"MIX_ENV", nil}, {"ERL_LIBS", nil}]
-             ) do
-          {out, 0} -> decode_report(out)
-          {out, status} -> {:error, {:fresh_process_exit, status, String.slice(out, 0, 2000)}}
-        end
+        port =
+          Port.open({:spawn_executable, elixir}, [
+            :binary,
+            :exit_status,
+            :stderr_to_stdout,
+            args: ["-e", @script, Path.expand(path)],
+            env: [{~c"MIX_ENV", false}, {~c"ERL_LIBS", false}]
+          ])
+
+        deadline = System.monotonic_time(:millisecond) + timeout
+        collect(port, Port.info(port, :os_pid), deadline, [])
     end
   rescue
     exception -> {:error, {:fresh_process_raised, Exception.message(exception)}}
+  end
+
+  defp collect(port, os_pid, deadline, acc) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
+    receive do
+      {^port, {:data, data}} ->
+        collect(port, os_pid, deadline, [acc | data])
+
+      {^port, {:exit_status, 0}} ->
+        decode_report(IO.iodata_to_binary(acc))
+
+      {^port, {:exit_status, status}} ->
+        out = IO.iodata_to_binary(acc)
+        {:error, {:fresh_process_exit, status, String.slice(out, 0, 2000)}}
+    after
+      remaining ->
+        kill(port, os_pid)
+        {:error, :fresh_reader_timeout}
+    end
+  end
+
+  defp kill(port, os_pid) do
+    case os_pid do
+      {:os_pid, pid} -> System.cmd("kill", ["-9", Integer.to_string(pid)], stderr_to_stdout: true)
+      _ -> :ok
+    end
+
+    try do
+      Port.close(port)
+    rescue
+      _ -> :ok
+    end
+
+    flush(port)
+  end
+
+  defp flush(port) do
+    receive do
+      {^port, _} -> flush(port)
+    after
+      0 -> :ok
+    end
   end
 
   @doc """

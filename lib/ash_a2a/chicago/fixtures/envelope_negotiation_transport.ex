@@ -334,6 +334,7 @@ defmodule AshA2A.Chicago.Fixtures.EnvelopeNegotiationTransport do
           AshA2A.Protocol.Plug.init(
             agent: agent,
             base_url: base_url,
+            authorize_task: :allow_all,
             agent_card_opts: card_opts(advertise, base_url)
           )
         )

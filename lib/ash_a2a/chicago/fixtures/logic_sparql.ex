@@ -407,7 +407,7 @@ defmodule AshA2A.Chicago.Fixtures.LogicSparql do
       case :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 2_000) do
         {:ok, socket} ->
           :gen_tcp.close(socket)
-          wait_for(probe, before + 1, 40)
+          wait_for(probe, before + 1, System.monotonic_time(:millisecond) + 1_000)
 
         _ ->
           false
@@ -421,15 +421,18 @@ defmodule AshA2A.Chicago.Fixtures.LogicSparql do
       :ok
     end
 
-    defp wait_for(probe, expected, 0), do: connections(probe) >= expected
+    defp wait_for(probe, expected, deadline) do
+      cond do
+        connections(probe) >= expected ->
+          true
 
-    defp wait_for(probe, expected, tries) do
-      if connections(probe) >= expected do
-        true
-      else
-        # SLEEP-CLASS: POLL-STEP (bounded poll on connection count)
-        Process.sleep(25)
-        wait_for(probe, expected, tries - 1)
+        System.monotonic_time(:millisecond) >= deadline ->
+          false
+
+        true ->
+          # SLEEP-CLASS: POLL-STEP (deadline-bounded poll on connection count)
+          Process.sleep(5)
+          wait_for(probe, expected, deadline)
       end
     end
 

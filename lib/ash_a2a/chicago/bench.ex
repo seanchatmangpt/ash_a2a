@@ -320,7 +320,22 @@ defmodule AshA2A.Chicago.Bench do
   Returns `%{path, digest, bytes}`.
   """
   @spec write!(map(), Path.t()) :: %{path: Path.t(), digest: String.t(), bytes: pos_integer()}
-  def write!(%{"benchmark_id" => id} = record, dir) do
+  def write!(record, dir) do
+    case write(record, dir) do
+      {:ok, written} -> written
+      {:error, reason} -> raise "bench write failed: #{inspect(reason)}"
+    end
+  end
+
+  @doc """
+  Non-raising `write!/2`: the file is written to a temp file in the same
+  directory and atomically renamed into place. Errors are typed
+  `{:error, {:write_failed, path, posix}}`.
+  """
+  @spec write(map(), Path.t()) ::
+          {:ok, %{path: Path.t(), digest: String.t(), bytes: pos_integer()}}
+          | {:error, {:write_failed, Path.t(), term()}}
+  def write(%{"benchmark_id" => id} = record, dir) do
     digest = sha256(Json.canonical(record))
 
     envelope = %{
@@ -331,9 +346,26 @@ defmodule AshA2A.Chicago.Bench do
 
     bytes = Json.canonical(envelope)
     path = Path.join(dir, "#{id}.#{digest}.json")
-    File.mkdir_p!(dir)
-    File.write!(path, bytes)
-    %{path: path, digest: digest, bytes: byte_size(bytes)}
+
+    with :ok <- atomic_write(path, bytes) do
+      {:ok, %{path: path, digest: digest, bytes: byte_size(bytes)}}
+    end
+  end
+
+  # Temp file in the destination directory (same filesystem), then rename.
+  @spec atomic_write(Path.t(), iodata()) :: :ok | {:error, {:write_failed, Path.t(), term()}}
+  defp atomic_write(path, bytes) do
+    tmp = path <> ".tmp-" <> random_id()
+
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- File.write(tmp, bytes),
+         :ok <- File.rename(tmp, path) do
+      :ok
+    else
+      {:error, reason} ->
+        _ = File.rm(tmp)
+        {:error, {:write_failed, path, reason}}
+    end
   end
 
   @doc """
@@ -405,34 +437,82 @@ defmodule AshA2A.Chicago.Bench do
   `:out` and a derived `summary.json` alongside.
 
   Options: `:only` (e.g. `["B1", "B9"]`, default all), `:iterations`,
-  `:warmup`, `:out` (default a fresh tmp dir), `:profile`, `:run_id`.
+  `:warmup`, `:out` (default a fresh tmp dir), `:profile`, `:run_id`,
+  `:cleanup` (default `false`; when the tmp dir was minted here, remove it after a
+  successful run). A minted tmp dir is always removed on error or raise; a
+  caller-supplied `:out` is never removed.
   """
   @spec run(keyword()) :: {:ok, map()} | {:error, term()}
   def run(opts \\ []) do
     with {:ok, selected} <- select(Keyword.get(opts, :only)) do
       run_id = Keyword.get_lazy(opts, :run_id, fn -> "bench-" <> random_id() end)
+      minted? = not Keyword.has_key?(opts, :out)
       out = Keyword.get_lazy(opts, :out, fn -> Path.join(System.tmp_dir!(), run_id) end)
-      subject = Subject.capture()
-      environment = Environment.capture()
+      cleanup_on_success? = minted? and Keyword.get(opts, :cleanup, false)
 
-      record_opts = [
-        subject: subject,
-        environment: environment,
-        profile: Keyword.get(opts, :profile, :core),
-        run_id: run_id
-      ]
+      outcome =
+        try do
+          run_into(opts, selected, run_id, out)
+        rescue
+          e ->
+            if minted?, do: File.rm_rf(out)
+            reraise e, __STACKTRACE__
+        catch
+          kind, reason ->
+            if minted?, do: File.rm_rf(out)
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
 
-      results =
-        Enum.map(selected, fn {_short, module} ->
-          case module.run(opts) do
-            {:ok, body} ->
-              record = record(module.id(), body, record_opts)
-              summary(record, write!(record, out))
+      case outcome do
+        {:ok, _} when cleanup_on_success? ->
+          File.rm_rf(out)
+          outcome
 
-            {:blocked, detail} ->
-              %{"benchmark_id" => module.id(), "status" => "BLOCKED", "detail" => detail}
-          end
-        end)
+        {:ok, _} ->
+          outcome
+
+        other ->
+          if minted?, do: File.rm_rf(out)
+          other
+      end
+    end
+  end
+
+  defp run_into(opts, selected, run_id, out) do
+    subject = Subject.capture()
+    environment = Environment.capture()
+
+    record_opts = [
+      subject: subject,
+      environment: environment,
+      profile: Keyword.get(opts, :profile, :core),
+      run_id: run_id
+    ]
+
+    collected =
+      Enum.reduce_while(selected, {:ok, []}, fn {_short, module}, {:ok, acc} ->
+        case module.run(opts) do
+          {:ok, body} ->
+            record = record(module.id(), body, record_opts)
+
+            case write(record, out) do
+              {:ok, written} -> {:cont, {:ok, [summary(record, written) | acc]}}
+              {:error, _} = error -> {:halt, error}
+            end
+
+          {:blocked, detail} ->
+            {:cont,
+             {:ok,
+              [%{"benchmark_id" => module.id(), "status" => "BLOCKED", "detail" => detail} | acc]}}
+
+          other ->
+            {:halt,
+             {:error, {:unexpected_result, inspect(other, limit: 20, printable_limit: 512)}}}
+        end
+      end)
+
+    with {:ok, reversed} <- collected do
+      results = Enum.reverse(reversed)
 
       summary = %{
         "schema" => @schema <> "#summary",
@@ -443,18 +523,18 @@ defmodule AshA2A.Chicago.Bench do
         "results" => results
       }
 
-      File.mkdir_p!(out)
       summary_path = Path.join(out, "summary.json")
-      File.write!(summary_path, Json.canonical(summary))
 
-      {:ok,
-       %{
-         run_id: run_id,
-         out: out,
-         results: results,
-         summary_path: summary_path,
-         environment: environment
-       }}
+      with :ok <- atomic_write(summary_path, Json.canonical(summary)) do
+        {:ok,
+         %{
+           run_id: run_id,
+           out: out,
+           results: results,
+           summary_path: summary_path,
+           environment: environment
+         }}
+      end
     end
   end
 

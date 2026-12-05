@@ -28,13 +28,50 @@ defmodule AshA2A.Sim.MirrorTest do
   # turns the probe into a pass and this entry must then be removed.
   @allowed_skips %{}
 
+  # Host-global config the authority probes read or rewrite (the kill switch
+  # class, the broker, the policy, the receipt store). The prover must start
+  # from the test config's values, and the rest of the suite gets them back.
+  @host_keys [
+    :kill_switch_class,
+    :authority_broker,
+    :authority_policy,
+    :receipt_store,
+    :receipt_store_ekv_opts
+  ]
+
+  @previous_class_key {AshA2A.Sim.Authority, :previous_kill_class}
+
+  defp snapshot_host, do: for(key <- @host_keys, do: {key, Application.fetch_env(:ash_a2a, key)})
+
+  defp restore_host(snapshot) do
+    for {key, previous} <- snapshot do
+      case previous do
+        {:ok, value} -> Application.put_env(:ash_a2a, key, value)
+        :error -> Application.delete_env(:ash_a2a, key)
+      end
+    end
+
+    :persistent_term.erase(@previous_class_key)
+    :ok
+  end
+
   setup_all do
+    snapshot = snapshot_host()
+
+    # A module that ran earlier may have left the simulation class tripped or
+    # the remembered class behind; the probes assume neither.
+    _ = AshA2A.Sim.Authority.reset_kill_switch()
+    :persistent_term.erase(@previous_class_key)
+    Application.delete_env(:ash_a2a, :kill_switch_class)
+
     {:ok, server} = Server.start_link()
     info = Server.info()
     results = Prover.run(info)
 
     on_exit(fn ->
       if Process.alive?(server), do: Server.stop(server)
+      _ = AshA2A.Sim.Authority.reset_kill_switch()
+      restore_host(snapshot)
     end)
 
     {:ok, info: info, results: results}

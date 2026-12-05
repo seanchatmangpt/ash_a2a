@@ -89,7 +89,12 @@ defmodule AshA2A.ConferenceSim.MultitrackStreamCourt do
 
     http =
       EphemeralHttp.start!(
-        {AshA2A.A2ATransport.Plug, agent: agent, base_url: "http://x/a2a", transport: transport}
+        {AshA2A.A2ATransport.Plug,
+         agent: agent,
+         base_url: "http://x/a2a",
+         transport: transport,
+         authorize_task: :allow_all,
+         allow_anonymous: true}
       )
 
     %{url: http.base_url, agent: agent, transport: transport}
@@ -438,30 +443,14 @@ defmodule AshA2A.ConferenceSim.MultitrackStreamCourt do
     # this is a leak bound, not an exact-return-to-baseline court).
     assert Enum.all?(conns, &(not Process.alive?(&1)))
 
-    eventually(fn ->
-      assert length(:erlang.ports()) <= ports_before + 40
-      true
-    end)
+    AshA2A.TestSupport.Eventually.eventually(
+      fn -> length(:erlang.ports()) <= ports_before + 40 end,
+      interval: 50,
+      message: "open port count must return within the leak bound"
+    )
 
     refute_receive {:chunk, _, _}, 250
     refute_receive {:stream_closed, _}, 250
     :ok
-  end
-
-  defp eventually(fun, deadline \\ nil) do
-    deadline = deadline || :erlang.monotonic_time(:millisecond) + 5_000
-
-    cond do
-      fun.() ->
-        :ok
-
-      :erlang.monotonic_time(:millisecond) > deadline ->
-        flunk("condition not reached")
-
-      true ->
-        # SLEEP-CLASS: POLL-STEP (audited AshA2A.TestSupport.Eventually.pause)
-        AshA2A.TestSupport.Eventually.pause(50)
-        eventually(fun, deadline)
-    end
   end
 end

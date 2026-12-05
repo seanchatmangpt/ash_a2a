@@ -212,20 +212,28 @@ defmodule AshA2A.Twin.CEO do
     else
       key = trade_key(trade)
 
-      count =
+      challenges =
         case Map.fetch(v.challenges, key) do
-          {:ok, n} -> bump(n)
-          :error -> 1
+          {:ok, count} -> Map.put(v.challenges, key, bump(count))
+          :error -> Map.put(v.challenges, key, 1)
         end
 
-      {%{v | challenges: Map.put(v.challenges, key, count)},
+      {%{v | challenges: challenges},
        {:challenge, %{code: code, demanded_evidence: evidence, retry_token: make_ref()}}}
     end
   end
 
   defp escalate(%CEO{} = v, trade) do
-    {%{v | challenges: Map.update!(v.challenges, trade_key(trade), &bump/1)},
-     {:refuse, :escalate_multisig}}
+    key = trade_key(trade)
+
+    case Map.fetch(v.challenges, key) do
+      {:ok, count} ->
+        {%{v | challenges: Map.put(v.challenges, key, bump(count))},
+         {:refuse, :escalate_multisig}}
+
+      :error ->
+        {v, {:refuse, %{code: :ledger_key_missing, reason: :escalate_without_challenge}}}
+    end
   end
 
   defp bump(n), do: min(n + 1, @max_count)

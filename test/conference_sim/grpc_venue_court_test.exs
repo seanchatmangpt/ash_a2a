@@ -270,6 +270,8 @@ defmodule AshA2A.ConferenceSim.GRPCVenueCourt do
         agent: EchoAgent,
         base_url: "http://x/a2a",
         transport: transport,
+        authorize_task: :allow_all,
+        allow_anonymous: true,
         push_notifications: true
       )
 
@@ -279,6 +281,7 @@ defmodule AshA2A.ConferenceSim.GRPCVenueCourt do
         agent: EchoAgent,
         base_url: "http://x/a2a",
         transport: transport,
+        allow_anonymous: true,
         push_notifications: true
       )
 
@@ -298,6 +301,11 @@ defmodule AshA2A.ConferenceSim.GRPCVenueCourt do
         )
 
       Application.put_env(:ash_a2a, @endpoint, auth: {AshA2A.Transport.GRPC.Auth, auth_opts})
+
+      on_exit(fn -> Application.delete_env(:ash_a2a, @endpoint) end)
+    else
+      # Per-server opt-in for the non-auth venue tests (anonymous callers).
+      Application.put_env(:ash_a2a, @endpoint, allow_anonymous: true)
 
       on_exit(fn -> Application.delete_env(:ash_a2a, @endpoint) end)
     end

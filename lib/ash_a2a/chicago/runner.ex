@@ -607,7 +607,11 @@ defmodule AshA2A.Chicago.Runner do
     write_json!(Path.join(run.evidence_dir, "standing_receipt.json"), run.receipt)
   end
 
-  defp write_json!(path, term), do: File.write!(path, AshA2A.Chicago.Json.canonical(term))
+  defp write_json!(path, term) do
+    tmp = path <> ".tmp-" <> Integer.to_string(System.unique_integer([:positive]))
+    File.write!(tmp, AshA2A.Chicago.Json.canonical(term))
+    File.rename!(tmp, path)
+  end
 
   defp new_run_id do
     "run-" <> (:crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower))

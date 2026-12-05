@@ -1903,7 +1903,7 @@ if Code.ensure_loaded?(Bandit) do
       suffix = args["path_suffix"]
       match? = fn delivery -> is_nil(suffix) or String.ends_with?(delivery.path, suffix) end
 
-      if (args["wait_ms"] || 0) > 0, do: PushReceiver.await(match?, args["wait_ms"])
+      if (args["wait_ms"] || 0) > 0, do: PushReceiver.await(match?, min(args["wait_ms"], 600_000))
 
       deliveries =
         for delivery <- PushReceiver.deliveries(), match?.(delivery) do
@@ -1998,7 +1998,7 @@ if Code.ensure_loaded?(Bandit) do
             cached
 
           _run ->
-            result = Parity.run(ctx.info, timeout: args["timeout_ms"] || 120_000)
+            result = Parity.run(ctx.info, timeout: min(args["timeout_ms"] || 120_000, 600_000))
             :persistent_term.put(key, result)
             result
         end

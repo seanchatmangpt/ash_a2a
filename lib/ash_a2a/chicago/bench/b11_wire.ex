@@ -74,6 +74,7 @@ defmodule AshA2A.Chicago.Bench.B11Wire.Endpoint do
         AshA2A.A2ATransport.Plug.init(
           agent: agent,
           base_url: "http://127.0.0.1/b11",
+          authorize_task: :allow_all,
           transport: Keyword.fetch!(opts, :transport)
         )
     }

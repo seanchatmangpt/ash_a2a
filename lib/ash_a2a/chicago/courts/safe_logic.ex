@@ -33,6 +33,8 @@ defmodule AshA2A.Chicago.Courts.SafeLogic do
   @court "SA2A-LOGIC"
   @chain_k 12
   @b2_iterations 5
+  @settle_window_ms 150
+  @settle_poll_step_ms 10
 
   @impl true
   def id, do: @court
@@ -926,9 +928,23 @@ defmodule AshA2A.Chicago.Courts.SafeLogic do
   end
 
   defp settle_connections(probe) do
-    # SLEEP-CLASS: SCHEDULING (settle window before sampling connection count)
-    Process.sleep(150)
-    NetworkProbe.connections(probe)
+    deadline = System.monotonic_time(:millisecond) + @settle_window_ms
+    poll_connections(probe, deadline)
+  end
+
+  # Bounded deadline poll on the probe's connection counter: a negative court must observe
+  # the whole window to claim "no connection arrived", so the poll ends at the deadline and
+  # returns the final sample.
+  defp poll_connections(probe, deadline) do
+    count = NetworkProbe.connections(probe)
+
+    if System.monotonic_time(:millisecond) >= deadline do
+      count
+    else
+      # SLEEP-CLASS: POLL-STEP
+      Process.sleep(@settle_poll_step_ms)
+      poll_connections(probe, deadline)
+    end
   end
 
   defp code_of({:error, %{code: code}}), do: Atom.to_string(code)

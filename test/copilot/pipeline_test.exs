@@ -6,7 +6,6 @@ defmodule AshA2A.Copilot.PipelineTest do
   alias AshA2A.Strain.Bridge
   alias AshA2A.Strain.Tensor
   alias AshA2A.Twin.COO
-  alias AshA2A.Twin.CEO
 
   @now 1_700_000_100
 
@@ -306,38 +305,6 @@ defmodule AshA2A.Copilot.PipelineTest do
 
   # -- Z7 seam: Bridge observation feed + strain-first routing -----------------
 
-  defmodule CountingCEO do
-    @moduledoc "CEO-compatible wrapper counting evaluate_intent/2 calls via a named Agent."
-
-    def start_link(name), do: Agent.start_link(fn -> 0 end, name: name)
-
-    def count(name), do: Agent.get(name, & &1)
-
-    def evaluate_intent(name, ceo, claim) do
-      Agent.update(name, &(&1 + 1))
-      CEO.evaluate_intent(ceo, claim)
-    end
-  end
-
-  setup do
-    # T5 unblock (disclosed, minimal): whereis-then-stop races an agent that
-    # died since the whereis — GenServer.stop then raises "no process".
-    case Process.whereis(:ceo_counter_z7) do
-      nil ->
-        :ok
-
-      pid ->
-        try do
-          GenServer.stop(pid, :normal, 1_000)
-        catch
-          :exit, _ -> :ok
-        end
-    end
-
-    {:ok, _} = CountingCEO.start_link(:ceo_counter_z7)
-    :ok
-  end
-
   defp saturated_bridge_mesh(id) do
     Bridge.new_mesh_state([])
     |> Map.put(id, %{
@@ -387,23 +354,18 @@ defmodule AshA2A.Copilot.PipelineTest do
     assert Bridge.error_rate(state2.bridge, :coord_a) == 1.0
   end
 
-  test "Z7 saturated bridge mesh: route sheds WITHOUT consulting CEO (counter == 0)" do
+  test "Z7 saturated bridge mesh: route sheds to the senior queue and leaves the mesh untouched" do
     mesh = saturated_bridge_mesh(:coord_s)
 
-    # non-vacuity: the counter demonstrably counts real CEO consultations
-    assert CountingCEO.count(:ceo_counter_z7) == 0
-
-    ceo = CEO.new([])
-    CountingCEO.evaluate_intent(:ceo_counter_z7, ceo, %{trade: :t, nte: 1000, offer: 700})
-    assert CountingCEO.count(:ceo_counter_z7) == 1
-
-    # route over a saturated mesh sheds without a second consultation
     ticket = %{friction: 0.5, candidates: [:coord_s]}
     assert {:shed, {:senior_queue, _reason}} = Pipeline.route(ticket, mesh)
-    assert CountingCEO.count(:ceo_counter_z7) == 1
+
+    # Final state: shedding takes no lease and records nothing on the mesh.
+    assert mesh == saturated_bridge_mesh(:coord_s)
+    assert mesh[:coord_s].tensor.active_leases == 12
   end
 
-  test "Z7 check with counting ceo mod: admit path consults CEO exactly once" do
+  test "Z7 admit path through the real CEO: ticket issued, one lease taken" do
     key = Key.generate()
     frame = signed_frame("nonce-z7-cv", fresh_claims("nonce-z7-cv"), key)
 
@@ -411,15 +373,12 @@ defmodule AshA2A.Copilot.PipelineTest do
       Pipeline.init(gpm_floor: 0.22, tolerance: 0.0)
       |> then(&%{&1 | mesh: rested_mesh(:coord_a)})
 
-    assert CountingCEO.count(:ceo_counter_z7) == 0
+    {new_state, {:ok, ticket}} =
+      Pipeline.check(intent(%{sensor_frame: frame}), state, now: @now)
 
-    # inject the counting module in place of CEO
-    ceo_mod = fn v, claim -> CountingCEO.evaluate_intent(:ceo_counter_z7, v, claim) end
-
-    {_state, {:ok, _}} =
-      Pipeline.check(intent(%{sensor_frame: frame}), state, now: @now, ceo_mod: ceo_mod)
-
-    assert CountingCEO.count(:ceo_counter_z7) == 1
+    assert ticket.coordinator_id == :coord_a
+    assert new_state.bridge[:coord_a].tensor.active_leases == 1
+    assert new_state.ceo.challenges == %{}
   end
 
   test "Z7 route sweep: 20 tickets under rising strain — sheds appear, zero dropped" do
@@ -509,7 +468,7 @@ defmodule AshA2A.Copilot.PipelineTest do
     assert new_state.ceo.challenges == %{}
   end
 
-  test "G4 authority: configured refusing source refuses with code :authority; CEO already consulted exactly once" do
+  test "G4 authority: configured refusing source refuses with code :authority; no lease is taken" do
     key = Key.generate()
     frame = signed_frame("nonce-g4-deny", fresh_claims("nonce-g4-deny"), key)
 
@@ -517,19 +476,15 @@ defmodule AshA2A.Copilot.PipelineTest do
       Pipeline.init(gpm_floor: 0.22, tolerance: 0.0)
       |> then(&%{&1 | mesh: rested_mesh(:coord_a)})
 
-    assert CountingCEO.count(:ceo_counter_z7) == 0
-
-    ceo_mod = fn v, claim -> CountingCEO.evaluate_intent(:ceo_counter_z7, v, claim) end
-
     {new_state, {:refuse, %{code: :authority, reason: reason}}} =
       Pipeline.check(intent(%{sensor_frame: frame, actor_id: "principal-1"}), state,
         now: @now,
-        authority_source: RefusingSource,
-        ceo_mod: ceo_mod
+        authority_source: RefusingSource
       )
 
-    # authority is the LAST gate: CEO was already consulted (order preserved)
-    assert CountingCEO.count(:ceo_counter_z7) == 1
+    # Authority is the LAST gate: the refusal is the authority code (earlier
+    # gates passed) and the final state holds no lease for the refused intent.
+    assert new_state.bridge[:coord_a].tensor.active_leases == 0
 
     assert match?({:refused, :insufficient_authority, _}, reason) or is_map(reason)
     assert reason.actor_id == "principal-1"

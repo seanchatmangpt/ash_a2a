@@ -62,6 +62,38 @@ defmodule AshA2A.ConferenceSim.Networking.Venue do
   defp every_entry(entries), do: entries
 end
 
+defmodule AshA2A.ConferenceSim.Networking.AuthedHTTPJSON do
+  @moduledoc """
+  Real auth front for each attendee's HTTP+JSON binding:
+  `AshA2A.Protocol.Plug.Auth` verifies the conference badge (Bearer token)
+  with a real verify callback and binds the identity; the public agent card
+  path is exempt (discovery), every other route needs the badge.
+  """
+  @behaviour Plug
+
+  @schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+
+  @badge "conference-badge-token"
+  def badge, do: @badge
+
+  def verify("bearer_auth", @badge, _conn), do: {:ok, %{sub: "conference-attendee"}}
+  def verify(_scheme, _credential, _conn), do: {:error, "invalid badge"}
+
+  @impl Plug
+  def init(opts) do
+    %{
+      auth: AshA2A.Protocol.Plug.Auth.init(schemes: @schemes, verify: &__MODULE__.verify/3),
+      binding: AshA2A.Transport.HTTPJSON.init(opts)
+    }
+  end
+
+  @impl Plug
+  def call(conn, %{auth: auth, binding: binding}) do
+    conn = AshA2A.Protocol.Plug.Auth.call(conn, auth)
+    if conn.halted, do: conn, else: AshA2A.Transport.HTTPJSON.call(conn, binding)
+  end
+end
+
 defmodule AshA2A.ConferenceSim.Networking.Policy do
   @moduledoc """
   The conference's real contact policy, evaluated by every receiving
@@ -392,11 +424,8 @@ defmodule AshA2A.ConferenceSim.NetworkingCourt do
       Map.new(@agents, fn mod ->
         {mod,
          EphemeralHttp.start!(
-           {AshA2A.Transport.HTTPJSON,
-            AshA2A.Transport.HTTPJSON.init(
-              agent: mod,
-              base_url: "http://127.0.0.1/attendee-#{attendee_name(mod)}"
-            )}
+           {AshA2A.ConferenceSim.Networking.AuthedHTTPJSON,
+            agent: mod, base_url: "http://127.0.0.1/attendee-#{attendee_name(mod)}"}
          )}
       end)
 
@@ -455,7 +484,14 @@ defmodule AshA2A.ConferenceSim.NetworkingCourt do
         Part.Data.new(%{"from" => attendee_name(from), "tier" => tier(from), "body" => body})
       ])
 
-    client = Client.new(Map.fetch!(servers, to).base_url, transport: :http_json)
+    client =
+      Client.new(Map.fetch!(servers, to).base_url,
+        transport: :http_json,
+        headers: [
+          {"authorization", "Bearer " <> AshA2A.ConferenceSim.Networking.AuthedHTTPJSON.badge()}
+        ]
+      )
+
     Client.send_message(client, message)
   end
 
@@ -646,6 +682,19 @@ defmodule AshA2A.ConferenceSim.NetworkingCourt do
              Enum.map(1..20, fn i ->
                {"alice", "rapid-#{String.pad_leading(Integer.to_string(i), 3, "0")}"}
              end)
+  end
+
+  test "7. falsifier: a caller without the conference badge is refused and nothing is recorded",
+       %{transcript: transcript, servers: servers} do
+    anon = Client.new(Map.fetch!(servers, Ben).base_url, transport: :http_json)
+
+    message =
+      Message.new_user([
+        Part.Data.new(%{"from" => "alice", "tier" => "vip", "body" => "no badge"})
+      ])
+
+    assert {:error, {:unauthorized, _}} = Client.send_message(anon, message)
+    assert Attendee.transcript(transcript, "ben") == []
   end
 
   defp safe_mod!("alice"), do: Alice

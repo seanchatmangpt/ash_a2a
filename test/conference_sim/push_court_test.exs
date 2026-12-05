@@ -164,6 +164,7 @@ defmodule ConferenceSim.PushCourt do
           agent: agent,
           base_url: "http://x/a2a",
           transport: transport,
+          authorize_task: :allow_all,
           push_notifications: true
         ),
       safe_plug:
@@ -171,6 +172,7 @@ defmodule ConferenceSim.PushCourt do
           agent: agent,
           base_url: "http://x/a2a",
           transport: safe_transport,
+          authorize_task: :allow_all,
           push_notifications: true
         )
     }
@@ -194,7 +196,9 @@ defmodule ConferenceSim.PushCourt do
       |> AshA2A.Protocol.Plug.Auth.call(ctx.auth)
       |> TransportPlug.call(plug)
 
-    refute conn.halted, "auth middleware halted for #{user}"
+    # Replies are halted by the plug after sending (l07 law); a 401 is the
+    # auth refusal this assertion guards against.
+    refute conn.status == 401, "auth middleware refused #{user}"
     conn.resp_body |> Jason.decode!()
   end
 

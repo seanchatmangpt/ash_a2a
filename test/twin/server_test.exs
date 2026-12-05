@@ -11,17 +11,8 @@ defmodule AshA2A.Twin.ServerTest do
   defp uname(prefix), do: :"#{prefix}_#{System.unique_integer([:positive])}"
 
   defp wait_until(fun, deadline_ms) do
-    deadline = System.monotonic_time(:millisecond) + deadline_ms
-    poll(fun, deadline)
-  end
-
-  defp poll(fun, deadline) do
-    cond do
-      fun.() -> :ok
-      System.monotonic_time(:millisecond) >= deadline -> flunk("condition not met in deadline")
-      # SLEEP-CLASS: POLL-STEP (the audited deadline poll)
-      true -> Process.sleep(10) && poll(fun, deadline)
-    end
+    AshA2A.TestSupport.Eventually.eventually(fun, timeout: deadline_ms, interval: 10)
+    :ok
   end
 
   test "registration happens in the twin: name and Registry both resolve to its pid" do

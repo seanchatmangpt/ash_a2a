@@ -214,6 +214,7 @@ defmodule AshA2A.Chicago.Courts.MutationCourt do
     do: "#{name} #{inspect(clauses)} -> #{body |> String.split() |> Enum.join(" ")}"
 
   @doc false
+  @spec equivalent() :: %Mutation{}
   def equivalent do
     %Mutation{
       id: "equivalent_command_bus_admit",
@@ -228,11 +229,13 @@ defmodule AshA2A.Chicago.Courts.MutationCourt do
   end
 
   @doc false
+  @spec exit_safety() :: %Mutation{}
   def exit_safety do
     %{Catalog.fetch!("authority_check_true") | id: "exit_safety_command_bus_admit"}
   end
 
   @doc false
+  @spec protected() :: %Mutation{}
   def protected do
     %Mutation{
       id: "protected_chicago_runner",

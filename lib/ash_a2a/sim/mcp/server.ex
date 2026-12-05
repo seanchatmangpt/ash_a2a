@@ -119,6 +119,14 @@ if Code.ensure_loaded?(Bandit) do
     @spec parse_error() :: map()
     def parse_error, do: error(nil, -32_700, "the message is not JSON")
 
+    @doc "The reply to a message the transport refused before it reached `handle/3` (-32600)."
+    @spec invalid_request(String.t()) :: map()
+    def invalid_request(reason), do: error(nil, -32_600, reason)
+
+    @doc "The reply to a request whose handler crashed (-32603); `id` is the request id or `nil`."
+    @spec internal_error(String.t() | integer() | nil, String.t()) :: map()
+    def internal_error(id, reason), do: error(id, -32_603, "internal error: " <> reason)
+
     defp notification("notifications/initialized", session), do: %{session | ready: true}
     defp notification(_method, session), do: session
 
@@ -196,7 +204,19 @@ if Code.ensure_loaded?(Bandit) do
     defp request("resources/read", params, id, session, ctx) do
       uri = params["uri"]
 
-      case read_resource(uri, ctx) do
+      outcome =
+        try do
+          read_resource(uri, ctx)
+        rescue
+          e -> {:crashed, Exception.message(e)}
+        catch
+          kind, reason -> {:crashed, "#{kind}: #{inspect(reason)}"}
+        end
+
+      case outcome do
+        {:crashed, why} ->
+          {error(id, -32_603, "resource read failed: " <> why), session}
+
         {:ok, text} ->
           contents = [%{"uri" => uri, "mimeType" => "application/json", "text" => text}]
           {result(id, %{"contents" => contents}), session}

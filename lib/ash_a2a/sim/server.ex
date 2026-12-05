@@ -439,6 +439,7 @@ if Code.ensure_loaded?(Bandit) do
         AshA2A.A2ATransport.Plug.init(
           agent: AshA2A.Sim.Agent,
           base_url: base_url,
+          authorize_task: :allow_all,
           json_rpc_path: [],
           agent_card_opts: card_opts,
           sign_with: sign_with,

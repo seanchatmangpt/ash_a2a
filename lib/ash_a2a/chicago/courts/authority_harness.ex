@@ -248,7 +248,11 @@ defmodule AshA2A.Chicago.Courts.AuthorityHarness do
           else:
             AshA2A.Protocol.Plug.call(
               conn,
-              AshA2A.Protocol.Plug.init(agent: agent_name, base_url: "http://localhost:4000/a2a")
+              AshA2A.Protocol.Plug.init(
+                agent: agent_name,
+                base_url: "http://localhost:4000/a2a",
+                authorize_task: :allow_all
+              )
             )
       end)
 

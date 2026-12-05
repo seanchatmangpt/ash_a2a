@@ -120,7 +120,15 @@ defmodule AshA2A.Chicago.Release.CompositionLock do
     lock = read_mix_lock(lock_path)
 
     Map.new(packages, fn package ->
-      entry = Map.get(lock, String.to_atom(package))
+      entry =
+        Enum.find_value(lock, fn
+          {key, value} when is_atom(key) ->
+            if Atom.to_string(key) == package, do: value
+
+          _ ->
+            nil
+        end)
+
       {package, pin_from_entry(entry)}
     end)
   end

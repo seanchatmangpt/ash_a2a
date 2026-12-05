@@ -392,13 +392,19 @@ defmodule AshA2A.Test.ConferenceSim.AuthTierCourt do
 
     assert resp.status == 200
 
-    assert body(resp) == %{
+    {attendee, rest} = Map.pop(body(resp), "attendee")
+
+    assert rest == %{
              "granted" => true,
              "method" => "keynote",
              "tier" => "expo",
-             "attendee" => "badge-holder",
              "credentials_presented" => ["badge"]
            }
+
+    # API-key identity is an HMAC-derived 32-hex id (secret-dependent), never the raw key label.
+    assert attendee =~ ~r/^[0-9a-f]{32}$/
+    refute attendee == "badge-holder"
+    refute attendee == elem(badge_header(), 1)
   end
 
   test "every scheme reaches the keynote stream (all tiers)", c do

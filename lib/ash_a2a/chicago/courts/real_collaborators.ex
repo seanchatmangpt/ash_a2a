@@ -127,6 +127,7 @@ defmodule AshA2A.Chicago.Courts.RealCollaborators do
   def refusal_codes, do: Collaborators.__sa2a_refusal_codes__()
 
   @doc false
+  @spec seeded_mock_hits() :: term()
   def seeded_mock_hits, do: @seeded_mock_hits
 
   @impl true

@@ -75,7 +75,9 @@ defmodule AshA2A.Sim.Auth do
         {:error, "unknown token"}
 
       identity ->
-        required = Map.get(conn.assigns, :a2a_required_scopes, [])
+        required =
+          conn.private |> Map.get(:a2a, %{}) |> Map.get(:required_scopes) ||
+            Map.get(conn.assigns, :a2a_required_scopes, [])
 
         if Enum.all?(required, &(&1 in identity.scopes)) do
           {:ok, identity}

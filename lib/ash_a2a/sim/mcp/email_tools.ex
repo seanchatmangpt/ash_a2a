@@ -21,6 +21,7 @@ if Code.ensure_loaded?(Bandit) do
     alias AshA2A.Sim.Email
 
     @tools ~w(sim_email_issue_brief sim_email_send_reply sim_email_deliveries)
+    @http_methods %{"GET" => :get, "PUT" => :put, "DELETE" => :delete}
 
     @doc "The names of the email tools."
     @spec names() :: [String.t()]
@@ -287,11 +288,21 @@ if Code.ensure_loaded?(Bandit) do
 
     def run("sim_email_send_reply", %{"http_method" => method} = args, ctx)
         when method != "POST" do
-      resp =
-        Email.post(ctx.info, "",
-          method: method |> String.downcase() |> String.to_existing_atom(),
-          mount: mount(args)
-        )
+      case Map.fetch(@http_methods, method) do
+        {:ok, verb} ->
+          method_reply(ctx, verb, args)
+
+        :error ->
+          {:error, "http_method must be one of #{Enum.join(Map.keys(@http_methods), ", ")}"}
+      end
+    end
+
+    def run("sim_email_send_reply", args, ctx) do
+      send_reply(args, ctx)
+    end
+
+    defp method_reply(ctx, verb, args) do
+      resp = Email.post(ctx.info, "", method: verb, mount: mount(args))
 
       {:ok,
        %{
@@ -305,7 +316,7 @@ if Code.ensure_loaded?(Bandit) do
        }}
     end
 
-    def run("sim_email_send_reply", args, ctx) do
+    defp send_reply(args, ctx) do
       brief =
         case args["brief_id"] do
           nil -> nil
@@ -362,8 +373,13 @@ if Code.ensure_loaded?(Bandit) do
     defp atom(nil, _table), do: nil
     defp atom(key, table), do: Map.get(table, key)
 
+    # Action numbers are the keys of `reply_tokens`; a key that is not an
+    # integer is dropped rather than raised on, so the gateway sees a reply
+    # carrying no token for it and refuses it by its own law.
     defp tokens(%{"reply_tokens" => %{} = given}) do
-      Map.new(given, fn {n, token} -> {String.to_integer(n), token} end)
+      for {n, token} <- given, {number, ""} <- [Integer.parse(n)], into: %{} do
+        {number, token}
+      end
     end
 
     defp tokens(%{"tokens_mode" => "none"}), do: :none

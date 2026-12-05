@@ -149,7 +149,9 @@ defmodule AshA2A.Chicago.CourtManifest do
   @spec write!(map(), Path.t()) :: :ok
   def write!(doc, path \\ default_path()) do
     File.mkdir_p!(Path.dirname(path))
-    File.write!(path, Json.canonical(doc) <> "\n")
+    tmp = path <> ".tmp-" <> Integer.to_string(System.unique_integer([:positive]))
+    File.write!(tmp, Json.canonical(doc) <> "\n")
+    File.rename!(tmp, path)
   end
 
   @doc "Reads a manifest document; `{:error, reason}` when absent or not a JSON object."

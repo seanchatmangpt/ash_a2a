@@ -470,6 +470,7 @@ defmodule AshA2A.Chicago.Courts.OfflineReplay do
   end
 
   @doc false
+  @spec probe_event([atom()], map(), map(), %{owner: pid(), ref: reference()}) :: term()
   def probe_event(event, _measurements, _metadata, %{owner: owner, ref: ref}) do
     if self() == owner or owner in List.wrap(Process.get(:"$callers")),
       do: send(owner, {ref, Enum.map_join(event, ".", &Atom.to_string/1)})

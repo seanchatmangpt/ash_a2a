@@ -51,6 +51,7 @@ defmodule AshA2A.Chicago.Courts.MachineExperience do
                     ]}
 
   @doc "The preserved fixture of the solved semantic class."
+  @spec preserved_fixture() :: term()
   def preserved_fixture, do: @preserved_fixture
 
   @impl true

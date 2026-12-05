@@ -28,7 +28,8 @@ if Code.ensure_loaded?(Bandit) do
     `:auth_token` option, default the `ASH_A2A_MCP_TOKEN` environment
     variable) every request must carry `Authorization: Bearer <token>`,
     else `401`. A body over 16 MB is refused `413`; at most 256 sessions
-    are kept (`429` beyond).
+    are kept; past that the least-recently-used session is evicted
+    (its next request is `404`), never `429`.
     """
 
     @behaviour Plug
@@ -40,6 +41,9 @@ if Code.ensure_loaded?(Bandit) do
     @sessions __MODULE__.Sessions
     @max_sessions 256
     @max_body 16_000_000
+    # A streamed tools/call may run as long as sim_prove (about a minute) with
+    # headroom; past this the task is killed and the stream ends with -32603.
+    @max_stream_ms 600_000
 
     @doc """
     Starts the listener. Options: `:info` (required, `AshA2A.Sim.Server.info/0`)
@@ -152,11 +156,7 @@ if Code.ensure_loaded?(Bandit) do
     defp route(conn, %{"method" => "initialize"} = message, opts) do
       {reply, session} = Server.handle(message, Server.new_session(), ctx(opts, nil))
 
-      if session.initialized and map_size(Agent.get(@sessions, & &1)) >= @max_sessions do
-        text(conn, 429, "too many sessions")
-      else
-        route_initialized(conn, reply, session)
-      end
+      route_initialized(conn, reply, session)
     end
 
     defp route(conn, message, opts) do
@@ -169,10 +169,29 @@ if Code.ensure_loaded?(Bandit) do
       end
     end
 
+    defp now, do: System.monotonic_time(:microsecond)
+
+    # Stores a session stamped with its last use; at the cap the
+    # least-recently-used session is evicted so the bound holds and
+    # `initialize` is never refused.
+    defp put_session(id, session) do
+      Agent.update(@sessions, fn sessions ->
+        sessions =
+          if map_size(sessions) >= @max_sessions and not Map.has_key?(sessions, id) do
+            {oldest, _} = Enum.min_by(sessions, fn {_id, {_s, used}} -> used end)
+            Map.delete(sessions, oldest)
+          else
+            sessions
+          end
+
+        Map.put(sessions, id, {session, now()})
+      end)
+    end
+
     defp route_initialized(conn, reply, session) do
       if session.initialized do
         id = Base.url_encode64(:crypto.strong_rand_bytes(24), padding: false)
-        Agent.update(@sessions, &Map.put(&1, id, session))
+        put_session(id, session)
         conn |> put_resp_header("mcp-session-id", id) |> json(200, reply)
       else
         json(conn, 200, reply)
@@ -187,7 +206,15 @@ if Code.ensure_loaded?(Bandit) do
     end
 
     defp lookup_session(id) do
-      case Agent.get(@sessions, &Map.get(&1, id)) do
+      found =
+        Agent.get_and_update(@sessions, fn sessions ->
+          case Map.get(sessions, id) do
+            nil -> {nil, sessions}
+            {session, _used} -> {session, Map.put(sessions, id, {session, now()})}
+          end
+        end)
+
+      case found do
         nil -> {:refuse, 404, "no such session"}
         session -> {:ok, session}
       end
@@ -214,7 +241,7 @@ if Code.ensure_loaded?(Bandit) do
         stream(conn, message, session, opts)
       else
         {reply, session} = Server.handle(message, session, ctx(opts, nil))
-        Agent.update(@sessions, &Map.put(&1, id, session))
+        put_session(id, session)
 
         case reply do
           nil -> send_resp(conn, 202, "")
@@ -242,15 +269,17 @@ if Code.ensure_loaded?(Bandit) do
         |> put_resp_header("cache-control", "no-cache")
         |> send_chunked(200)
 
-      forward(conn, ref, task)
+      forward(conn, ref, task, System.monotonic_time(:millisecond) + @max_stream_ms)
     end
 
-    defp forward(conn, ref, %Task{ref: task_ref} = task) do
+    defp forward(conn, ref, %Task{ref: task_ref} = task, deadline) do
+      remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
       receive do
         {^ref, notification} ->
           case chunk(conn, event(notification)) do
             {:ok, conn} ->
-              forward(conn, ref, task)
+              forward(conn, ref, task, deadline)
 
             {:error, _closed} ->
               Task.shutdown(task, :brutal_kill)
@@ -260,8 +289,7 @@ if Code.ensure_loaded?(Bandit) do
         {^task_ref, reply} ->
           Process.demonitor(task_ref, [:flush])
           conn = drain(conn, ref)
-          {:ok, conn} = chunk(conn, event(reply))
-          conn
+          finish_chunk(conn, reply)
 
         {:DOWN, ^task_ref, :process, _pid, reason} ->
           reply = %{
@@ -270,8 +298,27 @@ if Code.ensure_loaded?(Bandit) do
             "error" => %{"code" => -32_603, "message" => "tool call crashed: #{inspect(reason)}"}
           }
 
-          {:ok, conn} = chunk(conn, event(reply))
-          conn
+          finish_chunk(conn, reply)
+      after
+        remaining ->
+          Task.shutdown(task, :brutal_kill)
+
+          finish_chunk(conn, %{
+            "jsonrpc" => "2.0",
+            "id" => nil,
+            "error" => %{
+              "code" => -32_603,
+              "message" => "tool call exceeded #{@max_stream_ms} ms"
+            }
+          })
+      end
+    end
+
+    # A client that hung up mid-stream is not a crash of the sim server.
+    defp finish_chunk(conn, reply) do
+      case chunk(conn, event(reply)) do
+        {:ok, conn} -> conn
+        {:error, _closed} -> conn
       end
     end
 

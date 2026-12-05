@@ -266,6 +266,7 @@ defmodule AshA2A.Sim.McpTest do
 
       {:error, reason} ->
         if System.monotonic_time(:millisecond) < deadline do
+          # SLEEP-CLASS: POLL-STEP (deadline-bounded retry on step outcome)
           Process.sleep(100)
           attempt(ctx, step, arguments, vars, deadline)
         else
@@ -1057,6 +1058,7 @@ defmodule AshA2A.Sim.McpHttpTest do
         if System.monotonic_time(:millisecond) > deadline do
           flunk("no MCP server at #{url}: #{inspect(other)}; server log: #{log}")
         else
+          # SLEEP-CLASS: POLL-STEP (deadline-bounded poll for server readiness)
           Process.sleep(250)
           await_http(url, init, deadline, log)
         end

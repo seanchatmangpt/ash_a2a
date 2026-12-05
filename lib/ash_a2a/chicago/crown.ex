@@ -408,13 +408,27 @@ defmodule AshA2A.Chicago.Crown do
   def run(opts \\ []) do
     with {:ok, run} <- Runner.run(opts) do
       crown = build(run)
-      write!(run.evidence_dir, crown)
-      {:ok, %{run: run, crown: crown}}
+
+      with :ok <- write(run.evidence_dir, crown) do
+        {:ok, %{run: run, crown: crown}}
+      end
     end
   end
 
-  defp write!(evidence_dir, crown) do
-    File.mkdir_p!(evidence_dir)
-    File.write!(Path.join(evidence_dir, "crown.json"), Json.canonical(crown) <> "\n")
+  # Temp file in the same directory, then atomic rename.
+  @spec write(Path.t(), map()) :: :ok | {:error, {:write_failed, Path.t(), term()}}
+  defp write(evidence_dir, crown) do
+    path = Path.join(evidence_dir, "crown.json")
+    tmp = path <> ".tmp-" <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+
+    with :ok <- File.mkdir_p(evidence_dir),
+         :ok <- File.write(tmp, Json.canonical(crown) <> "\n"),
+         :ok <- File.rename(tmp, path) do
+      :ok
+    else
+      {:error, reason} ->
+        _ = File.rm(tmp)
+        {:error, {:write_failed, path, reason}}
+    end
   end
 end

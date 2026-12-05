@@ -60,6 +60,7 @@ if Code.ensure_loaded?(Bandit) do
     @max_body 65_536
     @max_reply 2_000
     @rate {60, 60_000}
+    @max_records 1_000
     @key {__MODULE__, :config}
     @offset {__MODULE__, :clock_offset}
     @state __MODULE__.State
@@ -375,7 +376,10 @@ if Code.ensure_loaded?(Bandit) do
         "brief_id" => Process.get(:sim_email_brief)
       }
 
-      Agent.update(@state, &Map.update!(&1, :attempts, fn a -> a ++ [entry] end))
+      Agent.update(
+        @state,
+        &Map.update!(&1, :attempts, fn a -> Enum.take(a ++ [entry], -@max_records) end)
+      )
     end
 
     @doc false
@@ -415,7 +419,10 @@ if Code.ensure_loaded?(Bandit) do
         "reconfirm_brief" => reconfirm
       }
 
-      Agent.update(@state, &Map.update!(&1, :deliveries, fn d -> d ++ [entry] end))
+      Agent.update(
+        @state,
+        &Map.update!(&1, :deliveries, fn d -> Enum.take(d ++ [entry], -@max_records) end)
+      )
     end
 
     # == briefs ===================================================================

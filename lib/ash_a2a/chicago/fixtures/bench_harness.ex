@@ -192,17 +192,27 @@ defmodule AshA2A.Chicago.Fixtures.BenchHarness.AdmissionCorpus do
               "ash_a2a-bench-b1-law-#{System.unique_integer([:positive])}"
             )
 
-          {:ok, manifest} =
-            AshA2A.Semantic.RootManifest.LawCorpus.build(root, [
-              {"shex_schema", @shex_schema},
-              {"shex_shape_map", @shex_shape_map},
-              {"shacl_shapes", @shacl_shapes},
-              {"semantic_profile", @profile},
-              {"n3_rules", @falsifiers}
-            ])
+          # The manifest is re-verified against these files at every use, so the
+          # directory must outlive this call: it is removed at VM exit, and
+          # immediately on any failure path (raise, throw, exit, {:error, _}).
+          System.at_exit(fn _status -> File.rm_rf(root) end)
 
-          :persistent_term.put(key, manifest)
-          manifest
+          try do
+            {:ok, manifest} =
+              AshA2A.Semantic.RootManifest.LawCorpus.build(root, [
+                {"shex_schema", @shex_schema},
+                {"shex_shape_map", @shex_shape_map},
+                {"shacl_shapes", @shacl_shapes},
+                {"semantic_profile", @profile},
+                {"n3_rules", @falsifiers}
+              ])
+
+            :persistent_term.put(key, manifest)
+            manifest
+          after
+            # Success is observable as the cached manifest; anything else leaks.
+            if :persistent_term.get(key, nil) == nil, do: File.rm_rf(root)
+          end
 
         manifest ->
           manifest

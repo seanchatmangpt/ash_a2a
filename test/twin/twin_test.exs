@@ -228,21 +228,12 @@ defmodule AshA2A.TwinTest do
   end
 
   defp wait_until(fun, deadline_ms) do
-    deadline = System.monotonic_time(:millisecond) + deadline_ms
-    check(fun, deadline)
-  end
+    AshA2A.TestSupport.Eventually.eventually(fn -> fun.() end,
+      timeout: deadline_ms,
+      interval: 10,
+      message: "condition not met"
+    )
 
-  defp check(fun, deadline) do
-    if fun.() do
-      :ok
-    else
-      if System.monotonic_time(:millisecond) >= deadline do
-        flunk("condition not met within deadline")
-      end
-
-      # SLEEP-CLASS: POLL-STEP (deadline poll)
-      Process.sleep(20)
-      check(fun, deadline)
-    end
+    :ok
   end
 end

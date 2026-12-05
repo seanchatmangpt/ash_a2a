@@ -82,10 +82,13 @@ defmodule AshA2A.Chicago.Courts.Known do
                  ]}
 
   @doc "Expected outcome of a positively executed, zero-inference KNOWN reflex."
+  @spec known_reflex_predicate() :: tuple()
   def known_reflex_predicate, do: @known_reflex
   @doc "Forbidden outcome on a KNOWN route: inference allocated."
+  @spec llm_allocated_predicate() :: tuple()
   def llm_allocated_predicate, do: @llm_allocated
   @doc "Attempt evidence: the router decided a tier and machinery ran."
+  @spec router_decided_and_ran_predicate() :: tuple()
   def router_decided_and_ran_predicate, do: @router_decided_and_ran
 
   @impl true
@@ -523,6 +526,7 @@ defmodule AshA2A.Chicago.Courts.Known do
   end
 
   @doc false
+  @spec summarize(term()) :: String.t()
   def summarize({:ok, %{__struct__: struct} = value}),
     do: "ok " <> inspect(struct) <> " " <> to_string(Map.get(value, :standing))
 
