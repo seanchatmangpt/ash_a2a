@@ -10,6 +10,7 @@ and the google.api / google.rpc descriptors that ship with
 googleapis-common-protos.
 """
 
+import importlib
 import json
 import os
 import sys
@@ -23,14 +24,16 @@ if not os.path.isfile(os.path.join(GEN, "a2a_pb2.py")):
     sys.exit(2)
 sys.path.insert(0, GEN)
 
-from google.api import annotations_pb2, field_behavior_pb2  # noqa: E402
-from google.protobuf import descriptor as pb_descriptor  # noqa: E402
-from google.protobuf import json_format  # noqa: E402
-from google.protobuf import unknown_fields as pb_unknown_fields  # noqa: E402
-from google.rpc import error_details_pb2, status_pb2  # noqa: E402,F401
+annotations_pb2 = importlib.import_module("google.api.annotations_pb2")
+field_behavior_pb2 = importlib.import_module("google.api.field_behavior_pb2")
+pb_descriptor = importlib.import_module("google.protobuf.descriptor")
+json_format = importlib.import_module("google.protobuf.json_format")
+pb_unknown_fields = importlib.import_module("google.protobuf.unknown_fields")
+error_details_pb2 = importlib.import_module("google.rpc.error_details_pb2")
+status_pb2 = importlib.import_module("google.rpc.status_pb2")
 
-import a2a_pb2 as pb  # noqa: E402
-import a2a_pb2_grpc as pb_grpc  # noqa: E402,F401
+pb = importlib.import_module("a2a_pb2")
+pb_grpc = importlib.import_module("a2a_pb2_grpc")
 
 SERVICE = pb.DESCRIPTOR.services_by_name["A2AService"]
 FD = pb_descriptor.FieldDescriptor

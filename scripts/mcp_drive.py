@@ -25,6 +25,7 @@ Standard library only.
 
 import argparse
 import atexit
+import contextlib
 import json
 import os
 import queue
@@ -80,8 +81,9 @@ class McpClient:
                 except ValueError:
                     # Anything on stdout that is not JSON breaks the transport.
                     self.stray.append(line)
-        except (OSError, ValueError):
-            pass
+        except (OSError, ValueError) as exc:
+            if not self._closed:
+                print("mcp_drive: stdout reader stopped: %s" % exc, file=sys.stderr)
         finally:
             self.inbox.put(None)
 
@@ -138,10 +140,8 @@ class McpClient:
         proc = getattr(self, "proc", None)
         if proc is not None:
             if proc.stdin is not None and not proc.stdin.closed:
-                try:
+                with contextlib.suppress(OSError):
                     proc.stdin.close()
-                except OSError:
-                    pass
             try:
                 proc.wait(timeout=20)
             except subprocess.TimeoutExpired:
@@ -151,10 +151,8 @@ class McpClient:
             if reader is not None and reader.is_alive() and reader is not threading.current_thread():
                 reader.join(timeout=2)
             if proc.stdout is not None and not proc.stdout.closed:
-                try:
+                with contextlib.suppress(OSError):
                     proc.stdout.close()
-                except OSError:
-                    pass
         log = getattr(self, "log", None)
         if log is not None and not log.closed:
             log.close()
@@ -409,7 +407,10 @@ def main():
     os.environ.setdefault("A2A_SIM_MCP_LIST_WAIT", "900")
     log_path = args.log or os.path.join(tempfile.gettempdir(), "a2a-sim-mcp-%d.log" % os.getpid())
     quiet = args.json
-    say = (lambda *a, **k: None) if quiet else print
+
+    def say(*values, **kwargs):
+        if not quiet:
+            print(*values, **kwargs)
 
     try:
         with McpClient([args.server], log_path) as client:

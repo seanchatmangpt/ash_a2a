@@ -39,6 +39,7 @@ Standard output carries MCP frames only. Environment:
 
 import atexit
 import collections
+import contextlib
 import json
 import os
 import subprocess
@@ -91,13 +92,16 @@ def cache_path():
 
 
 def load_cache():
+    path = cache_path()
     try:
-        with open(cache_path(), "r", encoding="utf-8") as handle:
+        with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
         if isinstance(data.get("initialize"), dict) and isinstance(data.get("tools"), list):
             return data
-    except (OSError, ValueError):
-        pass
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        log("ignoring cache %s: %s" % (path, error))
     return None
 
 
@@ -142,10 +146,8 @@ def close_backend():
         _backend_closed[0] = True
     atexit.unregister(close_backend)
     if backend.stdin is not None and not backend.stdin.closed:
-        try:
+        with contextlib.suppress(OSError):
             backend.stdin.close()
-        except OSError:
-            pass
     if backend.poll() is None:
         try:
             backend.wait(timeout=10)
@@ -163,10 +165,8 @@ def close_backend():
             t.join(timeout=2)
     for stream in (backend.stdout, backend.stderr):
         if stream is not None and not stream.closed:
-            try:
+            with contextlib.suppress(OSError):
                 stream.close()
-            except OSError:
-                pass
 
 
 def start_backend():
@@ -195,8 +195,9 @@ def pump_stderr():
             tail.append(text)
             sys.stderr.write(text + "\n")
             sys.stderr.flush()
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as error:
+        if not _backend_closed[0]:
+            log("stderr pump stopped: %s" % error)
 
 
 def send_backend(message=None, raw=None):
@@ -259,8 +260,9 @@ def backend_reader():
             elif state["phase"] == "ready":
                 emit_raw(raw)
             # Frames before the handshake completes are not expected; drop them.
-    except (OSError, ValueError):
-        pass
+    except (OSError, ValueError) as error:
+        if not _backend_closed[0]:
+            log("stdout reader stopped: %s" % error)
     with cond:
         if state["phase"] != "ready" and not _backend_closed[0]:
             code = backend.wait()

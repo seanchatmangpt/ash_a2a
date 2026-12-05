@@ -18,18 +18,19 @@ prints its rows as JSON on standard output.
 """
 
 import argparse
+import importlib
 import json
 import sys
 import time
 import uuid
 
+from google.protobuf import json_format
+
 sys.dont_write_bytecode = True
 
-from google.protobuf import json_format  # noqa: E402
-
-import harness as h  # noqa: E402
-import reference as ref  # noqa: E402
-from reference import pb  # noqa: E402
+h = importlib.import_module("harness")
+ref = importlib.import_module("reference")
+pb = ref.pb
 
 V = "1.0"
 TERMINAL = h.TERMINAL

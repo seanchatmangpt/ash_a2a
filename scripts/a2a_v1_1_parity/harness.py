@@ -13,6 +13,7 @@ descriptors only, and the byte-level checks every response goes through.
   of the upstream request message.
 """
 
+import contextlib
 import http.client
 import json
 import queue
@@ -148,11 +149,9 @@ def check_json(report, value, cls):
 def note_raw_canonical(report, body, value):
     """Counts bodies whose bytes already are their RFC 8785 form (informational)."""
     report.raw_canonical[1] += 1
-    try:
+    with contextlib.suppress(ref.JsonError):
         if ref.canonical(value).encode("utf-8") == body.strip():
             report.raw_canonical[0] += 1
-    except ref.JsonError:
-        pass
 
 
 # -- errors --------------------------------------------------------------------
@@ -317,18 +316,14 @@ class SseStream:
     def close(self):
         # Shut the socket down first: closing the response while the reader
         # thread sits in readline() would wait on the buffer's lock forever.
-        try:
+        with contextlib.suppress(OSError):
             if self._sock is not None:
                 self._sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
         thread = getattr(self, "_thread", None)
         if thread is not None:
             thread.join(timeout=5)
-        try:
+        with contextlib.suppress(OSError, http.client.HTTPException):
             self._conn.close()
-        except Exception:
-            pass
 
 
 # -- bindings ------------------------------------------------------------------

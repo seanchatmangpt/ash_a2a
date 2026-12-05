@@ -14,6 +14,7 @@ reference stubs are missing.
 
 import argparse
 import http.server
+import importlib
 import json
 import sys
 import threading
@@ -24,9 +25,9 @@ from google.protobuf import json_format
 
 sys.dont_write_bytecode = True
 
-import harness as h  # noqa: E402
-import reference as ref  # noqa: E402
-from reference import pb  # noqa: E402
+h = importlib.import_module("harness")
+ref = importlib.import_module("reference")
+pb = ref.pb
 
 SPEC = "a2a v1.1.0-rc docs/specification.md"
 DOMAIN = "a2a-protocol.org"
