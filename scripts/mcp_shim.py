@@ -37,6 +37,7 @@ Standard output carries MCP frames only. Environment:
                          (default 20; after that it answers an empty list)
 """
 
+import atexit
 import collections
 import json
 import os
@@ -129,6 +130,43 @@ def with_list_changed(result):
 
 backend = None
 stderr_thread = [None]
+reader_thread = [None]
+_cleanup_lock = threading.Lock()
+_backend_closed = [False]
+
+
+def close_backend():
+    with _cleanup_lock:
+        if _backend_closed[0] or backend is None:
+            return
+        _backend_closed[0] = True
+    atexit.unregister(close_backend)
+    if backend.stdin is not None and not backend.stdin.closed:
+        try:
+            backend.stdin.close()
+        except OSError:
+            pass
+    if backend.poll() is None:
+        try:
+            backend.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            backend.terminate()
+            try:
+                backend.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                backend.kill()
+                backend.wait()
+    else:
+        backend.wait()
+    for t in (reader_thread[0], stderr_thread[0]):
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2)
+    for stream in (backend.stdout, backend.stderr):
+        if stream is not None and not stream.closed:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
 
 def start_backend():
@@ -139,20 +177,26 @@ def start_backend():
     # bin/a2a-sim-mcp already pointed this process's stderr at the log; the
     # server's stderr must come through the pipe so failures can be quoted.
     env.pop("A2A_SIM_MCP_LOG", None)
+    _backend_closed[0] = False
     backend = subprocess.Popen(
         argv + sys.argv[1:], cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
+    atexit.register(close_backend)
     stderr_thread[0] = threading.Thread(target=pump_stderr, daemon=True)
     stderr_thread[0].start()
-    threading.Thread(target=backend_reader, daemon=True).start()
+    reader_thread[0] = threading.Thread(target=backend_reader, daemon=True)
+    reader_thread[0].start()
 
 
 def pump_stderr():
-    for raw in backend.stderr:
-        text = raw.decode("utf-8", "replace").rstrip("\n")
-        tail.append(text)
-        sys.stderr.write(text + "\n")
-        sys.stderr.flush()
+    try:
+        for raw in backend.stderr:
+            text = raw.decode("utf-8", "replace").rstrip("\n")
+            tail.append(text)
+            sys.stderr.write(text + "\n")
+            sys.stderr.flush()
+    except (OSError, ValueError):
+        pass
 
 
 def send_backend(message=None, raw=None):
@@ -197,32 +241,35 @@ def paged(method, key, first_id):
 
 
 def backend_reader():
-    for raw in backend.stdout:
-        stripped = raw.strip()
-        if not stripped:
-            continue
-        try:
-            message = json.loads(stripped)
-        except ValueError:
-            log("the server wrote non-JSON on its MCP channel: %r" % stripped[:200])
-            continue
-        ident = message.get("id") if isinstance(message, dict) else None
-        if isinstance(ident, str) and ident.startswith(SHIM_PREFIX) and "method" not in message:
-            with cond:
-                real_replies[ident] = message
-                cond.notify_all()
-        elif state["phase"] == "ready":
-            emit_raw(raw)
-        # Frames before the handshake completes are not expected; drop them.
+    try:
+        for raw in backend.stdout:
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                message = json.loads(stripped)
+            except ValueError:
+                log("the server wrote non-JSON on its MCP channel: %r" % stripped[:200])
+                continue
+            ident = message.get("id") if isinstance(message, dict) else None
+            if isinstance(ident, str) and ident.startswith(SHIM_PREFIX) and "method" not in message:
+                with cond:
+                    real_replies[ident] = message
+                    cond.notify_all()
+            elif state["phase"] == "ready":
+                emit_raw(raw)
+            # Frames before the handshake completes are not expected; drop them.
+    except (OSError, ValueError):
+        pass
     with cond:
-        if state["phase"] != "ready":
+        if state["phase"] != "ready" and not _backend_closed[0]:
             code = backend.wait()
             stderr_thread[0].join(timeout=3)
             state["phase"] = "failed"
             state["failure"] = failure_text(code)
             log(state["failure"])
         cond.notify_all()
-    if state["phase"] == "ready":
+    if state["phase"] == "ready" and not _backend_closed[0]:
         log("the server exited (%s); shutting the shim down" % backend.poll())
         os._exit(backend.poll() or 0)
 
@@ -330,49 +377,46 @@ def serve_after_ready(message, raw):
 
 
 def main():
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        print(__doc__.strip())
+        return 0
     cache = load_cache()
     log("cache %s: %s" % (cache_path(), "found" if cache else "none (answering a minimal handshake)"))
     start_backend()
-    threading.Thread(target=handshake, daemon=True).start()
+    try:
+        threading.Thread(target=handshake, daemon=True).start()
 
-    for raw in sys.stdin.buffer:
-        stripped = raw.strip()
-        if not stripped:
-            continue
-        try:
-            message = json.loads(stripped)
-        except ValueError:
-            if state["phase"] == "ready":
+        for raw in sys.stdin.buffer:
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                message = json.loads(stripped)
+            except ValueError:
+                if state["phase"] == "ready":
+                    send_backend(raw=raw)
+                else:
+                    fail(None, -32700, "the message is not JSON")
+                continue
+            method = message.get("method") if isinstance(message, dict) else None
+            ident = message.get("id") if isinstance(message, dict) else None
+            is_request = method is not None and "id" in message and isinstance(ident, (str, int)) and not isinstance(ident, bool)
+            if method == "notifications/initialized":
+                continue  # the shim sent its own to the real server
+            if is_request and method in LOCAL_METHODS and (
+                method in ("initialize", "ping") or state["phase"] != "ready"
+            ):
+                handle_local(message, cache)
+            elif state["phase"] == "ready":
                 send_backend(raw=raw)
+            elif state["phase"] == "failed":
+                if is_request:
+                    fail(ident, -32603, state["failure"])
             else:
-                fail(None, -32700, "the message is not JSON")
-            continue
-        method = message.get("method") if isinstance(message, dict) else None
-        ident = message.get("id") if isinstance(message, dict) else None
-        is_request = method is not None and "id" in message and isinstance(ident, (str, int)) and not isinstance(ident, bool)
-        if method == "notifications/initialized":
-            continue  # the shim sent its own to the real server
-        if is_request and method in LOCAL_METHODS and (
-            method in ("initialize", "ping") or state["phase"] != "ready"
-        ):
-            handle_local(message, cache)
-        elif state["phase"] == "ready":
-            send_backend(raw=raw)
-        elif state["phase"] == "failed":
-            if is_request:
-                fail(ident, -32603, state["failure"])
-        else:
-            threading.Thread(target=serve_after_ready, args=(message, raw), daemon=True).start()
-
-    # The client closed its end.
-    try:
-        backend.stdin.close()
-    except OSError:
-        pass
-    try:
-        backend.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        backend.terminate()
+                threading.Thread(target=serve_after_ready, args=(message, raw), daemon=True).start()
+    finally:
+        # The client closed its end (or an error occurred).
+        close_backend()
     return 0
 
 

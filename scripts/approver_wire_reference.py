@@ -18,6 +18,7 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import socket
 import struct
 import subprocess
@@ -170,43 +171,73 @@ def start_listener(work, approvers):
     with open(cfg, "w") as fh:
         json.dump({"dir": work, "approvers": approvers, "tls": None}, fh)
     env = dict(os.environ, MIX_ENV="test", APPROVER_HARNESS_CONFIG=cfg)
-    log = open(os.path.join(work, "listener.log"), "w")
-    proc = subprocess.Popen(
-        ["mix", "run", "--no-halt", os.path.join(ROOT, "sa2a-approver/scripts/authority_listener_harness.exs")],
-        cwd=os.path.join(ROOT, "authority_service"), env=env, stdout=log, stderr=subprocess.STDOUT)
-    ready = os.path.join(work, "ready.json")
-    for _ in range(600):
-        if os.path.exists(ready):
-            with open(ready) as fh:
-                return proc, json.load(fh)
-        if proc.poll() is not None:
-            break
-        time.sleep(0.5)
-    proc.terminate()
-    raise SystemExit("listener did not start; see " + os.path.join(work, "listener.log"))
+    with open(os.path.join(work, "listener.log"), "w") as log:
+        proc = subprocess.Popen(
+            ["mix", "run", "--no-halt", os.path.join(ROOT, "sa2a-approver/scripts/authority_listener_harness.exs")],
+            cwd=os.path.join(ROOT, "authority_service"), env=env, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        ready = os.path.join(work, "ready.json")
+        for _ in range(600):
+            if os.path.exists(ready):
+                with open(ready) as fh:
+                    return proc, json.load(fh)
+            if proc.poll() is not None:
+                break
+            time.sleep(0.5)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        proc.wait()
+        raise SystemExit("listener did not start; see " + os.path.join(work, "listener.log"))
+    except BaseException:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        proc.wait()
+        raise
 
 
 def swift_capture(swift, work, key_file, message_file, effect_file, approver):
     """Run `sa2a-approver approve` against a one-shot capture socket; return (request body, signature)."""
     path = os.path.join(work, "cap.sock")
-    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    srv.bind(path)
-    srv.listen(1)
     env = dict(os.environ, SA2A_APPROVER_DEV="1")
-    proc = subprocess.Popen(
-        [swift, "approve", "--key", "software", "--key-file", key_file, "--message", message_file,
-         "--effect", effect_file, "--approver", approver, "--socket", path],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    srv.settimeout(10)
-    conn, _ = srv.accept()
-    (n,) = struct.unpack(">I", _read(conn, 4))
-    body = _read(conn, n)
-    reply = b'{"ok":true}'
-    conn.sendall(frame(reply))
-    conn.close()
-    proc.communicate(timeout=10)
-    srv.close()
-    return body, proc.returncode
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+        srv.bind(path)
+        srv.listen(1)
+        srv.settimeout(10)
+        proc = subprocess.Popen(
+            [swift, "approve", "--key", "software", "--key-file", key_file, "--message", message_file,
+             "--effect", effect_file, "--approver", approver, "--socket", path],
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            conn, _ = srv.accept()
+            with conn:
+                (n,) = struct.unpack(">I", _read(conn, 4))
+                body = _read(conn, n)
+                reply = b'{"ok":true}'
+                conn.sendall(frame(reply))
+            proc.communicate(timeout=10)
+            return body, proc.returncode
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.communicate()
+            else:
+                if proc.stdout is not None and not proc.stdout.closed:
+                    proc.stdout.close()
+                if proc.stderr is not None and not proc.stderr.closed:
+                    proc.stderr.close()
+                proc.wait()
 
 
 def selftest(swift):
@@ -216,19 +247,21 @@ def selftest(swift):
     keys = {n: ec.generate_private_key(ec.SECP256R1()) for n in ("alice", "carol", "mallory")}
     approvers = {n: x963_of(k.public_key()).hex() for n, k in keys.items() if n != "mallory"}
     work = tempfile.mkdtemp(prefix="approver-wire-")
-    swift_key = os.path.join(work, "swift.key")
-    if swift:
-        env = dict(os.environ, SA2A_APPROVER_DEV="1")
-        spki_file = os.path.join(work, "bob.spki")
-        subprocess.run([swift, "pubkey", "--key", "software", "--key-file", swift_key, "--out", spki_file],
-                       check=True, env=env, capture_output=True)
-        spki = open(spki_file, "rb").read()
-        approvers["bob"] = spki[-65:].hex()
-        swift_kid = b64u(hashlib.sha256(spki).digest()[:16])
-    proc, ready = start_listener(work, approvers)
-    sock = ready["sock"]
-    aud = ready["audience"]
+    proc = None
     try:
+        swift_key = os.path.join(work, "swift.key")
+        if swift:
+            env = dict(os.environ, SA2A_APPROVER_DEV="1")
+            spki_file = os.path.join(work, "bob.spki")
+            subprocess.run([swift, "pubkey", "--key", "software", "--key-file", swift_key, "--out", spki_file],
+                           check=True, env=env, capture_output=True)
+            with open(spki_file, "rb") as fh:
+                spki = fh.read()
+            approvers["bob"] = spki[-65:].hex()
+            swift_kid = b64u(hashlib.sha256(spki).digest()[:16])
+        proc, ready = start_listener(work, approvers)
+        sock = ready["sock"]
+        aud = ready["audience"]
         def sub(approver, fields, signer, *, effect_digest=None, generation=None, tamper=False):
             msg = signed_bytes(fields)
             sig = sign_der(keys[signer], msg)
@@ -290,10 +323,12 @@ def selftest(swift):
 
         if swift:
             msg_f, eff_f = os.path.join(work, "m.bin"), os.path.join(work, "e.json")
-            open(eff_f, "wb").write(effect)
+            with open(eff_f, "wb") as fh:
+                fh.write(effect)
             now = int(time.time())
             fb = fields_for(swift_kid, digest, audience=aud, generation=21, not_before=now - 10, expires=now + 200)
-            open(msg_f, "wb").write(signed_bytes(fb))
+            with open(msg_f, "wb") as fh:
+                fh.write(signed_bytes(fb))
             env = dict(os.environ, SA2A_APPROVER_DEV="1")
             args = [swift, "approve", "--key", "software", "--key-file", swift_key, "--message", msg_f,
                     "--effect", eff_f, "--approver", "bob", "--socket", sock]
@@ -303,11 +338,13 @@ def selftest(swift):
             res.check("swift: resubmit refused as duplicate_approval",
                       (r.returncode, "duplicate_approval" in r.stderr), (2, True))
             fc = fields_for(swift_kid, digest, audience=aud, generation=22, not_before=now - 10, expires=now + 200)
-            open(msg_f, "wb").write(signed_bytes(fc))
+            with open(msg_f, "wb") as fh:
+                fh.write(signed_bytes(fc))
             body, rc = swift_capture(swift, work, swift_key, msg_f, eff_f, "bob")
             parsed = json.loads(body)
             sig = base64.urlsafe_b64decode(parsed["approval"]["envelope"]["signature"] + "==")
-            pub = serialization.load_der_public_key(open(os.path.join(work, "bob.spki"), "rb").read())
+            with open(os.path.join(work, "bob.spki"), "rb") as fh:
+                pub = serialization.load_der_public_key(fh.read())
             try:
                 pub.verify(sig, signed_bytes(fc), ec.ECDSA(hashes.SHA256()))
                 verified = True
@@ -328,11 +365,15 @@ def selftest(swift):
         res.check("mailbox full: refused after the 1024-entry cap", verdict, "mailbox_full")
         print(f"     (carol filled {sent - 1} slots; alice/bob held others)")
     finally:
-        proc.terminate()
-        try:
-            proc.wait(10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+        if proc is not None:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            proc.wait()
+        shutil.rmtree(work, ignore_errors=True)
     print(f"\n{res.ok} passed, {len(res.failed)} failed" + (": " + ", ".join(res.failed) if res.failed else ""))
     sys.exit(1 if res.failed else 0)
 
@@ -343,5 +384,7 @@ if __name__ == "__main__":
         cmd_build()
     elif mode == "selftest":
         selftest(sys.argv[sys.argv.index("--swift") + 1] if "--swift" in sys.argv else None)
+    elif mode in ("-h", "--help"):
+        print(__doc__.strip())
     else:
         sys.exit(__doc__)

@@ -24,6 +24,7 @@ Standard library only.
 """
 
 import argparse
+import atexit
 import json
 import os
 import queue
@@ -51,26 +52,38 @@ class McpClient:
     def __init__(self, command, log_path):
         self.log_path = log_path
         self.log = open(log_path, "ab")
-        self.proc = subprocess.Popen(
-            command, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log
-        )
+        self.proc = None
+        self._closed = False
+        try:
+            self.proc = subprocess.Popen(
+                command, cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log
+            )
+        except BaseException:
+            self.log.close()
+            raise
         self.inbox = queue.Queue()
         self.next_id = 0
         self.stray = []
         self.notifications = []
-        threading.Thread(target=self._read, daemon=True).start()
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
+        atexit.register(self.close)
 
     def _read(self):
-        for raw in self.proc.stdout:
-            line = raw.decode("utf-8", "replace").strip()
-            if not line:
-                continue
-            try:
-                self.inbox.put(json.loads(line))
-            except ValueError:
-                # Anything on stdout that is not JSON breaks the transport.
-                self.stray.append(line)
-        self.inbox.put(None)
+        try:
+            for raw in self.proc.stdout:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                try:
+                    self.inbox.put(json.loads(line))
+                except ValueError:
+                    # Anything on stdout that is not JSON breaks the transport.
+                    self.stray.append(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self.inbox.put(None)
 
     def send(self, message):
         self.proc.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
@@ -110,13 +123,41 @@ class McpClient:
             params["_meta"] = {"progressToken": "drive-%d" % (self.next_id + 1)}
         return self.request("tools/call", params)
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
+
     def close(self):
-        try:
-            self.proc.stdin.close()
-            self.proc.wait(timeout=20)
-        except Exception:
-            self.proc.kill()
-        self.log.close()
+        if self._closed:
+            return
+        self._closed = True
+        atexit.unregister(self.close)
+        proc = getattr(self, "proc", None)
+        if proc is not None:
+            if proc.stdin is not None and not proc.stdin.closed:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            reader = getattr(self, "_reader", None)
+            if reader is not None and reader.is_alive() and reader is not threading.current_thread():
+                reader.join(timeout=2)
+            if proc.stdout is not None and not proc.stdout.closed:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+        log = getattr(self, "log", None)
+        if log is not None and not log.closed:
+            log.close()
 
 
 # -- the plan interpreter -------------------------------------------------------
@@ -367,145 +408,143 @@ def main():
     os.environ.setdefault("A2A_SIM_MCP_INIT_WAIT", "900")
     os.environ.setdefault("A2A_SIM_MCP_LIST_WAIT", "900")
     log_path = args.log or os.path.join(tempfile.gettempdir(), "a2a-sim-mcp-%d.log" % os.getpid())
-    client = McpClient([args.server], log_path)
     quiet = args.json
     say = (lambda *a, **k: None) if quiet else print
 
     try:
-        started = time.time()
-        init = client.request(
-            "initialize",
-            {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "mcp_drive.py", "version": "1"},
-            },
-        )
-        client.notify("notifications/initialized")
-        client.request("ping")
-        tools = client.request("tools/list")["tools"]
-        resources = client.request("resources/list")["resources"]
-
-        if init["protocolVersion"] != PROTOCOL_VERSION:
-            raise McpError("asked for MCP %s, the server negotiated %s" % (PROTOCOL_VERSION, init["protocolVersion"]))
-
-        if args.list:
-            print(table([[t["name"], t.get("title", ""), ""] for t in tools], ["TOOL", "TITLE", ""]))
-            print("\n%d tools, %d resources: %s" % (len(tools), len(resources), ", ".join(r["uri"] for r in resources)))
-            return 0
-
-        if args.call:
-            result = client.call(args.call[0], json.loads(args.call[1]), progress=True)
-            for note in client.notifications:
-                print("progress %s: %s" % (note["params"].get("progress"), note["params"].get("message")), file=sys.stderr)
-            if result.get("isError"):
-                print("".join(part.get("text", "") for part in result.get("content", [])), file=sys.stderr)
-                return 1
-            print(json.dumps(result.get("structuredContent"), indent=2, ensure_ascii=False))
-            return 0
-
-        if args.read:
-            for content in client.request("resources/read", {"uri": args.read})["contents"]:
-                print(content.get("text", ""))
-            return 0
-
-        say(
-            "MCP %s  server %s %s  %d tools  %d resources  (ready in %.1f s)"
-            % (
-                init["protocolVersion"],
-                init["serverInfo"]["name"],
-                init["serverInfo"]["version"],
-                len(tools),
-                len(resources),
-                time.time() - started,
-            )
-        )
-
-        driver = Driver(client, tools, args.steps)
-        info, problem = driver.tool("sim_info", {})
-        if problem:
-            raise McpError("sim_info: " + problem)
-        surface, problem = driver.tool("sim_surface", {})
-        if problem:
-            raise McpError("sim_surface: " + problem)
-        plan = json.loads(client.request("resources/read", {"uri": "sim://coverage"})["contents"][0]["text"])
-        say("A2A %s at %s  gRPC %s  push receiver %s" % (info.get("a2a_version"), info["base_url"], info["grpc_target"], info["push_url"]))
-        say("")
-
-        planned = {entry["surface"]: entry for entry in plan["items"]}
-        surface_ids = [item["id"] for item in surface["items"]]
-        results = []
-        for surface_id in surface_ids:
-            if args.only and not surface_id.startswith(args.only):
-                continue
-            entry = planned.get(surface_id)
-            if entry is None:
-                results.append({"surface": surface_id, "tool": "-", "binding": "-", "status": "FAIL", "detail": "no coverage plan: MCP cannot reach this item", "steps": []})
-                continue
-            ok, detail, rows = driver.entry(entry, info)
-            results.append(
+        with McpClient([args.server], log_path) as client:
+            started = time.time()
+            init = client.request(
+                "initialize",
                 {
-                    "surface": surface_id,
-                    "tool": entry.get("tool") or "-",
-                    "binding": entry.get("binding") or "-",
-                    "status": "pass" if ok else "FAIL",
-                    "detail": detail,
-                    "steps": [
-                        {"n": n, "status": status, "label": step["label"], "tool": step["tool"], "detail": text}
-                        for status, n, step, text in rows
-                    ],
-                }
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": {"name": "mcp_drive.py", "version": "1"},
+                },
             )
-            if not quiet and args.steps:
-                last = results[-1]
-                print("%s  %s" % (last["status"], last["surface"]))
-                for row in last["steps"]:
-                    print("    %-4s %d. %s  [%s]  %s" % (row["status"], row["n"], row["label"], row["tool"], row["detail"]))
+            client.notify("notifications/initialized")
+            client.request("ping")
+            tools = client.request("tools/list")["tools"]
+            resources = client.request("resources/list")["resources"]
 
-        failed = [r for r in results if r["status"] != "pass"]
-        uncovered = plan.get("uncovered", []) + surface.get("uncovered", [])
-        stray = client.stray
+            if init["protocolVersion"] != PROTOCOL_VERSION:
+                raise McpError("asked for MCP %s, the server negotiated %s" % (PROTOCOL_VERSION, init["protocolVersion"]))
 
-        if args.json:
-            print(json.dumps({"results": results, "uncovered": sorted(set(uncovered)), "calls": driver.calls}, indent=2))
-        else:
-            if not args.steps:
+            if args.list:
+                print(table([[t["name"], t.get("title", ""), ""] for t in tools], ["TOOL", "TITLE", ""]))
+                print("\n%d tools, %d resources: %s" % (len(tools), len(resources), ", ".join(r["uri"] for r in resources)))
+                return 0
+
+            if args.call:
+                result = client.call(args.call[0], json.loads(args.call[1]), progress=True)
+                for note in client.notifications:
+                    print("progress %s: %s" % (note["params"].get("progress"), note["params"].get("message")), file=sys.stderr)
+                if result.get("isError"):
+                    print("".join(part.get("text", "") for part in result.get("content", [])), file=sys.stderr)
+                    return 1
+                print(json.dumps(result.get("structuredContent"), indent=2, ensure_ascii=False))
+                return 0
+
+            if args.read:
+                for content in client.request("resources/read", {"uri": args.read})["contents"]:
+                    print(content.get("text", ""))
+                return 0
+
+            say(
+                "MCP %s  server %s %s  %d tools  %d resources  (ready in %.1f s)"
+                % (
+                    init["protocolVersion"],
+                    init["serverInfo"]["name"],
+                    init["serverInfo"]["version"],
+                    len(tools),
+                    len(resources),
+                    time.time() - started,
+                )
+            )
+
+            driver = Driver(client, tools, args.steps)
+            info, problem = driver.tool("sim_info", {})
+            if problem:
+                raise McpError("sim_info: " + problem)
+            surface, problem = driver.tool("sim_surface", {})
+            if problem:
+                raise McpError("sim_surface: " + problem)
+            plan = json.loads(client.request("resources/read", {"uri": "sim://coverage"})["contents"][0]["text"])
+            say("A2A %s at %s  gRPC %s  push receiver %s" % (info.get("a2a_version"), info["base_url"], info["grpc_target"], info["push_url"]))
+            say("")
+
+            planned = {entry["surface"]: entry for entry in plan["items"]}
+            surface_ids = [item["id"] for item in surface["items"]]
+            results = []
+            for surface_id in surface_ids:
+                if args.only and not surface_id.startswith(args.only):
+                    continue
+                entry = planned.get(surface_id)
+                if entry is None:
+                    results.append({"surface": surface_id, "tool": "-", "binding": "-", "status": "FAIL", "detail": "no coverage plan: MCP cannot reach this item", "steps": []})
+                    continue
+                ok, detail, rows = driver.entry(entry, info)
+                results.append(
+                    {
+                        "surface": surface_id,
+                        "tool": entry.get("tool") or "-",
+                        "binding": entry.get("binding") or "-",
+                        "status": "pass" if ok else "FAIL",
+                        "detail": detail,
+                        "steps": [
+                            {"n": n, "status": status, "label": step["label"], "tool": step["tool"], "detail": text}
+                            for status, n, step, text in rows
+                        ],
+                    }
+                )
+                if not quiet and args.steps:
+                    last = results[-1]
+                    print("%s  %s" % (last["status"], last["surface"]))
+                    for row in last["steps"]:
+                        print("    %-4s %d. %s  [%s]  %s" % (row["status"], row["n"], row["label"], row["tool"], row["detail"]))
+
+            failed = [r for r in results if r["status"] != "pass"]
+            uncovered = plan.get("uncovered", []) + surface.get("uncovered", [])
+            stray = client.stray
+
+            if args.json:
+                print(json.dumps({"results": results, "uncovered": sorted(set(uncovered)), "calls": driver.calls}, indent=2))
+            else:
+                if not args.steps:
+                    print(
+                        table(
+                            [[r["surface"], r["tool"], r["binding"], r["status"], r["detail"]] for r in results],
+                            ["SURFACE", "TOOL", "BINDING", "STATUS", "DETAIL"],
+                        )
+                    )
+                print("")
+                for surface_id in sorted(set(uncovered)):
+                    print("UNCOVERED  %s has no MCP tool path" % surface_id)
+                for name, problems in driver.schema_failures:
+                    print("SCHEMA  %s: %s" % (name, "; ".join(problems[:3])))
+                for line in stray[:5]:
+                    print("STDOUT NOISE  %s" % line[:200])
                 print(
-                    table(
-                        [[r["surface"], r["tool"], r["binding"], r["status"], r["detail"]] for r in results],
-                        ["SURFACE", "TOOL", "BINDING", "STATUS", "DETAIL"],
+                    "%d surface items served, %d driven through MCP: %d pass, %d fail; %d uncovered; "
+                    "%d tools/call requests; %d outputSchema violations; %d non-MCP lines on stdout"
+                    % (
+                        len(surface_ids),
+                        len(results),
+                        len(results) - len(failed),
+                        len(failed),
+                        len(set(uncovered)),
+                        driver.calls,
+                        len(driver.schema_failures),
+                        len(stray),
                     )
                 )
-            print("")
-            for surface_id in sorted(set(uncovered)):
-                print("UNCOVERED  %s has no MCP tool path" % surface_id)
-            for name, problems in driver.schema_failures:
-                print("SCHEMA  %s: %s" % (name, "; ".join(problems[:3])))
-            for line in stray[:5]:
-                print("STDOUT NOISE  %s" % line[:200])
-            print(
-                "%d surface items served, %d driven through MCP: %d pass, %d fail; %d uncovered; "
-                "%d tools/call requests; %d outputSchema violations; %d non-MCP lines on stdout"
-                % (
-                    len(surface_ids),
-                    len(results),
-                    len(results) - len(failed),
-                    len(failed),
-                    len(set(uncovered)),
-                    driver.calls,
-                    len(driver.schema_failures),
-                    len(stray),
-                )
-            )
-            if failed or stray:
-                print("server log: %s" % log_path)
+                if failed or stray:
+                    print("server log: %s" % log_path)
 
-        return 1 if failed or uncovered or driver.schema_failures or stray else 0
+            return 1 if failed or uncovered or driver.schema_failures or stray else 0
     except McpError as error:
         print("mcp_drive: %s" % error, file=sys.stderr)
         return 1
-    finally:
-        client.close()
 
 
 if __name__ == "__main__":
