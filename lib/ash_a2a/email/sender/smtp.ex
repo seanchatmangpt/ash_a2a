@@ -8,6 +8,12 @@ defmodule AshA2A.Email.Sender.SMTP do
 
   @impl true
   def deliver(msg, opts \\ []) do
+    # Direct callers bypass `Sender.deliver/3`; re-validate so CR/LF can never reach the wire.
+    with :ok <- AshA2A.Email.Sender.validate(msg), do: do_deliver(msg, opts)
+  end
+
+  @spec do_deliver(AshA2A.Email.Sender.message(), keyword()) :: {:ok, term()} | {:error, term()}
+  defp do_deliver(msg, opts) do
     if Code.ensure_loaded?(:gen_smtp_client) do
       raw =
         IO.iodata_to_binary([

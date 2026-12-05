@@ -144,17 +144,48 @@ defmodule AshA2A.Telemetry.SIEM do
   def deliver(platform_or_module, events, config) when is_list(events) and is_list(config) do
     with {:ok, adapter} <- adapter(platform_or_module),
          platform = adapter.platform() do
-      try do
-        do_deliver(adapter, platform, events, config)
-      rescue
-        error ->
-          {:error, {:siem_delivery_failed, platform, {:raised, Redact.error_summary(error)}}}
-      catch
-        kind, reason ->
-          {:error,
-           {:siem_delivery_failed, platform, {:raised, {kind, Redact.error_summary(reason)}}}}
+      {pid, mon} =
+        spawn_monitor(fn -> exit({:siem_result, guarded(adapter, platform, events, config)}) end)
+
+      receive do
+        {:DOWN, ^mon, :process, ^pid, {:siem_result, result}} ->
+          result
+
+        {:DOWN, ^mon, :process, ^pid, reason} ->
+          {:error, {:siem_delivery_failed, platform, {:raised, Redact.error_summary(reason)}}}
       end
     end
+  end
+
+  @doc """
+  Non-blocking variant of `deliver/3`: returns `{:ok, ref}` immediately and
+  sends `{:siem_delivery, ref, result}` to `reply_to` (default: caller) when
+  the worker finishes. Retries and backoff run entirely in the worker.
+  """
+  @spec deliver_async(platform() | module(), [map()], keyword(), pid()) ::
+          {:ok, reference()} | {:error, :unknown_platform}
+  def deliver_async(platform_or_module, events, config, reply_to \\ self())
+      when is_list(events) and is_list(config) and is_pid(reply_to) do
+    with {:ok, adapter} <- adapter(platform_or_module) do
+      ref = make_ref()
+      platform = adapter.platform()
+
+      spawn(fn ->
+        send(reply_to, {:siem_delivery, ref, guarded(adapter, platform, events, config)})
+      end)
+
+      {:ok, ref}
+    end
+  end
+
+  defp guarded(adapter, platform, events, config) do
+    do_deliver(adapter, platform, events, config)
+  rescue
+    error ->
+      {:error, {:siem_delivery_failed, platform, {:raised, Redact.error_summary(error)}}}
+  catch
+    kind, reason ->
+      {:error, {:siem_delivery_failed, platform, {:raised, {kind, Redact.error_summary(reason)}}}}
   end
 
   defp do_deliver(adapter, platform, events, config) do
@@ -391,8 +422,20 @@ defmodule AshA2A.Telemetry.SIEM do
     |> Kernel.*(2 ** (attempt - 1))
     |> min(cap)
     |> max(0)
-    # SLEEP-CLASS: SCHEDULING (exponential backoff interval between delivery attempts)
-    |> then(&Process.sleep/1)
+    |> wait_timer()
+  end
+
+  # Runs only in the delivery worker (never the caller): a timer message is
+  # the scheduling primitive, the worker idles in `receive` until it fires.
+  defp wait_timer(0), do: :ok
+
+  defp wait_timer(ms) do
+    tag = make_ref()
+    Process.send_after(self(), {:siem_retry, tag}, ms)
+
+    receive do
+      {:siem_retry, ^tag} -> :ok
+    end
   end
 
   defp transport_kind(%{reason: reason}) when is_atom(reason), do: reason

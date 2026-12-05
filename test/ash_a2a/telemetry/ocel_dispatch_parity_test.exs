@@ -79,22 +79,12 @@ defmodule AshA2A.Telemetry.OcelDispatchParityTest do
   end
 
   # The one bounded poll: a deadline, not an iteration count.
-  defp poll(fun, deadline \\ nil) do
-    deadline = deadline || System.monotonic_time(:millisecond) + 5_000
-
-    case fun.() do
-      nil ->
-        if System.monotonic_time(:millisecond) >= deadline do
-          nil
-        else
-          # SLEEP-CLASS: POLL-STEP (deadline poll)
-          Process.sleep(10)
-          poll(fun, deadline)
-        end
-
-      result ->
-        result
-    end
+  defp poll(fun) do
+    AshA2A.TestSupport.Eventually.eventually(fun,
+      timeout: 5_000,
+      interval: 5,
+      message: "ocel parity observable not reached"
+    )
   end
 
   defp wire(kind) do

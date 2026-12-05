@@ -47,7 +47,17 @@ defmodule AshA2A.TaskStore.EventJournalEkv do
       {:error, reason} -> {:error, reason}
       other -> {:error, {:unexpected, other}}
     end
+  rescue
+    error -> {:error, error}
+  catch
+    :exit, reason -> exit_error(reason)
   end
+
+  # An EKV noproc/timeout exit is a typed journal failure, never a crash of the
+  # caller. Shutdown exits still propagate (the caller is being told to stop).
+  defp exit_error(:shutdown), do: exit(:shutdown)
+  defp exit_error({:shutdown, _} = reason), do: exit(reason)
+  defp exit_error(_reason), do: {:error, :journal_unavailable}
 
   @impl AshA2A.Protocol.EventJournal
   def replay_after(name, task_id, generation)
@@ -61,6 +71,8 @@ defmodule AshA2A.TaskStore.EventJournalEkv do
     {:ok, events}
   rescue
     error -> {:error, error}
+  catch
+    :exit, reason -> exit_error(reason)
   end
 
   @impl AshA2A.Protocol.EventJournal
@@ -83,6 +95,8 @@ defmodule AshA2A.TaskStore.EventJournalEkv do
     end)
   rescue
     error -> {:error, error}
+  catch
+    :exit, reason -> exit_error(reason)
   end
 
   defp read_back(name, key, record, consistent?) do
@@ -92,6 +106,8 @@ defmodule AshA2A.TaskStore.EventJournalEkv do
     if stored == record, do: :ok, else: {:error, :not_stored}
   rescue
     error -> {:error, error}
+  catch
+    :exit, reason -> exit_error(reason)
   end
 
   # Sorted by key; keys embed zero-padded generation and timestamp.

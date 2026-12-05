@@ -35,36 +35,50 @@ defmodule AshA2A.Cluster.HealthPlug do
     drain_manager = Keyword.get(opts, :drain_manager) || default_drain_manager()
     retry_after_s = Keyword.fetch!(opts, :retry_after_s)
 
-    if drain_cordoned?(drain_manager) do
-      payload = %{
-        "status" => "draining",
-        "detail" => "node cordoned for drain; retry elsewhere"
-      }
+    case health_state(drain_manager) do
+      :ok ->
+        conn
+        |> put_resp_content_type("application/json")
+        |> put_resp_header("cache-control", "no-store")
+        |> send_resp(200, Jason.encode!(%{"status" => "ok"}))
+        |> halt()
 
-      conn
-      |> put_resp_content_type("application/json")
-      |> put_resp_header("cache-control", "no-store")
-      |> put_resp_header("retry-after", Integer.to_string(retry_after_s))
-      |> send_resp(503, Jason.encode!(payload))
-      |> halt()
-    else
-      conn
-      |> put_resp_content_type("application/json")
-      |> put_resp_header("cache-control", "no-store")
-      |> send_resp(200, Jason.encode!(%{"status" => "ok"}))
-      |> halt()
+      :draining ->
+        send_503(conn, retry_after_s, %{
+          "status" => "draining",
+          "detail" => "node cordoned for drain; retry elsewhere"
+        })
+
+      :unavailable ->
+        # Manager not running (crashed and restarting, never started, or
+        # already stopped after a completed drain): still 503, but honestly
+        # typed -- not claimed to be a drain in progress.
+        send_503(conn, retry_after_s, %{
+          "status" => "unavailable",
+          "detail" => "drain manager not running; retry elsewhere"
+        })
     end
   end
 
   def call(conn, _opts), do: conn
 
+  defp send_503(conn, retry_after_s, payload) do
+    conn
+    |> put_resp_content_type("application/json")
+    |> put_resp_header("cache-control", "no-store")
+    |> put_resp_header("retry-after", Integer.to_string(retry_after_s))
+    |> send_resp(503, Jason.encode!(payload))
+    |> halt()
+  end
+
   defp default_drain_manager,
     do: Application.get_env(:ash_a2a, :cluster_drain_manager, AshA2A.Cluster.DrainManager)
 
-  defp drain_cordoned?(drain_manager) do
+  defp health_state(drain_manager) do
     case AshA2A.Cluster.DrainManager.cordoned?(drain_manager) do
-      {:ok, cordoned?} -> cordoned?
-      {:error, _unavailable} -> false
+      {:ok, true} -> :draining
+      {:ok, false} -> :ok
+      {:error, _unavailable} -> :unavailable
     end
   end
 end

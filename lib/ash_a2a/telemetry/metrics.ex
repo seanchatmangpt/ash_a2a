@@ -50,11 +50,11 @@ defmodule AshA2A.Telemetry.Metrics do
       },
       %{
         type: :counter,
-        name: "ash_a2a.dispatch.exception.duration",
+        name: "ash_a2a.dispatch.exception.count",
         event: [:ash_a2a, :dispatch, :exception],
         measurement: :duration,
         tags: [:skill_name, :kind],
-        unit: {:native, :millisecond}
+        unit: :unit
       },
       %{
         type: :distribution,
@@ -66,7 +66,7 @@ defmodule AshA2A.Telemetry.Metrics do
       },
       %{
         type: :counter,
-        name: "ash_a2a.authority.decision.system_time",
+        name: "ash_a2a.authority.decision.count",
         event: [:ash_a2a, :authority, :decision],
         measurement: :system_time,
         tags: [:outcome],
@@ -74,6 +74,14 @@ defmodule AshA2A.Telemetry.Metrics do
       },
       %{
         type: :counter,
+        name: "ash_a2a.ocel.delivered.count",
+        event: [:ash_a2a, :ocel, :delivered],
+        measurement: :duration,
+        tags: [],
+        unit: :unit
+      },
+      %{
+        type: :summary,
         name: "ash_a2a.ocel.delivered.duration",
         event: [:ash_a2a, :ocel, :delivered],
         measurement: :duration,
@@ -82,6 +90,14 @@ defmodule AshA2A.Telemetry.Metrics do
       },
       %{
         type: :counter,
+        name: "ash_a2a.ocel.failed.count",
+        event: [:ash_a2a, :ocel, :failed],
+        measurement: :duration,
+        tags: [:reason],
+        unit: :unit
+      },
+      %{
+        type: :summary,
         name: "ash_a2a.ocel.failed.duration",
         event: [:ash_a2a, :ocel, :failed],
         measurement: :duration,
@@ -182,7 +198,7 @@ defmodule AshA2A.Telemetry.Metrics do
         event: [:ash_a2a, :transport, :request, :stop],
         measurement: :duration,
         tags: [:binding],
-        unit: {:native, :millisecond}
+        unit: :unit
       },
       %{
         type: :summary,

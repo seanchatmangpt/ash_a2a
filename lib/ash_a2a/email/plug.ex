@@ -80,7 +80,8 @@ if Code.ensure_loaded?(Plug) do
     def init(opts), do: opts
 
     @impl Plug
-    def call(%Plug.Conn{method: "POST", path_info: @path} = conn, opts), do: ingest(conn, opts)
+    def call(%Plug.Conn{method: "POST", path_info: @path} = conn, opts),
+      do: guarded_ingest(conn, opts)
 
     def call(%Plug.Conn{path_info: @path} = conn, _opts) do
       conn
@@ -92,6 +93,22 @@ if Code.ensure_loaded?(Plug) do
 
     # -- pipeline ---------------------------------------------------------------
 
+    # Malformed input or a dead ledger must never raise out of the plug: typed refusals only.
+    # (Refusal atoms: `malformed_request` 400, `ledger_unavailable` 503.)
+    defp guarded_ingest(conn, opts) do
+      ingest(conn, opts)
+    rescue
+      e ->
+        Logger.warning(
+          "email ingest malformed: " <> inspect(AshA2A.Transport.SafeError.redact(e))
+        )
+
+        send_json(conn, 400, %{"error" => "malformed_request"})
+    catch
+      :exit, _ -> send_json(conn, 503, %{"error" => "ledger_unavailable"})
+      _kind, _reason -> send_json(conn, 400, %{"error" => "malformed_request"})
+    end
+
     defp ingest(conn, opts) do
       with :ok <- require_config(opts),
            {:ok, body, conn} <- read_json(conn, opts),
@@ -99,19 +116,23 @@ if Code.ensure_loaded?(Plug) do
            :ok <- webhook_auth(conn, body, opts),
            {:ok, inbound} <- stage(400, Inbound.parse(body)),
            :ok <- signed_content_bound(body, inbound),
+           inbound = ensure_dedupe_key(inbound),
            :ok <- reply_cap(inbound, opts),
            {:ok, principal} <- stage(401, Inbound.verify_sender(inbound, policy(opts))),
            :ok <- rate_limit(inbound, opts),
            {:ok, brief, digests} <- find_brief(inbound, opts),
            :ok <- bind_approver(brief, principal),
            {:ok, entries, approved} <- intent(inbound, brief),
-           :ok <- verify_tokens(brief, approved, body, opts),
+           {:ok, body} <- verify_tokens_with_refresh(brief, approved, body, opts),
            :ok <- stale_with(check_fresh(approved, digests), inbound, conn),
            :ok <- consume(inbound, approved, body, opts) do
         run(conn, inbound, principal, entries, approved, opts)
       else
-        {:replay, cached} ->
-          send_json(conn, 200, Map.merge(cached || %{"results" => []}, %{"replayed" => true}))
+        {:replay, nil, _inbound} ->
+          send_json(conn, 409, %{"error" => "result_unrecorded", "results" => []})
+
+        {:replay, %{} = cached, inbound} ->
+          replay(conn, inbound, cached, opts)
 
         {:stale, inbound, conn} ->
           send_reply(opts, inbound, "Reconfirm required", reconfirm_text())
@@ -137,6 +158,7 @@ if Code.ensure_loaded?(Plug) do
     @max_reply 16_384
     @max_depth 8
     @max_nodes 2_000
+    @reply_flag "reply_sent"
 
     defp require_config(opts) do
       cond do
@@ -298,8 +320,65 @@ if Code.ensure_loaded?(Plug) do
       numbers = Enum.map(actions, & &1.n)
 
       case ReplyIntent.parse(Inbound.reply_text(inbound), numbers) do
-        {:ok, entries} -> {:ok, entries, ReplyIntent.resolve(entries, actions)}
-        {:error, reason} -> {:halt, 422, reason}
+        {:ok, entries} ->
+          # A resend or a repeated line must not dispatch one action twice: first mention wins.
+          entries = Enum.uniq_by(entries, & &1.n)
+          {:ok, entries, ReplyIntent.resolve(entries, actions) |> Enum.uniq_by(& &1.n)}
+
+        {:error, reason} ->
+          {:halt, 422, reason}
+      end
+    end
+
+    # A missing Message-ID is NOT papered over: the ledger refuses the replay (409, pinned by
+    # EmailReplayRateLimitTest), so no fallback key is minted.
+    defp ensure_dedupe_key(%Inbound{} = inbound), do: inbound
+
+    # One bounded refresh+retry on an expired reply token. `:token_refresh` is
+    # `(brief, approved_actions -> {:ok, %{n => token}} | {:error, reason})`. Absent, the
+    # original 403 `reply_token_expired` stands. Refresh failure or a still-failing retry
+    # is a typed 403 (`token_refresh_failed` / `reply_token_expired`); never a second refresh.
+    # New refusal atoms: `token_refresh_failed`, `token_refresh_invalid`.
+    defp verify_tokens_with_refresh(brief, approved, body, opts) do
+      case verify_tokens(brief, approved, body, opts) do
+        :ok ->
+          {:ok, body}
+
+        {:halt, 403, :reply_token_expired} = expired ->
+          case Keyword.get(opts, :token_refresh) do
+            fun when is_function(fun, 2) -> refresh_and_retry(fun, brief, approved, body, opts)
+            _ -> expired
+          end
+
+        other ->
+          other
+      end
+    end
+
+    defp refresh_and_retry(fun, brief, approved, body, opts) do
+      refreshed =
+        try do
+          fun.(brief, approved)
+        rescue
+          _ -> {:error, :token_refresh_raised}
+        catch
+          _kind, _reason -> {:error, :token_refresh_raised}
+        end
+
+      case refreshed do
+        {:ok, %{} = tokens} ->
+          body = body |> Map.delete(:reply_tokens) |> Map.put("reply_tokens", tokens)
+
+          case verify_tokens(brief, approved, body, opts) do
+            :ok -> {:ok, body}
+            other -> other
+          end
+
+        {:ok, _} ->
+          {:halt, 403, :token_refresh_invalid}
+
+        _ ->
+          {:halt, 403, :token_refresh_failed}
       end
     end
 
@@ -354,6 +433,7 @@ if Code.ensure_loaded?(Plug) do
 
         ledger ->
           tokens = body["reply_tokens"] || body[:reply_tokens] || %{}
+          tokens = if is_map(tokens), do: tokens, else: %{}
 
           pairs =
             Enum.map(approved, fn %{n: n} ->
@@ -371,7 +451,7 @@ if Code.ensure_loaded?(Plug) do
                  inbound.message_id
                ) do
             :ok -> :ok
-            {:replay, cached} -> {:replay, cached}
+            {:replay, cached} -> {:replay, cached, inbound}
             {:error, :already_consumed} -> {:halt, 409, :already_consumed}
             {:error, reason} -> {:halt, 503, reason}
           end
@@ -398,20 +478,85 @@ if Code.ensure_loaded?(Plug) do
           end
         end
 
-      send_reply(opts, inbound, "Re: #{inbound.subject}", summary(results))
       body = %{"results" => Enum.map(results, &serialize/1)}
 
-      if ledger = Keyword.get(opts, :token_ledger),
-        do:
-          AshA2A.Email.TokenLedger.record_result(
-            ledger,
-            brief_id(inbound),
-            inbound.message_id,
-            body
-          )
-
-      send_json(conn, 200, body)
+      # Record first (reply_sent: false) so a replay after a failed reply send still returns
+      # the cached body and can retry the receipt email.
+      with :ok <- record(opts, inbound, Map.put(body, @reply_flag, false)),
+           :ok <-
+             reply_result(send_reply(opts, inbound, "Re: #{inbound.subject}", summary(results))),
+           :ok <- record(opts, inbound, Map.put(body, @reply_flag, true)) do
+        send_json(conn, 200, body)
+      else
+        {:halt, status, reason} -> send_json(conn, status, %{"error" => to_string_safe(reason)})
+      end
     end
+
+    # Replay of a recorded result: no re-dispatch. If the receipt email was not confirmed
+    # sent, attempt it again and mark the record once it succeeds.
+    defp replay(conn, inbound, cached, opts) do
+      public = Map.delete(cached, @reply_flag)
+
+      if Map.get(cached, @reply_flag) == false do
+        with :ok <-
+               reply_result(
+                 send_reply(opts, inbound, "Re: #{inbound.subject}", cached_summary(public))
+               ),
+             :ok <- record(opts, inbound, Map.put(public, @reply_flag, true)) do
+          send_json(conn, 200, Map.put(public, "replayed", true))
+        else
+          {:halt, status, reason} -> send_json(conn, status, %{"error" => to_string_safe(reason)})
+        end
+      else
+        send_json(conn, 200, Map.put(public, "replayed", true))
+      end
+    end
+
+    defp cached_summary(%{"results" => results}) when is_list(results) do
+      lines =
+        for r <- results, is_map(r) do
+          "#{r["action"]}: #{r["standing"]}" <>
+            if(r["reason"], do: " (#{r["reason"]})", else: "")
+        end
+
+      Enum.join(["Receipt summary:" | lines], "\n")
+    end
+
+    defp cached_summary(_), do: "Receipt summary:"
+
+    defp record(opts, inbound, body) do
+      case Keyword.get(opts, :token_ledger) do
+        nil ->
+          :ok
+
+        ledger ->
+          case AshA2A.Email.TokenLedger.record_result(
+                 ledger,
+                 brief_id(inbound),
+                 inbound.message_id,
+                 body
+               ) do
+            {:error, reason} ->
+              Logger.warning("email result record failed: " <> inspect(redact_reason(reason)))
+              {:halt, 503, :result_record_unavailable}
+
+            _ ->
+              :ok
+          end
+      end
+    end
+
+    defp reply_result({:error, reason}) do
+      Logger.warning("email reply send failed: " <> inspect(redact_reason(reason)))
+      {:halt, 502, :reply_send_failed}
+    end
+
+    defp reply_result(_), do: :ok
+
+    # Log only a closed code, never detail that may carry addresses or message content.
+    defp redact_reason(reason) when is_atom(reason), do: reason
+    defp redact_reason({code, _detail}) when is_atom(code), do: code
+    defp redact_reason(_), do: :redacted
 
     defp dispatch_one(n, action, principal, opts) do
       dispatch = Keyword.get(opts, :dispatch) || (&default_dispatch(opts, &1, &2))
@@ -424,11 +569,18 @@ if Code.ensure_loaded?(Plug) do
         end
       rescue
         e ->
-          Logger.error("email dispatch raised: " <> Exception.message(e))
+          Logger.error(
+            "email dispatch raised: " <>
+              inspect(AshA2A.Transport.SafeError.redact(e))
+          )
+
           %{action: n, standing: :refused, reason: :dispatch_exception}
       catch
         kind, reason ->
-          Logger.error("email dispatch #{kind}: " <> inspect(reason))
+          Logger.error(
+            "email dispatch #{kind}: " <> inspect(AshA2A.Transport.SafeError.redact(reason))
+          )
+
           %{action: n, standing: :refused, reason: :dispatch_exception}
       end
     end
@@ -477,8 +629,17 @@ if Code.ensure_loaded?(Plug) do
 
     defp send_reply(opts, %Inbound{from: from}, subject, text) do
       case Keyword.get(opts, :reply_sender) do
-        fun when is_function(fun, 3) -> fun.(safe_header(from), safe_header(subject), text)
-        _ -> :ok
+        fun when is_function(fun, 3) ->
+          try do
+            fun.(safe_header(from), safe_header(subject), text)
+          rescue
+            _ -> {:error, :reply_sender_raised}
+          catch
+            _kind, _reason -> {:error, :reply_sender_raised}
+          end
+
+        _ ->
+          :ok
       end
     end
 

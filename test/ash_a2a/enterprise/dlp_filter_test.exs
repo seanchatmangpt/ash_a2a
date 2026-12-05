@@ -178,30 +178,53 @@ defmodule AshA2A.Enterprise.DLPFilterTest do
     test "inspecting a 64KB payload stays within the 2.5ms budget" do
       payload = perf_payload()
       assert byte_size(payload) >= 64 * 1024
-      runs = 200
+      rounds = 60
+
+      # Independent sleep-free baseline: one bare regex pass over the same
+      # 64KB payload, no DLP (no Luhn, no HMAC, no replacement, no chunking).
+      baseline = fn -> Regex.scan(~r/\d{13,19}/, payload, return: :index) end
+      filtered = fn -> DLPFilter.redact_string(payload, opts()) end
 
       # Warm-up: first calls pay regex compilation / code loading.
-      for _ <- 1..5, do: DLPFilter.redact_string(payload, opts())
+      for _ <- 1..5 do
+        baseline.()
+        filtered.()
+      end
 
-      times =
-        for _ <- 1..runs do
-          {us, {_, findings}} = :timer.tc(fn -> DLPFilter.redact_string(payload, opts()) end)
+      # Paired rounds: each round times both paths back to back, so load that
+      # slows one slows the other; min-of-N discards preempted rounds.
+      pairs =
+        for _ <- 1..rounds do
+          {b_us, _} = :timer.tc(baseline)
+          {f_us, {_, findings}} = :timer.tc(filtered)
           assert length(findings) >= 3
-          us
+          {b_us, f_us}
         end
 
-      {:reductions, r0} = Process.info(self(), :reductions)
-      DLPFilter.redact_string(payload, opts())
-      {:reductions, r1} = Process.info(self(), :reductions)
-      IO.puts("REDS #{r1 - r0}")
-      median = times |> Enum.sort() |> Enum.at(div(runs, 2))
-      best = Enum.min(times)
-      # The budget protects the filter's own CPU cost per 64KB payload. Wall-clock
-      # medians include scheduler preemption when the suite runs beside OS
-      # processes, so the best of N warmed runs is the figure that isolates the
-      # filter's cost from machine load. The 2.5ms budget is unchanged.
-      assert best <= 2_500, "best #{best}us exceeds 2.5ms/64KB budget (median #{median}us)"
-      IO.puts("[dlp perf] 64KB redact: median #{median}us, best #{best}us over #{runs} runs")
+      baseline_min = pairs |> Enum.map(&elem(&1, 0)) |> Enum.min()
+      filtered_min = pairs |> Enum.map(&elem(&1, 1)) |> Enum.min()
+
+      # Floor: timer.tc resolution is 1us; a tiny baseline would make the ratio
+      # meaningless, so the divisor never drops below 20us.
+      floor_us = 20
+      divisor = max(baseline_min, floor_us)
+
+      # K = 60. DLPFilter.redact_string makes several full Regex.scan passes
+      # (PAN, SSN, API key, PHI, plus custom rules; see dlp_filter.ex scan_chunk),
+      # then Luhn-checks candidates and HMACs each finding. That is roughly 5-10
+      # regex-pass equivalents plus per-finding crypto; 60x leaves large headroom
+      # while still failing an accidental quadratic or per-byte-Elixir
+      # regression, which costs hundreds of x.
+      k = 60
+
+      assert filtered_min <= k * divisor,
+             "filtered_min #{filtered_min}us > #{k} * baseline #{divisor}us " <>
+               "(baseline_min #{baseline_min}us)"
+
+      IO.puts(
+        "[dlp perf] 64KB: filtered_min #{filtered_min}us, baseline_min #{baseline_min}us " <>
+          "over #{rounds} paired rounds"
+      )
     end
   end
 

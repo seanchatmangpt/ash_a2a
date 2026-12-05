@@ -59,12 +59,21 @@ defmodule AshA2A.Session.Projection do
   """
   @spec project(pid() | term(), GenServer.server()) :: {:ok, result()} | {:error, term()}
   def project(session, host) do
-    pid = if is_pid(session), do: session, else: GenServer.whereis(AshA2A.Session.Statem.via(session))
+    pid =
+      if is_pid(session), do: session, else: GenServer.whereis(AshA2A.Session.Statem.via(session))
 
-    case pid && :sys.get_state(pid) do
+    case pid && fetch_state(pid) do
       {:projecting, data} -> project_graph(host, to_ntriples(:projecting, data))
       {state, _data} -> {:error, {:not_projecting, state}}
       nil -> {:error, :no_such_session}
     end
+  end
+
+  defp fetch_state(pid) do
+    :sys.get_state(pid)
+  catch
+    :exit, {:noproc, _} -> nil
+    :exit, {:normal, _} -> nil
+    :exit, {:shutdown, _} -> nil
   end
 end

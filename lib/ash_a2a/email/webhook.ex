@@ -52,7 +52,7 @@ defmodule AshA2A.Email.Webhook do
          :ok <- ses_topic(msg, opts[:topic_arn]) do
       case opts[:signature_verifier] do
         fun when is_function(fun, 1) ->
-          if fun.(msg) == true, do: :ok, else: {:error, :bad_signature}
+          if run_verifier(fun, msg) == true, do: :ok, else: {:error, :bad_signature}
 
         _ ->
           if opts[:structure_only] == true, do: :ok, else: {:error, :signature_unverified}
@@ -79,6 +79,15 @@ defmodule AshA2A.Email.Webhook do
   end
 
   def secure_equal?(_, _), do: false
+
+  # A crashing verifier on attacker-shaped input is a refusal, never a raise.
+  defp run_verifier(fun, msg) do
+    fun.(msg)
+  rescue
+    _ -> false
+  catch
+    _, _ -> false
+  end
 
   defp configured(v) when is_binary(v) and byte_size(v) >= 16, do: {:ok, v}
   defp configured(_), do: {:error, :not_configured}

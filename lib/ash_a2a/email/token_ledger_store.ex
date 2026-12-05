@@ -78,6 +78,7 @@ defmodule AshA2A.Email.TokenLedgerStore do
      %{
        store: Keyword.fetch!(opts, :store),
        hits: %{},
+       calls: 0,
        now: Keyword.get(opts, :now, fn -> System.monotonic_time(:millisecond) end)
      }}
   end
@@ -91,19 +92,54 @@ defmodule AshA2A.Email.TokenLedgerStore do
     case EKV.put(st.store, result_key(brief_id, mid), body) do
       {:ok, _} -> {:reply, :ok, st}
       :ok -> {:reply, :ok, st}
-      _ -> {:reply, :ok, st}
+      _ -> {:reply, {:error, :ledger_unavailable}, st}
     end
   end
 
   def handle_call({:rate, sender, max, window_ms}, _from, st) do
     now = st.now.()
-    recent = st.hits |> Map.get(sender, []) |> Enum.filter(&(now - &1 < window_ms))
+    st = prune_hits(st, now)
+    entry = Map.get(st.hits, sender, %{ts: [], exp: 0, last: now})
+    recent = Enum.filter(entry.ts, &(now - &1 < window_ms))
+    exp = Kernel.max(entry.exp, now + window_ms)
 
     if length(recent) >= max do
-      {:reply, {:error, :rate_limited}, %{st | hits: Map.put(st.hits, sender, recent)}}
+      {:reply, {:error, :rate_limited},
+       %{st | hits: Map.put(st.hits, sender, %{entry | ts: recent, exp: exp})}}
     else
-      {:reply, :ok, %{st | hits: Map.put(st.hits, sender, [now | recent])}}
+      {:reply, :ok,
+       %{st | hits: Map.put(st.hits, sender, %{ts: [now | recent], exp: exp, last: now})}}
     end
+  end
+
+  # Sender is attacker-controlled. Each sender carries its own expiry (the largest
+  # now + window_ms seen for it), so pruning is correct whatever window each caller used.
+  # Pruning runs only while the table exceeds the cap, at most once per @prune_every
+  # calls (or immediately past 2x the cap, a hard bound); if live senders still exceed
+  # the cap, the least recently hit are evicted down to it.
+  @max_tracked_senders 10_000
+  @prune_every 256
+  defp prune_hits(%{hits: hits} = st, now) when map_size(hits) > @max_tracked_senders do
+    calls = Map.get(st, :calls, 0)
+
+    if calls == 0 or calls >= @prune_every or map_size(hits) > 2 * @max_tracked_senders do
+      evicted = hits |> Map.reject(fn {_s, e} -> e.exp <= now end) |> evict_oldest()
+      next_calls = if map_size(evicted) < @max_tracked_senders, do: 0, else: 1
+      %{st | hits: evicted, calls: next_calls}
+    else
+      %{st | calls: calls + 1}
+    end
+  end
+
+  defp prune_hits(st, _now), do: st
+
+  defp evict_oldest(hits) when map_size(hits) <= @max_tracked_senders, do: hits
+
+  defp evict_oldest(hits) do
+    hits
+    |> Enum.sort_by(fn {_s, e} -> e.last end, :desc)
+    |> Enum.take(@max_tracked_senders)
+    |> Map.new()
   end
 
   # -- reserve -------------------------------------------------------------------

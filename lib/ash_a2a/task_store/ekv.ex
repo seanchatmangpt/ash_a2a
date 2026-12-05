@@ -45,6 +45,15 @@ defmodule AshA2A.TaskStore.Ekv do
   (`"ash_a2a.owner"`) is persisted so ownership checks still hold after a
   restart; a continuation rebinds auth from the current call.
 
+  ## Delete ordering
+
+  `delete/2` removes the task first (CAS, bounded retries) and cascades its push
+  configs only after the task is deleted or confirmed absent. A delete that
+  exhausts its retries raises and leaves the surviving task's configs intact; a
+  retry after a mid-cascade failure finds the task absent and finishes the
+  cascade (idempotent). `set_push_config/2` re-reads the task after writing and
+  removes the config it just wrote if the task is gone (best effort).
+
   ## Scope
 
   This store provides durable task *state*. It does not make in-flight
@@ -67,6 +76,7 @@ defmodule AshA2A.TaskStore.Ekv do
   @prefix "a2a_task/"
   @push_prefix "a2a_push/"
   @not_persisted ["a2a.auth", :stream]
+  @max_cas_attempts 5
 
   @doc """
   Child spec for the `EKV` instance backing this store.
@@ -106,27 +116,88 @@ defmodule AshA2A.TaskStore.Ekv do
 
   @impl AshA2A.Protocol.TaskStore
   def put(name, %AshA2A.Protocol.Task{id: task_id} = task) when is_binary(task_id) do
+    do_put(name, key(task_id), task, @max_cas_attempts)
+  end
+
+  defp do_put(_name, _key, %AshA2A.Protocol.Task{id: task_id}, 0) do
+    raise WriteError, operation: :put, task_id: task_id, reason: :conflict
+  end
+
+  defp do_put(name, key, %AshA2A.Protocol.Task{id: _task_id} = task, attempts) do
     # Stale write: a lower generation never overwrites a higher stored one
-    # (no-op, `:ok`).
-    case EKV.get(name, key(task_id)) do
-      %AshA2A.Protocol.Task{generation: stored}
+    # (no-op, `:ok`). Uses EKV.lookup/2 + if_vsn: CAS so concurrent writers
+    # cannot interleave between the generation check and the write.
+    case EKV.lookup(name, key) do
+      {%AshA2A.Protocol.Task{generation: stored}, _vsn}
       when is_integer(stored) and is_integer(task.generation) and task.generation < stored ->
         :ok
 
-      _ ->
-        case EKV.put(name, key(task_id), at_rest(task)) do
-          :ok -> :ok
-          other -> raise WriteError, operation: :put, task_id: task_id, reason: other
-        end
+      {_existing, vsn} ->
+        put_cas(name, key, task, vsn, attempts)
+
+      nil ->
+        put_cas(name, key, task, nil, attempts)
+    end
+  end
+
+  defp put_cas(name, key, %AshA2A.Protocol.Task{id: task_id} = task, vsn, attempts) do
+    case EKV.put(name, key, at_rest(task), if_vsn: vsn) do
+      :ok -> :ok
+      {:ok, _new_vsn} -> :ok
+      {:error, :conflict} -> do_put(name, key, task, attempts - 1)
+      other -> raise WriteError, operation: :put, task_id: task_id, reason: other
     end
   end
 
   @impl AshA2A.Protocol.TaskStore
   def delete(name, task_id) when is_binary(task_id) do
-    case EKV.delete(name, key(task_id)) do
-      :ok -> :ok
-      other -> raise WriteError, operation: :delete, task_id: task_id, reason: other
+    # The task goes FIRST (CAS with retries). If that exhausts retries it
+    # raises and the surviving task keeps its configs. Only once the task is
+    # deleted or confirmed absent do the push configs cascade, so a retry after
+    # a mid-cascade failure takes the absent branch and finishes the cascade.
+    :ok = delete_task(name, key(task_id), task_id, @max_cas_attempts)
+    drop_push_configs(name, task_id)
+    :ok
+  end
+
+  defp delete_task(_name, _key, task_id, 0) do
+    raise WriteError, operation: :delete, task_id: task_id, reason: :conflict
+  end
+
+  defp delete_task(name, key, task_id, attempts) do
+    case EKV.lookup(name, key) do
+      {_value, vsn} ->
+        # Writes are CAS-managed (`if_vsn:`), so delete in CAS mode against the version read.
+        # A conflict means the task survived a concurrent write: re-read and retry,
+        # never report `:ok` for a task that is still stored.
+        case EKV.delete(name, key, if_vsn: vsn) do
+          :ok -> :ok
+          {:ok, _} -> :ok
+          {:error, :conflict} -> delete_task(name, key, task_id, attempts - 1)
+          other -> raise WriteError, operation: :delete, task_id: task_id, reason: other
+        end
+
+      _absent ->
+        :ok
     end
+  end
+
+  # Prefix scan alone is ambiguous when ids contain "/" (task "a" cfg "b/c" and
+  # task "a/b" cfg "c" share the key "a/b/c"), so only entries whose stored
+  # value belongs to this task are deleted.
+  defp drop_push_configs(name, task_id) do
+    name
+    |> EKV.scan(@push_prefix <> task_id <> "/")
+    |> Enum.filter(fn {_k, value, _vsn} ->
+      match?(%AshA2A.Protocol.PushNotificationConfig{task_id: ^task_id}, value)
+    end)
+    |> Enum.each(fn {k, _value, _vsn} ->
+      case EKV.delete(name, k) do
+        :ok -> :ok
+        {:ok, _} -> :ok
+        other -> raise WriteError, operation: :delete, task_id: task_id, reason: other
+      end
+    end)
   end
 
   @impl AshA2A.Protocol.TaskStore
@@ -145,12 +216,37 @@ defmodule AshA2A.TaskStore.Ekv do
 
   @impl AshA2A.Protocol.TaskStore
   def set_push_config(name, %AshA2A.Protocol.PushNotificationConfig{} = config) do
-    case EKV.put(name, push_key(config.task_id, config.id), config) do
+    pkey = push_key(config.task_id, config.id)
+
+    case EKV.put(name, pkey, config) do
       :ok ->
+        # A concurrent delete may have removed the task between the caller's
+        # check and this write; re-read and drop the just-written config so
+        # orphans do not accumulate (best effort).
+        #
+        # The `{:ok, config}` return for an absent task is pinned by
+        # test/ash_a2a_taskstore_audit2_test.exs ("leaves no orphan config") and
+        # the callers match `{:ok, _}`; the callback allows `{:error, term()}`
+        # but the established contract is ok-without-orphan, so it is kept. A
+        # failed cleanup delete is NOT ignored: it raises `WriteError`, like
+        # every other write failure of this store.
+        case EKV.lookup(name, key(config.task_id)) do
+          nil -> drop_orphan_config(name, pkey, config.task_id)
+          _present -> :ok
+        end
+
         {:ok, config}
 
       other ->
         raise WriteError, operation: :set_push_config, task_id: config.task_id, reason: other
+    end
+  end
+
+  defp drop_orphan_config(name, pkey, task_id) do
+    case EKV.delete(name, pkey) do
+      :ok -> :ok
+      {:ok, _} -> :ok
+      other -> raise WriteError, operation: :set_push_config, task_id: task_id, reason: other
     end
   end
 

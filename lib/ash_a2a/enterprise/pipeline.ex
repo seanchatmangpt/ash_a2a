@@ -201,6 +201,9 @@ defmodule AshA2A.Enterprise.Pipeline do
   defp budget_cfg({mod, opts}) when is_atom(mod) and is_list(opts), do: {mod, opts}
   defp budget_cfg(other), do: bad_stage!(:budget, other)
 
+  # NOTE: the default inner plug is built from the remaining `opts`. Callers
+  # must pass `:authorize_task` in `opts` (e.g. `authorize_task: :allow_all`);
+  # when omitted the seam resolves to `:deny` and task operations are denied.
   defp inner_cfg(opts) do
     case Keyword.get(opts, :inner) do
       nil ->

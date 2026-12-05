@@ -31,6 +31,7 @@ defmodule AshA2A.Email.Dkim do
 
   @skew 300
   @min_bits 1024
+  @max_signatures 5
 
   @doc "Verify `raw` (binary message). `:ok` when at least one DKIM-Signature verifies."
   @spec verify(binary(), keyword()) :: :ok | {:error, atom()}
@@ -48,7 +49,10 @@ defmodule AshA2A.Email.Dkim do
         {:error, :no_signature}
 
       sigs ->
-        Enum.reduce_while(sigs, {:error, :no_signature}, fn sig, _acc ->
+        # Bounded: each signature costs a DNS lookup plus an RSA verify, so an attacker
+        # stuffing signatures must not multiply work.
+        Enum.reduce_while(Enum.take(sigs, @max_signatures), {:error, :no_signature}, fn sig,
+                                                                                        _acc ->
           case verify_one(sig, headers, body, resolver, opts) do
             :ok -> {:halt, :ok}
             {:error, _} = err -> {:cont, err}

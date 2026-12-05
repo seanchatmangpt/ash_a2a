@@ -342,7 +342,8 @@ defmodule AshA2A.Enterprise.SupervisorCourtTest do
       assert DrainManager.tracked(dm_name) == {:ok, ["court-task"]}
 
       # Phase 2: the tracked task concludes -> drain completes; the manager
-      # is restart: :temporary, so the supervisor does not restart it
+      # is restart: :transient (audit change from :temporary), so a normal
+      # :shutdown exit is not restarted but its child spec stays registered
       send(task.pid, :conclude)
       Task.await(task)
 
@@ -355,7 +356,12 @@ defmodule AshA2A.Enterprise.SupervisorCourtTest do
       # the task supervisor sibling is unaffected
       assert Process.whereis(ts_name)
 
-      assert length(OTPSup.which_children(sup)) == 1
+      # :transient keeps the stopped child's spec (pid :undefined); the
+      # task supervisor sibling is the only live child
+      live =
+        for {_id, pid, _type, _mods} <- OTPSup.which_children(sup), is_pid(pid), do: pid
+
+      assert length(live) == 1
     after
       stop_sup(sup)
     end

@@ -200,9 +200,15 @@ defmodule AshA2A.Email.ReplyIntent do
 
   defp expand_item({:int, n}, nums), do: if(n in nums, do: {:ok, [n]}, else: :error)
 
+  # Bound the span before materialising: an attacker-chosen "1-999999999999" must not
+  # allocate a list; a valid range can never be wider than the brief's action set.
   defp expand_item({:range, a, b}, nums) when a <= b do
-    ns = Enum.to_list(a..b)
-    if Enum.all?(ns, &(&1 in nums)), do: {:ok, ns}, else: :error
+    if b - a + 1 <= length(nums) do
+      ns = Enum.to_list(a..b)
+      if Enum.all?(ns, &(&1 in nums)), do: {:ok, ns}, else: :error
+    else
+      :error
+    end
   end
 
   defp expand_item({:range, _, _}, _), do: :error

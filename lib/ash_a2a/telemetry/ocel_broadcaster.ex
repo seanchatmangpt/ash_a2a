@@ -163,8 +163,8 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
   counted, emitted as `[:ash_a2a, :ocel_broadcaster, :flush_failed]`, and
   the events are re-buffered for the next flush.
   """
-  @spec flush(atom()) :: :ok
-  def flush(name \\ __MODULE__), do: GenServer.call(name, :flush)
+  @spec flush(atom(), timeout()) :: :ok
+  def flush(name \\ __MODULE__, timeout \\ 30_000), do: GenServer.call(name, :flush, timeout)
 
   # -- telemetry handler (runs in the EMITTING process) -------------------------
 
@@ -200,7 +200,11 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
       drops: 0,
       unconvertible: 0,
       # per-sink retry buffers, keyed by sink index: oldest-first event lists
-      retry: %{}
+      retry: %{},
+      # per-sink in-flight async flush tasks: %{idx => %{ref: reference(), platform: atom(), batch: list()}}
+      in_flight: %{},
+      # callers awaiting synchronous flush/1 completion
+      flush_waiters: []
     }
 
     :ok = attach!(name)
@@ -223,9 +227,15 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
 
   def handle_call(:flush, _from, %{sinks: []} = state), do: {:reply, :ok, state}
 
-  def handle_call(:flush, _from, state) do
+  def handle_call(:flush, from, state) do
     {events, state} = drain(state)
-    {:reply, :ok, deliver(events, state)}
+    state = deliver(events, state)
+
+    if map_size(state.in_flight) == 0 do
+      {:reply, :ok, state}
+    else
+      {:noreply, %{state | flush_waiters: [from | state.flush_waiters]}}
+    end
   end
 
   @impl GenServer
@@ -250,6 +260,40 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
   def handle_info(:flush, state) do
     {events, state} = drain(state)
     {:noreply, state |> deliver(events) |> schedule()}
+  end
+
+  def handle_info({:siem_flush_result, idx, platform, batch, result}, state) do
+    case Map.pop(state.in_flight, idx) do
+      {%{ref: ref}, in_flight} ->
+        Process.demonitor(ref, [:flush])
+        state = %{state | in_flight: in_flight}
+        state = handle_delivery_result(result, platform, idx, batch, state)
+        {:noreply, maybe_reply_waiters(state)}
+
+      {nil, _in_flight} ->
+        {:noreply, state}
+    end
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
+    case Enum.find(state.in_flight, fn {_idx, entry} -> entry.ref == ref end) do
+      {idx, %{platform: platform, batch: batch}} ->
+        state = %{state | in_flight: Map.delete(state.in_flight, idx)}
+
+        state =
+          handle_delivery_result(
+            {:error, {:siem_task_down, platform, reason}},
+            platform,
+            idx,
+            batch,
+            state
+          )
+
+        {:noreply, maybe_reply_waiters(state)}
+
+      nil ->
+        {:noreply, state}
+    end
   end
 
   def handle_info(_other, state), do: {:noreply, state}
@@ -290,7 +334,15 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
   end
 
   defp pending_total(state) do
-    state.size + (state.retry |> Map.values() |> Enum.map(&length/1) |> Enum.sum())
+    in_flight_count =
+      state.in_flight
+      |> Map.values()
+      |> Enum.map(&length(&1.batch))
+      |> Enum.sum()
+
+    state.size +
+      in_flight_count +
+      (state.retry |> Map.values() |> Enum.map(&length/1) |> Enum.sum())
   end
 
   defp normalise_max_buffer(n) when is_integer(n), do: max(1, n)
@@ -307,30 +359,103 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
       # Each sink owns its retry buffer: it re-sends only what IT failed.
       batch = Map.get(state.retry, idx, []) ++ events
 
-      if batch == [] do
-        state
-      else
-        config = Keyword.merge(sink_config, state.siem_opts)
-        deliver_to_sink(platform, config, idx, batch, state)
+      cond do
+        batch == [] ->
+          state
+
+        Map.has_key?(state.in_flight, idx) ->
+          # A flush for this sink is already in flight; keep newly drained
+          # events in its bounded retry buffer until the in-flight task finishes.
+          retain(batch, idx, state)
+
+        true ->
+          config = Keyword.merge(sink_config, state.siem_opts)
+          start_sink_delivery(platform, config, idx, batch, state)
       end
     end)
   end
 
-  defp deliver_to_sink(platform, config, idx, batch, state) do
-    case AshA2A.Telemetry.SIEM.deliver(platform, batch, config) do
-      {:ok, _report} ->
-        %{state | retry: Map.delete(state.retry, idx)}
+  defp start_sink_delivery(platform, config, idx, batch, state) do
+    broadcaster = self()
+    state = %{state | retry: Map.delete(state.retry, idx)}
 
-      {:error, _typed} = failure ->
-        Logger.warning(
-          "AshA2A.Telemetry.OcelBroadcaster: SIEM flush to #{inspect(platform)} failed " <>
-            "(#{inspect(failure)}); #{length(batch)} event(s) kept in that sink's retry buffer, drop-oldest bounded"
-        )
+    ref =
+      case spawn_delivery_task(fn ->
+             result =
+               try do
+                 AshA2A.Telemetry.SIEM.deliver(platform, batch, config)
+               rescue
+                 error -> {:error, {:siem_delivery_raised, platform, error}}
+               catch
+                 kind, reason -> {:error, {:siem_delivery_exit, platform, {kind, reason}}}
+               end
 
-        emit_flush_failed(failure, state)
-        retain(batch, idx, state)
-    end
+             send(broadcaster, {:siem_flush_result, idx, platform, batch, result})
+           end) do
+        {:ok, ref} ->
+          ref
+
+        :error ->
+          # No supervised task available: never spawn unsupervised. Report a
+          # typed failure to ourselves so the batch re-enters the retry buffer.
+          ref = make_ref()
+
+          send(
+            broadcaster,
+            {:siem_flush_result, idx, platform, batch,
+             {:error, {:siem_task_supervisor_unavailable, platform}}}
+          )
+
+          ref
+      end
+
+    %{
+      state
+      | in_flight: Map.put(state.in_flight, idx, %{ref: ref, platform: platform, batch: batch})
+    }
   end
+
+  defp spawn_delivery_task(fun) do
+    sup = Application.get_env(:ash_a2a, :ocel_task_supervisor, AshA2A.Telemetry.TaskSupervisor)
+
+    case Process.whereis(sup) do
+      pid when is_pid(pid) ->
+        case Task.Supervisor.start_child(sup, fun) do
+          {:ok, task_pid} -> {:ok, Process.monitor(task_pid)}
+          _other -> :error
+        end
+
+      nil ->
+        :error
+    end
+  catch
+    # The supervisor can die between whereis/1 and start_child/2; that must
+    # surface as the typed unavailable path, never an exit in the GenServer.
+    :exit, _reason -> :error
+  end
+
+  defp handle_delivery_result({:ok, _report}, _platform, _idx, _batch, state) do
+    state
+  end
+
+  defp handle_delivery_result({:error, _typed} = failure, platform, idx, batch, state) do
+    Logger.warning(
+      "AshA2A.Telemetry.OcelBroadcaster: SIEM flush to #{inspect(platform)} failed " <>
+        "(#{inspect(failure)}); #{length(batch)} event(s) kept in that sink's retry buffer, drop-oldest bounded"
+    )
+
+    emit_flush_failed(failure, state)
+    pending = batch ++ Map.get(state.retry, idx, [])
+    retain(pending, idx, state)
+  end
+
+  defp maybe_reply_waiters(%{in_flight: in_flight, flush_waiters: waiters} = state)
+       when map_size(in_flight) == 0 and waiters != [] do
+    Enum.each(waiters, &GenServer.reply(&1, :ok))
+    %{state | flush_waiters: []}
+  end
+
+  defp maybe_reply_waiters(state), do: state
 
   defp emit_flush_failed(failure, %{name: name}) do
     :telemetry.execute([:ash_a2a, :ocel_broadcaster, :flush_failed], %{count: 1}, %{

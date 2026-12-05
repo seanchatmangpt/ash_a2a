@@ -80,6 +80,9 @@ defmodule AshA2A.Lane07TaskStoreHardeningTest do
     }
 
     cfg2 = %{cfg | id: "c2"}
+    # A push config is owned by a stored task (set_push_config drops configs for
+    # absent tasks; pinned by ash_a2a_taskstore_audit2_test.exs), so store t1 first.
+    :ok = Ekv.put(name, Task.new(id: "t1"))
     assert {:ok, ^cfg} = Ekv.set_push_config(name, cfg)
     assert {:ok, ^cfg2} = Ekv.set_push_config(name, cfg2)
     :ok = Ekv.delete_push_config(name, "t1", "c2")

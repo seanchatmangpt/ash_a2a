@@ -561,7 +561,11 @@ defmodule AshA2A.V1TelemetryConformanceTest do
         AshA2A.Protocol.Plug.Auth.init(schemes: schemes, verify: &__MODULE__.verify/3)
 
       plug_opts =
-        AshA2A.Protocol.Plug.init(agent: AuthProbeAgent, base_url: "http://localhost:4000/a2a")
+        AshA2A.Protocol.Plug.init(
+          agent: AuthProbeAgent,
+          base_url: "http://localhost:4000/a2a",
+          authorize_task: :allow_all
+        )
 
       message =
         %{

@@ -517,7 +517,12 @@ defmodule AshA2A.Enterprise.PipelineCourt do
       {_pdp_url, _client} = start_pdp!(table)
 
       opts = [
-        inner: {AshA2A.Protocol.Plug, agent: agent, base_url: "http://x/a2a"}
+        inner:
+          {AshA2A.Protocol.Plug,
+           agent: agent,
+           base_url: "http://x/a2a",
+           authorize_task: :allow_all,
+           allow_anonymous: true}
       ]
 
       %{url: url} = plain_server!(opts)
@@ -609,7 +614,12 @@ defmodule AshA2A.Enterprise.PipelineCourt do
 
       opts = [
         authzen: [client: client, principal: fn _conn -> @spiffe end],
-        inner: {AshA2A.Protocol.Plug, agent: agent, base_url: "http://x/a2a"}
+        inner:
+          {AshA2A.Protocol.Plug,
+           agent: agent,
+           base_url: "http://x/a2a",
+           authorize_task: :allow_all,
+           allow_anonymous: true}
       ]
 
       %{url: url} = plain_server!(opts)
@@ -670,7 +680,12 @@ defmodule AshA2A.Enterprise.PipelineCourt do
 
       opts = [
         authzen: [client: client, principal: fn _conn -> @spiffe end],
-        inner: {AshA2A.Protocol.Plug, agent: agent, base_url: "http://x/a2a"}
+        inner:
+          {AshA2A.Protocol.Plug,
+           agent: agent,
+           base_url: "http://x/a2a",
+           authorize_task: :allow_all,
+           allow_anonymous: true}
       ]
 
       %{url: url} = plain_server!(opts)
@@ -706,7 +721,12 @@ defmodule AshA2A.Enterprise.PipelineCourt do
 
       opts = [
         authzen: [client: client, principal: fn _conn -> @spiffe end],
-        inner: {AshA2A.Protocol.Plug, agent: agent, base_url: "http://x/a2a"}
+        inner:
+          {AshA2A.Protocol.Plug,
+           agent: agent,
+           base_url: "http://x/a2a",
+           authorize_task: :allow_all,
+           allow_anonymous: true}
       ]
 
       %{url: url} = plain_server!(opts)
@@ -774,7 +794,12 @@ defmodule AshA2A.Enterprise.PipelineCourt do
 
       opts = [
         residency: [node_region: "us-east-1"],
-        inner: {AshA2A.Protocol.Plug, agent: agent, base_url: "http://x/a2a"}
+        inner:
+          {AshA2A.Protocol.Plug,
+           agent: agent,
+           base_url: "http://x/a2a",
+           authorize_task: :allow_all,
+           allow_anonymous: true}
       ]
 
       %{url: url} = plain_server!(opts)
@@ -896,7 +921,12 @@ defmodule AshA2A.Enterprise.PipelineCourt do
 
       opts = [
         dlp: [key: @dlp_key, entropy_floor: 6.0],
-        inner: {AshA2A.Protocol.Plug, agent: agent, base_url: "http://x/a2a"}
+        inner:
+          {AshA2A.Protocol.Plug,
+           agent: agent,
+           base_url: "http://x/a2a",
+           authorize_task: :allow_all,
+           allow_anonymous: true}
       ]
 
       %{url: url} = plain_server!(opts)
@@ -985,7 +1015,12 @@ defmodule AshA2A.Enterprise.PipelineCourt do
 
       opts = [
         affidavit: [],
-        inner: {AshA2A.Protocol.Plug, agent: agent, base_url: "http://x/a2a"}
+        inner:
+          {AshA2A.Protocol.Plug,
+           agent: agent,
+           base_url: "http://x/a2a",
+           authorize_task: :allow_all,
+           allow_anonymous: true}
       ]
 
       %{url: url} = plain_server!(opts)
@@ -1040,7 +1075,12 @@ defmodule AshA2A.Enterprise.PipelineCourt do
         cmek: [],
         affidavit: [],
         ocel: [],
-        inner: {AshA2A.Protocol.Plug, agent: agent, base_url: "http://x/a2a"}
+        inner:
+          {AshA2A.Protocol.Plug,
+           agent: agent,
+           base_url: "http://x/a2a",
+           authorize_task: :allow_all,
+           allow_anonymous: true}
       ]
 
       mtls = mtls_server!(tmp_dir, opts)
@@ -1090,7 +1130,7 @@ defmodule AshA2A.Enterprise.PipelineCourt do
       assert plaintext == resp.body
 
       # OCEL: real dispatch telemetry forwarded to the real SIEM sink.
-      wait_for_ocel(table, 5_000)
+      wait_for_ocel(table, delivered_before, 5_000)
       assert :ets.lookup_element(table, :ocel_events, 2) >= 1
       assert AshA2A.Telemetry.OcelForwarder.delivered_count() > delivered_before
 
@@ -1103,14 +1143,15 @@ defmodule AshA2A.Enterprise.PipelineCourt do
     end
   end
 
-  defp wait_for_ocel(table, timeout_ms) do
+  defp wait_for_ocel(table, delivered_before, timeout_ms) do
     deadline = System.monotonic_time(:millisecond) + timeout_ms
 
-    poll(table, deadline)
+    poll(table, delivered_before, deadline)
   end
 
-  defp poll(table, deadline) do
-    if :ets.lookup_element(table, :ocel_events, 2) >= 1 do
+  defp poll(table, delivered_before, deadline) do
+    if :ets.lookup_element(table, :ocel_events, 2) >= 1 and
+         AshA2A.Telemetry.OcelForwarder.delivered_count() > delivered_before do
       :ok
     else
       if System.monotonic_time(:millisecond) >= deadline do
@@ -1119,7 +1160,7 @@ defmodule AshA2A.Enterprise.PipelineCourt do
 
       # SLEEP-CLASS: POLL-STEP (audited AshA2A.TestSupport.Eventually.pause)
       AshA2A.TestSupport.Eventually.pause(25)
-      poll(table, deadline)
+      poll(table, delivered_before, deadline)
     end
   end
 

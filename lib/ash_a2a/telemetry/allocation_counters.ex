@@ -42,6 +42,8 @@ defmodule AshA2A.Telemetry.AllocationCounters do
   """
 
   @event [:ash_a2a, :semantic, :allocation]
+  @max_cells 10_000
+  @max_class_bytes 256
 
   @typedoc "An `:ets` table id returned by `new/0`."
   @type tid :: :ets.tid()
@@ -101,7 +103,19 @@ defmodule AshA2A.Telemetry.AllocationCounters do
       })
       when is_binary(class) and is_atom(resolver) do
     if owner == :any or owner == self() do
-      :ets.update_counter(tid, {class, resolver}, {2, 1}, {{class, resolver}, 0})
+      key = {class, resolver}
+
+      # Bounded growth: classes arrive from routed (external) requests, so the
+      # distinct-cell count is capped. Past the cap new cells are tallied in
+      # the single `:overflow` row (see `overflow/1`) instead of growing the
+      # table. The check is advisory under concurrency (may overshoot by the
+      # number of racing emitters), never unbounded.
+      if :ets.member(tid, key) or
+           (byte_size(class) <= @max_class_bytes and :ets.info(tid, :size) < @max_cells) do
+        :ets.update_counter(tid, key, {2, 1}, {key, 0})
+      else
+        :ets.update_counter(tid, :overflow, {2, 1}, {:overflow, 0})
+      end
     end
 
     :ok
@@ -130,11 +144,22 @@ defmodule AshA2A.Telemetry.AllocationCounters do
   """
   @spec counts(tid()) :: %{optional(String.t()) => %{optional(atom()) => non_neg_integer()}}
   def counts(tid) do
-    tid
-    |> :ets.tab2list()
-    |> Enum.reduce(%{}, fn {{class, resolver}, count}, acc ->
-      Map.update(acc, class, %{resolver => count}, &Map.put(&1, resolver, count))
-    end)
+    for {{class, resolver}, count} <- :ets.tab2list(tid), reduce: %{} do
+      acc -> Map.update(acc, class, %{resolver => count}, &Map.put(&1, resolver, count))
+    end
+  end
+
+  @doc """
+  Events whose `{class, resolver}` cell was refused by the bounded-growth cap
+  (more than #{@max_cells} distinct cells, or a class longer than
+  #{@max_class_bytes} bytes). `0` when nothing overflowed.
+  """
+  @spec overflow(tid()) :: non_neg_integer()
+  def overflow(tid) do
+    case :ets.lookup(tid, :overflow) do
+      [{:overflow, count}] -> count
+      [] -> 0
+    end
   end
 
   @doc """

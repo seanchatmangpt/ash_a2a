@@ -42,6 +42,17 @@ defmodule AshA2A.Telemetry.Events do
       no code path currently emits.
 
   The same catalog is mirrored by hand in `docs/reference/telemetry.md`.
+
+  ## Naming and timing conventions
+
+    * New events MUST use the `[:ash_a2a, ...]` prefix and report timing
+      measurements as `:duration` in `:native` time units (matching
+      `:telemetry.span/3`, so `Telemetry.Metrics` reporters can uniformly apply
+      `unit: {:native, :millisecond}`).
+    * Historical `[:a2a, ...]` events, the `[:ash_a2a, :graph_law, ...]`
+      spelling (deprecated in favor of `[:ash_a2a, :graphlaw, ...]`), and
+      legacy unit-suffixed duration keys (`:duration_ns`, `:duration_us`,
+      `:verify_us`, `:total_us`) are preserved for backwards compatibility.
   """
 
   require Logger
@@ -120,20 +131,26 @@ defmodule AshA2A.Telemetry.Events do
       e(
         [:a2a, :agent, :call, :start],
         [:system_time, :monotonic_time],
-        [:agent, :message_id],
+        [:agent, :streaming],
         "Protocol.call to an agent process (span start)"
       ),
       e(
         [:a2a, :agent, :call, :stop],
         [:duration, :monotonic_time],
-        [:agent, :message_id],
+        [:agent, :streaming, :task_id, :status, :context_id, :message_id, :error],
         "Protocol.call to an agent process (span stop)"
       ),
       e(
         [:a2a, :agent, :call, :exception],
         [:duration, :monotonic_time],
-        [:agent, :message_id, :kind, :reason, :stacktrace],
+        [:agent, :streaming, :kind, :reason, :stacktrace],
         "Protocol.call to an agent process (span exception)"
+      ),
+      e(
+        [:a2a, :stream, :refused],
+        [:count, :bytes],
+        [:task_id, :reason],
+        "Streamed reply refused: chunk or byte cap exceeded"
       ),
       e(
         [:a2a, :agent, :message, :start],
@@ -307,6 +324,12 @@ defmodule AshA2A.Telemetry.Events do
         "drain manager task_skipped"
       ),
       e(
+        [:ash_a2a, :cluster, :drain, :no_workers_tracked],
+        [:count],
+        [:drain_manager, :reason],
+        "drain manager no_workers_tracked"
+      ),
+      e(
         [:ash_a2a, :cluster, :handover],
         [:count],
         [:task_id, :source_node, :reason, :checkpointed_at],
@@ -317,6 +340,12 @@ defmodule AshA2A.Telemetry.Events do
         [:count],
         [:task_id, :node],
         "handed-over task completed"
+      ),
+      e(
+        [:ash_a2a, :cluster, :handover, :lease_abandoned],
+        [:count],
+        [:task_id, :consecutive_failures, :reason],
+        "handover lease renewal abandoned after max consecutive failures"
       ),
       e(
         [:ash_a2a, :command_bus, :preflight],
@@ -541,7 +570,7 @@ defmodule AshA2A.Telemetry.Events do
         [:ash_a2a, :graph_law, :wasm, :batch],
         [:calls],
         [:wasm_path, :outcome, :code],
-        "GraphLaw wasm batch (historical :graph_law spelling)"
+        "GraphLaw wasm batch (deprecated :graph_law spelling; prefer :graphlaw for new events)"
       ),
       e(
         [:ash_a2a, :graphlaw, :engine, :call],
@@ -622,7 +651,12 @@ defmodule AshA2A.Telemetry.Events do
         [:outcome],
         "hook reactor: cascade terminal outcome"
       ),
-      e([:ash_a2a, :llm, :invoke], [:count], [:site, :role], "LLM role invocation"),
+      e(
+        [:ash_a2a, :llm, :invoke],
+        [:count],
+        [:site, :role, :source_id],
+        "LLM role invocation"
+      ),
       e(
         [:ash_a2a, :planner, :invoke],
         [:count],
@@ -692,8 +726,14 @@ defmodule AshA2A.Telemetry.Events do
       e(
         [:ash_a2a, :protocol, :plug, :authorize_refused],
         [],
-        [:operation, :task_id, :refusal, :wire_code],
+        [:operation, :task_id, :task_ids, :refusal, :wire_code],
         "protocol plug authorize refusal"
+      ),
+      e(
+        [:ash_a2a, :protocol, :plug, :authorizer_exit],
+        [],
+        [:operation, :task_id, :wire_code],
+        "authorizer crashed during list; whole list failed"
       ),
       e(
         [:ash_a2a, :reactor, :compensate],
@@ -757,6 +797,12 @@ defmodule AshA2A.Telemetry.Events do
         [:attempts],
         [:command_id, :receipt_id, :threshold],
         "journal entry stuck past threshold"
+      ),
+      e(
+        [:ash_a2a, :receipt_outbox, :reconciler, :migrate_failed],
+        [:count],
+        [:cause],
+        "outbox legacy migration failed"
       ),
       e(
         [:ash_a2a, :replay, :chain_sealed],
@@ -1055,6 +1101,12 @@ defmodule AshA2A.Telemetry.Events do
         "event journal append or trim failed"
       ),
       e(
+        [:ash_a2a, :event_journal, :evicted],
+        [:count],
+        [:task_id, :journal, :max_tasks],
+        "event journal FIFO-evicted a whole task journal at the max_tasks cap"
+      ),
+      e(
         [:ash_a2a, :task_events, :journal_error],
         [:count],
         [:task_id, :seq],
@@ -1069,25 +1121,25 @@ defmodule AshA2A.Telemetry.Events do
       e(
         [:ash_a2a, :transport, :request, :start],
         [:system_time, :monotonic_time],
-        [:transport, :method],
+        [:binding, :route, :rpc],
         "transport request (HTTP/JSON-RPC/gRPC) (span start)"
       ),
       e(
         [:ash_a2a, :transport, :request, :stop],
         [:duration, :monotonic_time],
-        [:transport, :method],
+        [:binding, :route, :rpc],
         "transport request (HTTP/JSON-RPC/gRPC) (span stop)"
       ),
       e(
         [:ash_a2a, :transport, :request, :exception],
         [:duration, :monotonic_time],
-        [:transport, :method, :kind, :reason, :stacktrace],
+        [:binding, :route, :rpc, :kind, :reason, :stacktrace],
         "transport request (HTTP/JSON-RPC/gRPC) (span exception)"
       ),
       e(
         [:ash_a2a, :transport, :request, :error],
         [:count],
-        [:transport, :method],
+        [:binding, :route, :rpc],
         "discrete transport error"
       )
     ]

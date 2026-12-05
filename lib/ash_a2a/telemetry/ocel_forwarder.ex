@@ -48,20 +48,92 @@ defmodule AshA2A.Telemetry.OcelForwarder do
   alias AshA2A.Telemetry.DispatchEvent
 
   @pending_key :ash_a2a_ocel_pending_dispatch
-  @unconvertible_counter_key {__MODULE__, :unconvertible_counter}
   @dispatch_handler_id {__MODULE__, :dispatch_stop}
   @receipt_handler_id {__MODULE__, :receipt_committed}
   @outboxed_handler_id {__MODULE__, :receipt_outboxed}
   @exception_handler_id {__MODULE__, :dispatch_exception}
-  @shed_counter_key {__MODULE__, :shed_counter}
-  @ignored_counter_key {__MODULE__, :ignored_counter}
-  # One `:counters` array for delivery accounting: 1 = delivered, 2 = failed,
-  # 3 = warnings suppressed by the log rate limit since the last warning.
-  @delivery_counter_key {__MODULE__, :delivery_counters}
-  @last_warning_key {__MODULE__, :last_warning_at}
+  # ONE `:persistent_term` key holding `{counters_ref, atomics_ref}`, created
+  # exactly once under a `:global.trans/3` lock (see `state/0`). The counters
+  # array slots: 1 = delivered, 2 = failed, 3 = warnings suppressed by the
+  # log rate limit since the last warning, 4 = shed, 5 = ignored,
+  # 6 = unconvertible. The atomics slot is the last-warning timestamp.
+  @state_key {__MODULE__, :state}
+  @never_warned -9_223_372_036_854_775_808
   @delivered_ix 1
   @failed_ix 2
   @suppressed_ix 3
+  @shed_ix 4
+  @ignored_ix 5
+  @unconvertible_ix 6
+
+  # Race-free lazy init: the fast path is a lock-free `:persistent_term.get/2`;
+  # the slow path re-checks under a cluster-wide lock so concurrent first
+  # callers all observe the SAME refs and exactly one `put` ever happens.
+  defp state do
+    case :persistent_term.get(@state_key, nil) do
+      nil -> init_state()
+      state -> state
+    end
+  end
+
+  defp init_state do
+    :global.trans({{__MODULE__, :init_state}, self()}, fn ->
+      case :persistent_term.get(@state_key, nil) do
+        nil ->
+          counters = :counters.new(6, [:write_concurrency])
+          atomic = :atomics.new(1, signed: true)
+          :atomics.put(atomic, 1, @never_warned)
+          state = {counters, atomic}
+          :persistent_term.put(@state_key, state)
+          state
+
+        state ->
+          state
+      end
+    end)
+  end
+
+  defp counters, do: elem(state(), 0)
+
+  defp read_counter(ix) do
+    case :persistent_term.get(@state_key, nil) do
+      nil -> 0
+      {ref, _atomic} -> :counters.get(ref, ix)
+    end
+  end
+
+  @doc false
+  # Test seam: forgets the shared counter state so the next caller re-runs the
+  # lazy initializer. Not for production use.
+  @spec reset_state!() :: :ok
+  def reset_state! do
+    :persistent_term.erase(@state_key)
+    :ok
+  end
+
+  @typedoc "Per-event snapshot of the application config the hot path needs."
+  @type config :: %{
+          url: String.t() | nil,
+          supervisor: atom() | pid(),
+          timeout_ms: non_neg_integer(),
+          log_interval_ms: non_neg_integer(),
+          log_body?: boolean(),
+          egress_policy: keyword(),
+          ttl_ms: non_neg_integer()
+        }
+
+  @spec snapshot() :: config()
+  defp snapshot do
+    %{
+      url: ingest_url(),
+      supervisor: task_supervisor(),
+      timeout_ms: ingest_timeout_ms(),
+      log_interval_ms: log_interval_ms(),
+      log_body?: log_body?(),
+      egress_policy: egress_policy(),
+      ttl_ms: pending_dispatch_ttl_ms()
+    }
+  end
 
   @spec attach!() :: :ok
   def attach! do
@@ -90,18 +162,13 @@ defmodule AshA2A.Telemetry.OcelForwarder do
   `[:ash_a2a, :ocel, :shed]` telemetry event.
   """
   @spec shed_count() :: non_neg_integer()
-  def shed_count do
-    case :persistent_term.get(@shed_counter_key, nil) do
-      nil -> 0
-      ref -> :counters.get(ref, 1)
-    end
-  end
+  def shed_count, do: read_counter(@shed_ix)
 
   @doc """
   Total OCEL events the ingest accepted with a 2xx status.
   """
   @spec delivered_count() :: non_neg_integer()
-  def delivered_count, do: read_delivery_counter(@delivered_ix)
+  def delivered_count, do: read_counter(@delivered_ix)
 
   @doc """
   Total OCEL events that were admitted for forwarding but not delivered
@@ -109,22 +176,17 @@ defmodule AshA2A.Telemetry.OcelForwarder do
   increments this counter and emits one `[:ash_a2a, :ocel, :failed]` event.
   """
   @spec failed_count() :: non_neg_integer()
-  def failed_count, do: read_delivery_counter(@failed_ix)
-
-  defp read_delivery_counter(ix) do
-    case :persistent_term.get(@delivery_counter_key, nil) do
-      nil -> 0
-      ref -> :counters.get(ref, ix)
-    end
-  end
+  def failed_count, do: read_counter(@failed_ix)
 
   @doc false
   @spec handle_event(:telemetry.event_name(), :telemetry.event_measurements(), map(), term()) ::
           :ok
   def handle_event([:ash_a2a, :dispatch, :exception], measurements, metadata, _config) do
-    case ingest_url() do
+    cfg = snapshot()
+
+    case cfg.url do
       nil -> :ok
-      url -> async_post_event(url, DispatchEvent.exception(measurements, metadata))
+      url -> async_post_event(cfg, url, DispatchEvent.exception(measurements, metadata))
     end
   end
 
@@ -136,10 +198,11 @@ defmodule AshA2A.Telemetry.OcelForwarder do
       # A direct (non-CommandBus) dispatch never consumes a stash: clear any
       # leftover from an earlier span that never reached a receipt commit.
       Process.delete(@pending_key)
+      cfg = snapshot()
 
-      case ingest_url() do
+      case cfg.url do
         nil -> :ok
-        url -> async_post_event(url, DispatchEvent.stop(measurements, metadata))
+        url -> async_post_event(cfg, url, DispatchEvent.stop(measurements, metadata))
       end
     end
   end
@@ -150,9 +213,11 @@ defmodule AshA2A.Telemetry.OcelForwarder do
         %{receipt: %AshA2A.Receipt{} = receipt},
         _config
       ) do
-    case ingest_url() do
+    cfg = snapshot()
+
+    case cfg.url do
       nil -> :ok
-      url -> post_receipt(url, receipt)
+      url -> post_receipt(cfg, url, receipt)
     end
   end
 
@@ -162,9 +227,11 @@ defmodule AshA2A.Telemetry.OcelForwarder do
         %{receipt: %AshA2A.Receipt{} = receipt},
         _config
       ) do
-    case ingest_url() do
+    cfg = snapshot()
+
+    case cfg.url do
       nil -> :ok
-      url -> post_receipt(url, receipt)
+      url -> post_receipt(cfg, url, receipt)
     end
   end
 
@@ -181,26 +248,10 @@ defmodule AshA2A.Telemetry.OcelForwarder do
   Each emits `[:ash_a2a, :ocel, :ignored]`.
   """
   @spec ignored_count() :: non_neg_integer()
-  def ignored_count do
-    case :persistent_term.get(@ignored_counter_key, nil) do
-      nil -> 0
-      ref -> :counters.get(ref, 1)
-    end
-  end
+  def ignored_count, do: read_counter(@ignored_ix)
 
   defp count_ignored do
-    ref =
-      case :persistent_term.get(@ignored_counter_key, nil) do
-        nil ->
-          ref = :counters.new(1, [])
-          :persistent_term.put(@ignored_counter_key, ref)
-          ref
-
-        ref ->
-          ref
-      end
-
-    :counters.add(ref, 1, 1)
+    :counters.add(counters(), @ignored_ix, 1)
     :telemetry.execute([:ash_a2a, :ocel, :ignored], %{count: 1}, %{})
     :ok
   end
@@ -231,26 +282,10 @@ defmodule AshA2A.Telemetry.OcelForwarder do
   `[:ash_a2a, :ocel, :unconvertible]`.
   """
   @spec unconvertible_count() :: non_neg_integer()
-  def unconvertible_count do
-    case :persistent_term.get(@unconvertible_counter_key, nil) do
-      nil -> 0
-      ref -> :counters.get(ref, 1)
-    end
-  end
+  def unconvertible_count, do: read_counter(@unconvertible_ix)
 
   defp count_unconvertible do
-    ref =
-      case :persistent_term.get(@unconvertible_counter_key, nil) do
-        nil ->
-          ref = :counters.new(1, [])
-          :persistent_term.put(@unconvertible_counter_key, ref)
-          ref
-
-        ref ->
-          ref
-      end
-
-    :counters.add(ref, 1, 1)
+    :counters.add(counters(), @unconvertible_ix, 1)
     :telemetry.execute([:ash_a2a, :ocel, :unconvertible], %{count: 1}, %{})
     :ok
   end
@@ -266,16 +301,16 @@ defmodule AshA2A.Telemetry.OcelForwarder do
   @spec ingest_url() :: String.t() | nil
   def ingest_url, do: Application.get_env(:ash_a2a, :ocel_ingest_url)
 
-  defp async_post_event(url, event) do
+  defp async_post_event(cfg, url, event) do
     # OBS-12: Task.Supervisor children do not inherit Logger metadata; carry
     # the dispatching process's correlation keys into the POST task.
     logger_metadata = Logger.metadata()
 
     result =
       try do
-        Task.Supervisor.start_child(task_supervisor(), fn ->
+        Task.Supervisor.start_child(cfg.supervisor, fn ->
           Logger.metadata(logger_metadata)
-          post_event(url, event)
+          post_event(cfg, url, event)
         end)
       rescue
         error -> {:error, {:task_supervisor_error, error}}
@@ -294,23 +329,28 @@ defmodule AshA2A.Telemetry.OcelForwarder do
   end
 
   @doc "Concurrent-POST ceiling: `config :ash_a2a, :ocel_max_in_flight` (default `256`)."
+  @spec max_in_flight() :: pos_integer() | :infinity
   def max_in_flight, do: Application.get_env(:ash_a2a, :ocel_max_in_flight, 256)
 
   @doc "Forwarder HTTP timeout: `config :ash_a2a, :ocel_ingest_timeout_ms` (default `2_000`)."
+  @spec ingest_timeout_ms() :: non_neg_integer()
   def ingest_timeout_ms, do: Application.get_env(:ash_a2a, :ocel_ingest_timeout_ms, 2_000)
 
   @doc "Body-logging switch: `config :ash_a2a, :ocel_log_body` (default `false`)."
+  @spec log_body?() :: boolean()
   def log_body?, do: Application.get_env(:ash_a2a, :ocel_log_body, false) == true
 
   @doc "Warning-throttle interval: `config :ash_a2a, :ocel_log_interval_ms` (default `60_000`)."
+  @spec log_interval_ms() :: non_neg_integer()
   def log_interval_ms, do: Application.get_env(:ash_a2a, :ocel_log_interval_ms, 60_000)
 
   @doc "Forwarder task supervisor name: `config :ash_a2a, :ocel_task_supervisor` (default `AshA2A.Telemetry.TaskSupervisor`)."
+  @spec task_supervisor() :: atom() | pid()
   def task_supervisor,
     do: Application.get_env(:ash_a2a, :ocel_task_supervisor, AshA2A.Telemetry.TaskSupervisor)
 
   defp shed_event(url, reason) do
-    :counters.add(shed_counter(), 1, 1)
+    :counters.add(counters(), @shed_ix, 1)
 
     :telemetry.execute([:ash_a2a, :ocel, :shed], %{count: 1}, %{
       endpoint: AshA2A.Telemetry.Redact.endpoint(url),
@@ -320,40 +360,16 @@ defmodule AshA2A.Telemetry.OcelForwarder do
     :ok
   end
 
-  defp delivery_counters do
-    case :persistent_term.get(@delivery_counter_key, nil) do
-      nil ->
-        ref = :counters.new(3, [:write_concurrency])
-        :persistent_term.put(@delivery_counter_key, ref)
-        ref
-
-      ref ->
-        ref
-    end
-  end
-
-  defp shed_counter do
-    case :persistent_term.get(@shed_counter_key, nil) do
-      nil ->
-        ref = :counters.new(1, [])
-        :persistent_term.put(@shed_counter_key, ref)
-        ref
-
-      ref ->
-        ref
-    end
-  end
-
-  defp post_event(url, event) do
+  defp post_event(cfg, url, event) do
     endpoint = AshA2A.Telemetry.Redact.endpoint(url)
     started = System.monotonic_time()
 
     outcome =
       try do
-        case AshA2A.Egress.EndpointPolicy.admit(url, [allow_userinfo: true] ++ egress_policy()) do
+        case AshA2A.Egress.EndpointPolicy.admit(url, [allow_userinfo: true] ++ cfg.egress_policy) do
           {:ok, admitted} ->
             AshA2A.Egress.EndpointPolicy.request_options(admitted, "/ocel/events")
-            |> Keyword.merge(json: %{"events" => [event]}, receive_timeout: receive_timeout_ms())
+            |> Keyword.merge(json: %{"events" => [event]}, receive_timeout: cfg.timeout_ms)
             |> Req.post()
 
           {:error, code, _detail} ->
@@ -366,51 +382,51 @@ defmodule AshA2A.Telemetry.OcelForwarder do
       end
 
     duration = System.monotonic_time() - started
-    account(outcome, endpoint, duration)
+    account(cfg, outcome, endpoint, duration)
   end
 
-  defp account({:refused, code}, endpoint, duration) do
-    failed(endpoint, duration, nil, code, fn ->
+  defp account(cfg, {:refused, code}, endpoint, duration) do
+    failed(cfg, endpoint, duration, nil, code, fn ->
       "OCEL egress to #{endpoint} refused by endpoint policy: #{code}"
     end)
   end
 
-  defp account({:ok, %Req.Response{status: status}}, endpoint, duration)
+  defp account(_cfg, {:ok, %Req.Response{status: status}}, endpoint, duration)
        when status in 200..299 do
-    :counters.add(delivery_counters(), @delivered_ix, 1)
+    :counters.add(counters(), @delivered_ix, 1)
 
     :telemetry.execute([:ash_a2a, :ocel, :delivered], %{duration: duration}, %{endpoint: endpoint})
 
     :ok
   end
 
-  defp account({:ok, %Req.Response{status: status, body: body}}, endpoint, duration) do
-    failed(endpoint, duration, status, :non_2xx, fn ->
-      "ingest at #{endpoint} returned non-2xx status #{status}#{body_excerpt(body)}"
+  defp account(cfg, {:ok, %Req.Response{status: status, body: body}}, endpoint, duration) do
+    failed(cfg, endpoint, duration, status, :non_2xx, fn ->
+      "ingest at #{endpoint} returned non-2xx status #{status}#{body_excerpt(cfg, body)}"
     end)
   end
 
-  defp account({:error, reason}, endpoint, duration) do
+  defp account(cfg, {:error, reason}, endpoint, duration) do
     code = transport_reason(reason)
 
-    failed(endpoint, duration, nil, code, fn ->
+    failed(cfg, endpoint, duration, nil, code, fn ->
       "failed to forward OCEL event to #{endpoint}: #{code}"
     end)
   end
 
-  defp account({:raised, error}, endpoint, duration) do
-    failed(endpoint, duration, nil, :raised, fn ->
+  defp account(cfg, {:raised, error}, endpoint, duration) do
+    failed(cfg, endpoint, duration, nil, :raised, fn ->
       "unexpected error forwarding OCEL event to #{endpoint}: " <>
         inspect(AshA2A.Telemetry.Redact.error_summary(error))
     end)
   end
 
-  defp failed(endpoint, duration, status, reason, message_fun) do
-    :counters.add(delivery_counters(), @failed_ix, 1)
+  defp failed(cfg, endpoint, duration, status, reason, message_fun) do
+    :counters.add(counters(), @failed_ix, 1)
 
     # Log (or count as suppressed) BEFORE announcing :failed, so an observer
     # of the event sees the warning accounting already complete.
-    rate_limited_warning(message_fun)
+    rate_limited_warning(message_fun, cfg.log_interval_ms)
 
     :telemetry.execute([:ash_a2a, :ocel, :failed], %{duration: duration}, %{
       endpoint: endpoint,
@@ -426,8 +442,8 @@ defmodule AshA2A.Telemetry.OcelForwarder do
   defp transport_reason(%{reason: reason}) when is_atom(reason), do: reason
   defp transport_reason(reason), do: AshA2A.Telemetry.Redact.error_summary(reason).kind
 
-  defp body_excerpt(body) do
-    if log_body?() do
+  defp body_excerpt(cfg, body) do
+    if cfg.log_body? do
       text = if is_binary(body), do: body, else: inspect(body, limit: 20)
       ": " <> binary_part(text, 0, min(byte_size(text), 200))
     else
@@ -437,17 +453,17 @@ defmodule AshA2A.Telemetry.OcelForwarder do
 
   @doc false
   # At most one warning per `:ocel_log_interval_ms`; the count of warnings
-  # suppressed in between is reported on the next emitted one. The check is
-  # racy across concurrent POST tasks by design (a rare duplicate warning is
-  # acceptable; an unbounded warning flood is not).
-  def rate_limited_warning(message_fun) do
-    interval = log_interval_ms()
+  # suppressed in between is reported on the next emitted one. Uses a
+  # single-slot `:atomics` reference initialized once so rate-limiting is
+  # lock-free and never mutates `:persistent_term` on the failure hot path.
+  @spec rate_limited_warning((-> String.t()), non_neg_integer()) :: :ok
+  def rate_limited_warning(message_fun, interval \\ log_interval_ms()) do
     now = System.monotonic_time(:millisecond)
-    last = :persistent_term.get(@last_warning_key, nil)
+    {ref, atomic} = state()
+    last = :atomics.get(atomic, 1)
 
-    if is_nil(last) or now - last >= interval do
-      :persistent_term.put(@last_warning_key, now)
-      ref = delivery_counters()
+    if (last == @never_warned or now - last >= interval) and
+         :atomics.compare_exchange(atomic, 1, last, now) == :ok do
       suppressed = :counters.get(ref, @suppressed_ix)
       :counters.sub(ref, @suppressed_ix, suppressed)
 
@@ -456,29 +472,29 @@ defmodule AshA2A.Telemetry.OcelForwarder do
 
       Logger.warning("AshA2A.Telemetry.OcelForwarder: " <> message_fun.() <> suffix)
     else
-      :counters.add(delivery_counters(), @suppressed_ix, 1)
+      :counters.add(ref, @suppressed_ix, 1)
     end
 
     :ok
   end
 
-  defp post_receipt(url, receipt) do
-    case safe_receipt_event(receipt) do
-      {:ok, event} -> async_post_event(url, event)
+  defp post_receipt(cfg, url, receipt) do
+    case safe_receipt_event(cfg, receipt) do
+      {:ok, event} -> async_post_event(cfg, url, event)
       :error -> count_unconvertible()
     end
   end
 
-  defp safe_receipt_event(receipt) do
-    {:ok, receipt_event(receipt)}
+  defp safe_receipt_event(cfg, receipt) do
+    {:ok, receipt_event(cfg, receipt)}
   rescue
     _ -> :error
   end
 
-  defp receipt_event(receipt) do
+  defp receipt_event(cfg, receipt) do
     event = AshA2A.SemanticProjection.ocel_event(receipt)
 
-    case take_pending_dispatch(receipt) do
+    case take_pending_dispatch(cfg, receipt) do
       {measurements, metadata} ->
         event
         |> Map.update!(
@@ -497,10 +513,10 @@ defmodule AshA2A.Telemetry.OcelForwarder do
   # to this receipt's command. A stale or foreign stash (a dispatch that never
   # reached a receipt commit) is discarded, never merged into an unrelated
   # receipt.
-  defp take_pending_dispatch(receipt) do
+  defp take_pending_dispatch(cfg, receipt) do
     case Process.delete(@pending_key) do
       {measurements, metadata, stashed_at} ->
-        fresh? = System.monotonic_time(:millisecond) - stashed_at <= pending_dispatch_ttl_ms()
+        fresh? = System.monotonic_time(:millisecond) - stashed_at <= cfg.ttl_ms
 
         if fresh? and same_command?(metadata, receipt),
           do: {measurements, metadata},
@@ -543,6 +559,4 @@ defmodule AshA2A.Telemetry.OcelForwarder do
       _ -> @default_egress_policy
     end
   end
-
-  defp receive_timeout_ms, do: ingest_timeout_ms()
 end

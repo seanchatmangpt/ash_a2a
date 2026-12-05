@@ -52,6 +52,9 @@ defmodule AshA2A.Email.KernelEntry do
     end
   end
 
+  def run(_skill, _input, _resource, _principal, _opts),
+    do: {:error, %{code: :capability_not_found, detail: "capability_not_found"}}
+
   defp subject(%Identity{kind: :principal} = id), do: {:ok, id}
   defp subject(%{id: id}) when is_binary(id) and id != "", do: {:ok, Identity.principal(id)}
   defp subject(id) when is_binary(id) and id != "", do: {:ok, Identity.principal(id)}

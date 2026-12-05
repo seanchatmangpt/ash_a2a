@@ -179,15 +179,14 @@ defmodule AshA2A.Enterprise.OcelBroadcasterCourtTest do
     )
   end
 
-  defp wait_until(fun, tries \\ 200) do
-    if fun.() do
-      :ok
-    else
-      if tries <= 0, do: flunk("condition not reached")
-      # SLEEP-CLASS: POLL-STEP (bounded poll)
-      Process.sleep(25)
-      wait_until(fun, tries - 1)
-    end
+  defp wait_until(fun) do
+    AshA2A.TestSupport.Eventually.eventually(fn -> fun.() end,
+      timeout: 5_000,
+      interval: 10,
+      message: "condition not reached"
+    )
+
+    :ok
   end
 
   defp ndjson_lines(body) do

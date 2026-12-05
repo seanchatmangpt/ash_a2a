@@ -66,6 +66,9 @@ defmodule AshA2A.Email.Inbound do
 
   @default_require [:dkim, :spf, :dmarc]
 
+  # Closed set: header/auth key text never mints atoms.
+  @auth_keys %{"dkim" => :dkim, "spf" => :spf, "dmarc" => :dmarc}
+
   # ---------------------------------------------------------------- parse
 
   @spec parse(binary() | map()) :: {:ok, t()} | {:error, term()}
@@ -103,12 +106,12 @@ defmodule AshA2A.Email.Inbound do
          %__MODULE__{
            from: from,
            to: addresses(first(m, ["to", "recipient"])),
-           subject: to_string(m["subject"] || headers["subject"] || ""),
+           subject: text(m["subject"] || headers["subject"]),
            message_id: clean_id(first(m, ["message_id", "message-id"]) || headers["message-id"]),
            in_reply_to:
              clean_id(first(m, ["in_reply_to", "in-reply-to"]) || headers["in-reply-to"]),
            references: ids(first(m, ["references"]) || headers["references"]),
-           body_text: to_string(first(m, ["text", "body_text", "body", "plain"]) || ""),
+           body_text: text(first(m, ["text", "body_text", "body", "plain"])),
            attachments: List.wrap(m["attachments"]) |> Enum.filter(&is_map/1),
            auth_results: auth
          }}
@@ -255,7 +258,7 @@ defmodule AshA2A.Email.Inbound do
   defp check_allowlist(nil, _), do: {:error, :sender_not_allowlisted}
 
   defp check_allowlist(from, allowlist) do
-    table = Map.new(allowlist, fn {k, v} -> {String.downcase(to_string(k)), v} end)
+    table = Map.new(allowlist, fn {k, v} -> {String.downcase(key_text(k)), v} end)
 
     case Map.fetch(table, String.downcase(from)) do
       {:ok, id} -> {:ok, id}
@@ -295,7 +298,17 @@ defmodule AshA2A.Email.Inbound do
 
   # --------------------------------------------------------------- helpers
 
-  defp stringify(map), do: Map.new(map, fn {k, v} -> {to_string(k), v} end)
+  # External input: never `to_string/1` an arbitrary term (raises on maps, tuples, pids).
+  defp text(s) when is_binary(s), do: s
+  defp text(a) when is_atom(a) and not is_nil(a), do: Atom.to_string(a)
+  defp text(n) when is_number(n), do: to_string(n)
+  defp text(_), do: ""
+
+  defp key_text(k) when is_binary(k), do: k
+  defp key_text(k) when is_atom(k), do: Atom.to_string(k)
+  defp key_text(k), do: inspect(k)
+
+  defp stringify(map), do: Map.new(map, fn {k, v} -> {key_text(k), v} end)
 
   defp first(m, keys), do: Enum.find_value(keys, &m[&1])
 
@@ -306,17 +319,17 @@ defmodule AshA2A.Email.Inbound do
       %{} = h, acc ->
         h = stringify(h)
         name = h["name"] || h["key"]
-        if name, do: Map.put_new(acc, String.downcase(to_string(name)), h["value"]), else: acc
+        if name, do: Map.put_new(acc, String.downcase(key_text(name)), h["value"]), else: acc
 
       {k, v}, acc ->
-        Map.put_new(acc, String.downcase(to_string(k)), v)
+        Map.put_new(acc, String.downcase(key_text(k)), v)
 
       _, acc ->
         acc
     end)
   end
 
-  defp headers_map(%{} = m), do: Map.new(m, fn {k, v} -> {String.downcase(to_string(k)), v} end)
+  defp headers_map(%{} = m), do: Map.new(m, fn {k, v} -> {String.downcase(key_text(k)), v} end)
   defp headers_map(_), do: %{}
 
   defp address(nil), do: nil
@@ -363,10 +376,10 @@ defmodule AshA2A.Email.Inbound do
   defp ids(_), do: []
 
   defp parse_auth_header(s) when is_binary(s) do
-    for k <- ["dkim", "spf", "dmarc"], reduce: %{} do
+    for {k, atom} <- @auth_keys, reduce: %{} do
       acc ->
         case Regex.run(~r/(?:^|[;\s])#{k}=([a-z]+)/i, s) do
-          [_, v] -> Map.put(acc, String.to_atom(k), verdict(v))
+          [_, v] -> Map.put(acc, atom, verdict(v))
           _ -> acc
         end
     end
@@ -377,13 +390,13 @@ defmodule AshA2A.Email.Inbound do
   defp normalize_auth(m) do
     m = stringify(m)
 
-    for k <- ["dkim", "spf", "dmarc"], v = m[k], not is_nil(v), into: %{} do
-      {String.to_atom(k), verdict(v)}
+    for {k, atom} <- @auth_keys, v = m[k], not is_nil(v), into: %{} do
+      {atom, verdict(v)}
     end
   end
 
   defp verdict(v) do
-    case v |> to_string() |> String.downcase() do
+    case v |> text() |> String.downcase() do
       "pass" -> :pass
       "none" -> :none
       "" -> :none

@@ -307,9 +307,10 @@ defmodule AshA2A.Enterprise.Supervisor do
   end
 
   # `AshA2A.TaskSupervisor` is a registered name over the real
-  # `Task.Supervisor`, not a module, so its spec is built explicitly.
+  # `Task.Supervisor`, not a module, so its spec is built with an explicit `:id`
+  # while preserving `type: :supervisor` and `shutdown: :infinity`.
   defp put_child(acc, _key, Task.Supervisor, opts, id) do
-    spec = %{id: id, start: {Task.Supervisor, :start_link, [opts]}}
+    spec = Supervisor.child_spec({Task.Supervisor, opts}, id: id)
     %{acc | children: [spec | acc.children]}
   end
 
