@@ -9,8 +9,8 @@ defmodule AshA2A.PackReplayCourtTest do
   Copies the consumer inputs (`ggen.toml`, `priv/sa2a/AllSA2A.ttl`, empty `templates/`) into two
   fresh temp dirs, runs `ggen sync run` in each, and asserts:
 
-    1. REPLAY: both runs produce byte-identical `generated/` trees.
-    2. COMMITTED: that tree is byte-identical to the repo's committed `generated/`.
+    1. REPLAY: both runs produce byte-identical `projections/` trees.
+    2. COMMITTED: that tree is byte-identical to the repo's committed `projections/`.
 
   Skips loudly (compile-time stderr line plus an ExUnit skip reason) when `ggen` is not on PATH,
   or when the pack path pinned in `ggen.toml` is absent on this machine.
@@ -20,8 +20,8 @@ defmodule AshA2A.PackReplayCourtTest do
     * Insert a nondeterministic value (timestamp, random id, map-order dependent output) into a
       `canonical-ash-projection-generator` template: REPLAY flips red.
     * Edit `priv/sa2a/AllSA2A.ttl` (or a pack template) without re-running `ggen sync run` and
-      committing `generated/`: COMMITTED flips red.
-    * Hand-edit any file under `generated/`: COMMITTED flips red.
+      committing `projections/`: COMMITTED flips red.
+    * Hand-edit any file under `projections/`: COMMITTED flips red.
   """
   use ExUnit.Case, async: false
 
@@ -61,7 +61,13 @@ defmodule AshA2A.PackReplayCourtTest do
     on_exit(fn -> File.rm_rf(dir) end)
     File.mkdir_p!(Path.join(dir, "templates"))
     File.mkdir_p!(Path.join(dir, "priv/sa2a"))
-    File.cp!(Path.join(@root, "ggen.toml"), Path.join(dir, "ggen.toml"))
+    toml =
+      @root
+      |> Path.join("ggen.toml")
+      |> File.read!()
+      |> String.replace("../ggen-marketplace", Path.expand("../ggen-marketplace", @root))
+
+    File.write!(Path.join(dir, "ggen.toml"), toml)
     File.cp!(Path.join(@root, "priv/sa2a/AllSA2A.ttl"), Path.join(dir, "priv/sa2a/AllSA2A.ttl"))
 
     {out, status} =
@@ -75,7 +81,7 @@ defmodule AshA2A.PackReplayCourtTest do
   end
 
   defp tree(dir) do
-    base = Path.join(dir, "generated")
+    base = Path.join(dir, "projections")
 
     base
     |> Path.join("**/*")
@@ -85,21 +91,21 @@ defmodule AshA2A.PackReplayCourtTest do
     |> Map.new(fn f -> {Path.relative_to(f, base), File.read!(f)} end)
   end
 
-  test "two fresh ggen sync runs produce byte-identical generated/ trees" do
+  test "two fresh ggen sync runs produce byte-identical projections/ trees" do
     a = tree(project!("a"))
     b = tree(project!("b"))
-    assert map_size(a) > 0, "ggen produced no generated/ files"
+    assert map_size(a) > 0, "ggen produced no projections/ files"
     assert a == b
   end
 
-  test "replayed generated/ is byte-identical to the committed generated/" do
+  test "replayed projections/ is byte-identical to the committed projections/" do
     replay = tree(project!("c"))
     committed = tree(@root)
-    assert committed != %{}, "no committed generated/ tree"
+    assert committed != %{}, "no committed projections/ tree"
     assert Map.keys(replay) == Map.keys(committed)
 
     for {rel, bytes} <- replay do
-      assert bytes == Map.fetch!(committed, rel), "generated/#{rel} drifted from committed bytes"
+      assert bytes == Map.fetch!(committed, rel), "projections/#{rel} drifted from committed bytes"
     end
   end
 end
