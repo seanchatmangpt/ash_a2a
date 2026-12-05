@@ -113,6 +113,10 @@ defmodule AshA2A.A2ATransport do
        transport: name,
        retention_ms: Keyword.get(opts, :retention_ms, 300_000),
        max_events: Keyword.get(opts, :max_events, 10_000),
+       max_tracked_tasks:
+         Keyword.get_lazy(opts, :max_tracked_tasks, fn ->
+           Application.get_env(:ash_a2a, :max_tracked_tasks, 10_000)
+         end),
        push: Keyword.get(opts, :push, []),
        event_log: Keyword.get(opts, :event_log)}
     ]

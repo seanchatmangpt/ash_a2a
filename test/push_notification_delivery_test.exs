@@ -79,6 +79,8 @@ defmodule AshA2A.PushNotificationDeliveryTest do
           agent: agent,
           base_url: "http://x/a2a",
           transport: transport,
+          authorize_task: :allow_all,
+          allow_anonymous: true,
           push_notifications: true
         )
     }

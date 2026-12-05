@@ -42,7 +42,12 @@ defmodule AshA2A.Protocol.V1PaginationTest do
 
     %{
       agent: name,
-      plug_opts: AshA2A.Protocol.Plug.init(agent: name, base_url: @base_url)
+      plug_opts:
+        AshA2A.Protocol.Plug.init(
+          agent: name,
+          base_url: @base_url,
+          authorize_task: :allow_all
+        )
     }
   end
 
@@ -418,12 +423,53 @@ defmodule AshA2A.Protocol.V1PaginationTest do
     })
   end
 
-  defp post_rpc(plug_opts, body) do
+  @auth_schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+  @token "valid-token-v1-pagination"
+
+  # Real verify callback: accepts exactly @token, rejects everything else.
+  defp verify_callback("bearer_auth", @token, _conn), do: {:ok, %{sub: "user-v1-pagination"}}
+  defp verify_callback(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  # Explicit authentication through the real `AshA2A.Protocol.Plug.Auth`.
+  defp authenticate(conn) do
+    auth_opts =
+      AshA2A.Protocol.Plug.Auth.init(schemes: @auth_schemes, verify: &verify_callback/3)
+
+    conn
+    |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
+    |> AshA2A.Protocol.Plug.Auth.call(auth_opts)
+  end
+
+  defp anonymous_conn(body) do
     :post
     |> Plug.Test.conn("/", body)
     |> Plug.Conn.put_req_header("content-type", "application/json")
     |> Plug.Conn.put_req_header("a2a-version", "1.0")
+  end
+
+  defp post_rpc(plug_opts, body) do
+    body
+    |> anonymous_conn()
+    |> authenticate()
     |> AshA2A.Protocol.Plug.call(plug_opts)
+  end
+
+  describe "authentication" do
+    test "falsifier: an anonymous tasks/list is refused 401, not answered as an empty page", %{
+      plug_opts: plug_opts
+    } do
+      create_mixed_tasks(plug_opts, completed: 1, parked: 0)
+      strict = %{plug_opts | allow_anonymous: false}
+
+      conn =
+        "tasks/list"
+        |> rpc_body(%{})
+        |> anonymous_conn()
+        |> AshA2A.Protocol.Plug.call(strict)
+
+      assert conn.halted
+      assert conn.status == 401
+    end
   end
 
   defp data_message(data), do: JSON.encode!(Message.new_user([Part.Data.new(data)]))

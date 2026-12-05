@@ -56,7 +56,7 @@ defmodule AshA2A.Protocol.Version do
   end
 
   defp major_minor(version) when is_binary(version) do
-    case Regex.run(~r/^\s*(\d+)\.(\d+)/, version) do
+    case Regex.run(~r/\A\s*(\d{1,4})\.(\d{1,4})(?:\.\d{1,4})?\s*\z/, version) do
       [_, major, minor] -> {:ok, {String.to_integer(major), String.to_integer(minor)}}
       _ -> :error
     end

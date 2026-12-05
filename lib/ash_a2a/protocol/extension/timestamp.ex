@@ -59,6 +59,7 @@ defmodule AshA2A.Protocol.Extension.Timestamp do
   @type activation :: %{received_at: integer()}
 
   @doc "The stable URI advertised by this extension."
+  @impl AshA2A.Protocol.Extension
   @spec uri() :: String.t()
   def uri, do: @uri
 

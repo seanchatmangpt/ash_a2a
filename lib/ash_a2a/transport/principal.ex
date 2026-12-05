@@ -67,6 +67,54 @@ defmodule AshA2A.Transport.Principal do
 
   def from_metadata(_metadata), do: :anonymous
 
+  @doc """
+  Whether anonymous callers are admitted. A boolean `:allow_anonymous` in
+  `opts` (map or keyword) wins; absent/nil falls back to
+  `config :ash_a2a, :allow_anonymous` (default `false`; non-`true` junk is
+  `false`). Resolved at call time.
+  """
+  @spec allow_anonymous?(map() | keyword() | term()) :: boolean()
+  def allow_anonymous?(opts) do
+    case opt(opts, :allow_anonymous) do
+      value when is_boolean(value) -> value
+      _absent -> Application.get_env(:ash_a2a, :allow_anonymous, false) == true
+    end
+  end
+
+  defp opt(%{} = opts, key), do: Map.get(opts, key)
+
+  defp opt(opts, key) when is_list(opts),
+    do: if(Keyword.keyword?(opts), do: Keyword.get(opts, key))
+
+  defp opt(_opts, _key), do: nil
+
+  @doc """
+  Fail-closed caller gate: returns `conn` unchanged when anonymous callers are
+  allowed (`allow_anonymous?/1`) or a verified identity is bound at
+  `conn.private[:a2a][:auth]`; otherwise halts with a 401 carrying
+  `www-authenticate: Bearer realm="a2a"` and the unauthenticated body in
+  `format`.
+  """
+  @spec require_caller(Plug.Conn.t(), map() | keyword(), :jsonrpc | :http_json) :: Plug.Conn.t()
+  def require_caller(conn, opts, format \\ :jsonrpc) do
+    if allow_anonymous?(opts) or identified?(conn) do
+      conn
+    else
+      conn
+      |> Plug.Conn.put_resp_header("www-authenticate", ~s(Bearer realm="a2a"))
+      |> Plug.Conn.put_resp_content_type("application/json")
+      |> Plug.Conn.send_resp(401, AshA2A.Protocol.Plug.Auth.unauthenticated_body(format))
+      |> Plug.Conn.halt()
+    end
+  end
+
+  defp identified?(conn) do
+    case conn.private |> Map.get(:a2a, %{}) |> Map.get(:auth) do
+      %{identity: id} when not is_nil(id) -> true
+      _ -> false
+    end
+  end
+
   @tenant_keys ["ash_a2a.tenant", "a2a.tenant"]
 
   @doc """
@@ -137,31 +185,159 @@ defmodule AshA2A.Transport.Principal do
   # A bare binary identity is typically the raw bearer credential: never embed
   # it, key by a SHA-256 prefix instead.
   def key(identity) when is_binary(identity) do
-    "id:" <>
-      (:crypto.hash(:sha256, identity) |> Base.encode16(case: :lower) |> binary_part(0, 16))
+    "id:" <> hmac_hex("bearer", identity, 16)
   end
 
   def key(identity) when is_map(identity) do
-    case Application.get_env(:ash_a2a, :principal_claims) do
-      claims when is_list(claims) and claims != [] -> all_claims(identity, claims)
-      _default -> identity |> first_claim(@default_claims) |> scope_issuer(identity)
+    scope = scheme_scope(identity)
+    identity = unwrap(identity)
+
+    if unidentified_key?(identity) do
+      unidentified_key(identity, scope)
+    else
+      case Application.get_env(:ash_a2a, :principal_claims) do
+        claims when is_list(claims) and claims != [] ->
+          all_claims(identity, claims, scope)
+
+        _default ->
+          identity |> first_claim(@default_claims, scope) |> scope_issuer(identity)
+      end
     end
   end
 
-  def key(identity), do: digest(identity)
+  def key(identity), do: digest(identity, "term")
 
-  defp all_claims(identity, claims) do
+  # Scheme/issuer scope folded into keyed digests (never into readable
+  # `sub:`/`id:` keys, whose format is pinned): an API-key digest and a JWT
+  # digest over equal bytes can never collide.
+  defp scheme_scope(identity) do
+    kind = AshA2A.MetadataKey.get(identity, :scheme_kind)
+    scheme = AshA2A.MetadataKey.get(identity, :scheme)
+    iss = AshA2A.MetadataKey.get(identity, :iss)
+    inspect({kind, scheme, iss})
+  end
+
+  # Keyed HMAC-SHA256, domain-separated by `domain`. Same secret precedence as
+  # the API-key identity path in `AshA2A.Protocol.Plug.SecurityValidators`
+  # (`:api_key_identity_secret`, then `:standing_ledger_key`, then per-VM
+  # random); that accessor is private, so the precedence is mirrored here.
+  defp hmac_hex(domain, data, len) do
+    :crypto.mac(:hmac, :sha256, identity_secret(), [domain, 0, data])
+    |> Base.encode16(case: :lower)
+    |> binary_part(0, len)
+  end
+
+  defp identity_secret do
+    case Application.get_env(:ash_a2a, :api_key_identity_secret) do
+      secret when is_binary(secret) and byte_size(secret) >= 16 ->
+        secret
+
+      _ ->
+        case Application.get_env(:ash_a2a, :standing_ledger_key) do
+          ledger when is_binary(ledger) and byte_size(ledger) >= 16 ->
+            :crypto.mac(:hmac, :sha256, ledger, "ash_a2a/principal_identity/v1")
+
+          _ ->
+            vm_random_secret()
+        end
+    end
+  end
+
+  defp vm_random_secret do
+    flag = {__MODULE__, :principal_identity_secret}
+
+    case :persistent_term.get(flag, nil) do
+      nil ->
+        :global.trans(
+          {:ash_a2a_principal_secret, self()},
+          fn ->
+            case :persistent_term.get(flag, nil) do
+              nil ->
+                secret = :crypto.strong_rand_bytes(32)
+                :persistent_term.put(flag, secret)
+                secret
+
+              secret ->
+                secret
+            end
+          end,
+          [node()]
+        )
+        |> case do
+          secret when is_binary(secret) -> secret
+          _ -> :persistent_term.get(flag, nil) || vm_random_secret()
+        end
+
+      secret ->
+        secret
+    end
+  end
+
+  # `Auth.build_identity/2` wraps the verifier result as
+  # `%{scheme: name, identity: inner}`; the subject claims live in `inner`.
+  # Descend while the outer map carries no subject claim of its own.
+  defp unwrap(identity) do
+    if claim(identity, :sub) == nil and claim(identity, :id) == nil do
+      case AshA2A.MetadataKey.get(identity, :identity) do
+        inner when is_map(inner) -> unwrap(inner)
+        _other -> identity
+      end
+    else
+      identity
+    end
+  end
+
+  # An API-key result (`scheme_kind: :key`) with no `sub`/`id` cannot be told
+  # apart from any other configured key.
+  defp unidentified_key?(identity) do
+    AshA2A.MetadataKey.get(identity, :scheme_kind) in [:key, "key"] and
+      claim(identity, :sub) == nil and claim(identity, :id) == nil
+  end
+
+  # Documented owner `"key_unidentified:<digest>"`: deterministic, never equal
+  # to an identified owner (`sub:`/`id:`/`h:` prefixes), shared only among
+  # unidentified key callers. The verifier must supply an `id` (HMAC-keyed
+  # digest of the matched key) to get a distinct owner per key.
+  defp unidentified_key(identity, scope) do
+    warn_unidentified_once()
+
+    "key_unidentified:" <>
+      hmac_hex(
+        "unidentified_key",
+        [scope, 0, :erlang.term_to_binary(identity, [:deterministic])],
+        16
+      )
+  end
+
+  defp warn_unidentified_once do
+    flag = {__MODULE__, :warned_unidentified_key}
+
+    if :persistent_term.get(flag, false) == false do
+      :persistent_term.put(flag, true)
+
+      require Logger
+
+      Logger.warning(
+        "ash_a2a: API-key caller has no identity (`id`/`sub`); all such callers share one " <>
+          "owner. Have the verifier return an `id` derived from the matched key."
+      )
+    end
+
+    :ok
+  end
+
+  defp all_claims(identity, claims, scope) do
     values = Enum.map(claims, &claim(identity, &1))
 
     if Enum.all?(values, &(&1 != nil)) do
       Enum.map_join(Enum.zip(claims, values), "|", fn {c, v} -> "#{c}:#{escape(v)}" end)
     else
-      digest(identity)
+      digest(identity, scope)
     end
   end
 
-  defp first_claim(identity, claims) do
-    Enum.find_value(claims, digest(identity), fn c ->
+  defp first_claim(identity, claims, scope) do
+    Enum.find_value(claims, digest(identity, scope), fn c ->
       case claim(identity, c) do
         nil -> nil
         value -> "#{c}:#{escape(value)}"
@@ -195,9 +371,8 @@ defmodule AshA2A.Transport.Principal do
     value |> String.replace("%", "%25") |> String.replace("|", "%7C")
   end
 
-  defp digest(identity) do
+  defp digest(identity, scope) do
     "h:" <>
-      (:crypto.hash(:sha256, :erlang.term_to_binary(identity, [:deterministic]))
-       |> Base.encode16(case: :lower))
+      hmac_hex("digest", [scope, 0, :erlang.term_to_binary(identity, [:deterministic])], 64)
   end
 end

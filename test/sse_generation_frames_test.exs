@@ -50,6 +50,7 @@ defmodule AshA2A.SseGenerationFramesTest do
       conn(:post, "/", body)
       |> put_req_header("content-type", "application/json")
       |> put_req_header("a2a-version", version)
+      |> AshA2A.Protocol.Plug.Auth.put_identity(%{identity: "alice"})
       |> AshA2A.Protocol.Plug.call(plug_opts)
 
     for "data: " <> json <- String.split(conn.resp_body, "\n", trim: true),

@@ -416,7 +416,8 @@ defmodule AshA2A.Protocol.V1AuthRequiredStateTest do
     plug_opts =
       AshA2A.Protocol.Plug.init(
         agent: agent,
-        base_url: "http://localhost:4000/a2a"
+        base_url: "http://localhost:4000/a2a",
+        authorize_task: :allow_all
       )
 
     conn

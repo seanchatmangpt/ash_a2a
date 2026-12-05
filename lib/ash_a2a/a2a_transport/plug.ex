@@ -73,6 +73,7 @@ defmodule AshA2A.A2ATransport.Plug do
   alias AshA2A.Protocol.JSONRPC.{Error, Request, Response}
   alias AshA2A.A2ATransport
   alias AshA2A.A2ATransport.{ExtendedCard, Ownership, PushConfigRPC, SSE, TaskEvents}
+  alias AshA2A.Transport.Principal
 
   # Mirrors AshA2A.Protocol.JSONRPC's private @method_aliases (deps/a2a/lib/a2a/jsonrpc.ex);
   # test/ash_a2a/a2a_transport/spec_mapping_doc_test.exs fails on drift.
@@ -120,17 +121,19 @@ defmodule AshA2A.A2ATransport.Plug do
         :heartbeat_ms,
         :max_idle_ms,
         :max_body_bytes,
-        :strict_pascal_case
+        :strict_pascal_case,
+        :allow_anonymous
       ])
 
     %{
-      a2a: AshA2A.Protocol.Plug.init(a2a),
+      a2a: AshA2A.Protocol.Plug.init(a2a ++ Keyword.take(own, [:allow_anonymous])),
       strict_pascal_case: Keyword.get(own, :strict_pascal_case, false) == true,
       transport: Keyword.get(own, :transport, A2ATransport.default_name()),
       push_notifications: Keyword.get(own, :push_notifications, false),
       extended_card: validate_provider!(Keyword.get(own, :extended_card)),
       sse: Keyword.take(own, [:heartbeat_ms, :max_idle_ms]),
-      max_body_bytes: Keyword.get(own, :max_body_bytes, 8_000_000)
+      max_body_bytes: Keyword.get(own, :max_body_bytes, 8_000_000),
+      allow_anonymous: Keyword.get(own, :allow_anonymous)
     }
   end
 
@@ -160,13 +163,28 @@ defmodule AshA2A.A2ATransport.Plug do
     do: AshA2A.Protocol.Plug.call(conn, advertise(opts))
 
   defp do_call(%{method: "POST", path_info: path} = conn, %{a2a: %{json_rpc_path: path}} = opts) do
-    case read_json(conn, opts) do
-      {:ok, decoded, conn} -> route(conn, decoded, opts)
-      {:error, error, conn} -> send_json(conn, Response.error(nil, error))
+    conn = Principal.require_caller(conn, opts)
+
+    if conn.halted do
+      conn
+    else
+      # Gate passed (identity bound or allow_anonymous): mark so the inner
+      # Protocol.Plug does not re-gate delegated methods with divergent opts.
+      conn = mark_caller_checked(conn)
+
+      case read_json(conn, opts) do
+        {:ok, decoded, conn} -> route(conn, decoded, opts)
+        {:error, error, conn} -> send_json(conn, Response.error(nil, error))
+      end
     end
   end
 
   defp do_call(conn, opts), do: AshA2A.Protocol.Plug.call(conn, opts.a2a)
+
+  defp mark_caller_checked(conn) do
+    a2a = conn.private |> Map.get(:a2a, %{}) |> Map.put(:caller_checked, true)
+    put_private(conn, :a2a, a2a)
+  end
 
   # -- routing ------------------------------------------------------------------
 
@@ -393,7 +411,7 @@ defmodule AshA2A.A2ATransport.Plug do
       # returns the struct; the wire needs the JSON map). A bare
       # `AshA2A.Protocol.Agent` (no owner-scoped clause) makes GenServer.call
       # EXIT — caught below and delegated, preserving its documented behavior.
-      case GenServer.call(opts.a2a.agent, {:ash_a2a_list_tasks, principal, req.params}) do
+      case list_call(opts.a2a.agent, principal, req.params) do
         {:ok, %{tasks: tasks} = result} ->
           wire_tasks =
             Enum.map(tasks, fn task ->
@@ -430,8 +448,9 @@ defmodule AshA2A.A2ATransport.Plug do
 
         {:error, :unsupported} ->
           # Bare `AshA2A.Protocol.Agent` — the typed (non-lethal) branch of
-          # the same refusal the `catch :exit` backstop answers below; the
-          # agent now survives the probe and keeps serving later requests.
+          # the same refusal the `catch :exit` backstop answers below. Note the
+          # backstop path's probe CRASHES a hand-written GenServer agent (the
+          # FunctionClauseError kills it; its supervisor restarts it).
           commit_list_refusal(
             :unsupported_profile,
             :unsupported,
@@ -441,6 +460,20 @@ defmodule AshA2A.A2ATransport.Plug do
           )
 
           send_json(conn, Response.error(req.id, Error.unsupported_operation()))
+
+        {:error, {:agent_exit, _} = reason} ->
+          commit_list_refusal(
+            :blocked_unknown,
+            :agent_unavailable,
+            principal,
+            {:list, principal},
+            -32_000
+          )
+
+          send_json(
+            conn,
+            Response.error(req.id, AshA2A.Transport.Plug.agent_unavailable_error(reason))
+          )
 
         {:error, reason} ->
           commit_list_refusal(
@@ -463,22 +496,6 @@ defmodule AshA2A.A2ATransport.Plug do
       # Client-side encode failures fall back to the vendored delegate
       # rather than killing the connection with an empty body.
       _ -> delegate_fallback(conn, req, opts)
-    catch
-      # A bare `AshA2A.Protocol.Agent` (no owner-scoped clause) makes the
-      # GenServer.call EXIT server-side (FunctionClauseError raised in the
-      # agent's handle_call reaches the client as an exit). Answer the typed
-      # refusal instead of delegating into the vendored plug's own crash
-      # (observed -32700 on this exact path).
-      :exit, _exit ->
-        commit_list_refusal(
-          :unsupported_profile,
-          :unsupported,
-          principal,
-          {:list, principal},
-          -32_004
-        )
-
-        send_json(conn, Response.error(req.id, Error.unsupported_operation()))
     end
   end
 
@@ -486,6 +503,49 @@ defmodule AshA2A.A2ATransport.Plug do
     do: if_owned(conn, req, req.params["id"], opts, &delegate(&1, raw, opts))
 
   defp dispatch(conn, _req, raw, opts), do: delegate(conn, raw, opts)
+
+  # Only the agent call is exit-guarded. A bare `AshA2A.Protocol.Agent` (no
+  # owner-scoped clause) makes the call EXIT with a FunctionClauseError: that
+  # is the typed unsupported-operation refusal. Any other exit (noproc,
+  # timeout, killed agent) is an unavailable agent, answered as -32000.
+  defp list_call(agent, principal, params) do
+    GenServer.call(agent, {:ash_a2a_list_tasks, principal, params})
+  catch
+    :exit, reason ->
+      if function_clause_exit?(reason),
+        do: {:error, :unsupported},
+        else: {:error, {:agent_exit, reason}}
+  end
+
+  # True only when the exit is a FunctionClauseError raised by the agent's own
+  # `handle_call/3` head for the `{:ash_a2a_list_tasks, ...}` message. A
+  # clause failure inside a helper (top frame is not handle_call/3) or for a
+  # different message is an agent crash, not an unsupported profile, and falls
+  # through to the UNAVAILABLE (-32000) branch. Shapes (GenServer wraps the
+  # reason as `{reason, {GenServer, :call, _}}`):
+  #   * normalized `%FunctionClauseError{function: :handle_call, arity: 3, args: [msg | _]}`
+  #   * raw VM `:function_clause` with stacktrace head `{_, :handle_call, [msg | _], _}`
+  # Unknown shapes (nil args, other functions) are NOT matched.
+  defp function_clause_exit?({{reason, stack}, {GenServer, :call, _}}),
+    do: function_clause_exit?({reason, stack})
+
+  defp function_clause_exit?(
+         {%FunctionClauseError{function: :handle_call, arity: 3, args: [msg | _]}, _stack}
+       ),
+       do: list_message?(msg)
+
+  defp function_clause_exit?(
+         {:function_clause, [{_mod, :handle_call, [msg | _] = args, _loc} | _]}
+       )
+       when length(args) == 3,
+       do: list_message?(msg)
+
+  defp function_clause_exit?(_), do: false
+
+  defp list_message?(msg) when is_tuple(msg) and tuple_size(msg) > 0,
+    do: elem(msg, 0) == :ash_a2a_list_tasks
+
+  defp list_message?(_), do: false
 
   # Additive committed refusal receipt (L175, mirroring the protocol plug's
   # L153 shape, see `AshA2A.Semantic.Refusal.commit/2`): every rejection in
@@ -654,7 +714,13 @@ defmodule AshA2A.A2ATransport.Plug do
         send_json(conn, Response.error(req.id, Error.task_not_found()))
 
       {:error, :unavailable} ->
-        send_json(conn, Response.error(req.id, Error.internal_error("agent unavailable")))
+        send_json(
+          conn,
+          Response.error(
+            req.id,
+            AshA2A.Transport.Plug.agent_unavailable_error(:owner_fetch_unavailable)
+          )
+        )
     end
   end
 
@@ -666,6 +732,16 @@ defmodule AshA2A.A2ATransport.Plug do
     case opts.a2a.authorize_task do
       nil ->
         nil
+
+      # Protocol.Plug.init resolves an omitted seam to :deny (task operations
+      # are refused unless the caller opts in); an explicit :allow_all leaves
+      # ownership (Transport.Runtime) as the enforcement, no extra authorizer.
+      :allow_all ->
+        nil
+
+      :deny ->
+        {fn _operation, _task, _context -> :denied end,
+         %{metadata: resolved_metadata(conn, opts), params: %{}}}
 
       auth ->
         params = if is_map(req.params), do: req.params, else: %{}
@@ -771,7 +847,17 @@ defmodule AshA2A.A2ATransport.Plug do
 
   defp call_opts(params, metadata) do
     metadata =
-      if is_map(params["metadata"]), do: Map.merge(metadata, params["metadata"]), else: metadata
+      if is_map(params["metadata"]) do
+        client =
+          Map.drop(
+            params["metadata"],
+            ["a2a.auth", AshA2A.Transport.Runtime.owner_key(), "ash_a2a.tenant", "a2a.tenant"]
+          )
+
+        Map.merge(metadata, client)
+      else
+        metadata
+      end
 
     []
     |> put_some(:task_id, params["id"])

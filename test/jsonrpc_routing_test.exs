@@ -26,7 +26,16 @@ defmodule AshA2A.JSONRPCRoutingTest do
   def provider(identity, card), do: {:ok, Map.put(card, "w9_sub", identity.sub)}
 
   defp opts(agent, extra \\ []),
-    do: TransportPlug.init([agent: agent, base_url: "http://x/a2a"] ++ extra)
+    do:
+      TransportPlug.init(
+        [
+          agent: agent,
+          base_url: "http://x/a2a",
+          authorize_task: :allow_all,
+          allow_anonymous: true
+        ] ++
+          extra
+      )
 
   defp message do
     {:ok, encoded} = AshA2A.Protocol.JSON.encode(AshA2A.Protocol.Message.new_user("hi"))
@@ -132,7 +141,8 @@ defmodule AshA2A.JSONRPCRoutingTest do
     end
 
     test "routes to tasks/resubscribe on Transport.Plug (unknown task -> -32001)", %{agent: agent} do
-      o = AshA2A.Transport.Plug.init(agent: agent, base_url: "http://x/a2a")
+      o =
+        AshA2A.Transport.Plug.init(agent: agent, base_url: "http://x/a2a", allow_anonymous: true)
 
       assert code(rpc(AshA2A.Transport.Plug, o, "tasks/subscribe", %{"id" => "no-such-task"})) ==
                -32_001
@@ -231,7 +241,8 @@ defmodule AshA2A.JSONRPCRoutingTest do
     end
 
     test "Transport.Plug answers -32003 for push methods (no provider)", %{agent: agent} do
-      o = AshA2A.Transport.Plug.init(agent: agent, base_url: "http://x/a2a")
+      o =
+        AshA2A.Transport.Plug.init(agent: agent, base_url: "http://x/a2a", allow_anonymous: true)
 
       for {method, params} <- @push_methods do
         assert code(rpc(AshA2A.Transport.Plug, o, method, params)) == -32_003, method

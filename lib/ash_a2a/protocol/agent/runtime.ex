@@ -10,7 +10,11 @@ defmodule AshA2A.Protocol.Agent.Runtime do
   """
   @spec run_cancel(module(), AshA2A.Protocol.Agent.context()) :: :ok | {:error, String.t()}
   def run_cancel(module, context) do
-    apply(module, :handle_cancel, [context])
+    case apply(module, :handle_cancel, [context]) do
+      :ok -> :ok
+      {:error, reason} when is_binary(reason) -> {:error, reason}
+      _other -> {:error, "cancel_failed"}
+    end
   end
 
   @doc """
@@ -71,6 +75,19 @@ defmodule AshA2A.Protocol.Agent.Runtime do
     {:ok, run_task(module, message, task, state, extensions)}
   end
 
+  @stream_too_large :stream_too_large
+  @default_max_chunks 10_000
+  @default_max_bytes 64 * 1024 * 1024
+
+  # Caps on what one wrapped stream may accumulate. Application env
+  # `:ash_a2a, :max_stream_chunks` / `:max_stream_bytes`; exceeding either
+  # halts the stream with outcome `{:refused, :stream_too_large}`.
+  defp max_chunks,
+    do: Application.get_env(:ash_a2a, :max_stream_chunks, @default_max_chunks)
+
+  defp max_bytes,
+    do: Application.get_env(:ash_a2a, :max_stream_bytes, @default_max_bytes)
+
   @doc """
   Wraps a stream so that consuming it stores every chunk and, at the end,
   notifies the agent GenServer to finalize the task.
@@ -110,26 +127,42 @@ defmodule AshA2A.Protocol.Agent.Runtime do
     # on no other, whoever reports it first.
     Stream.transform(
       enum,
-      fn -> {nil, [], :incomplete} end,
-      fn part, {pending, acc, outcome} ->
-        case pending do
-          nil ->
-            {[], {{:chunk, part}, [part | acc], outcome}}
+      fn -> {nil, [], :incomplete, {0, 0}} end,
+      fn part, {pending, acc, outcome, {count, bytes}} ->
+        size = :erlang.external_size(part)
 
-          {:chunk, held} ->
-            store_chunk(server, task_id, artifact_id, held, false)
-            {[held], {{:chunk, part}, [part | acc], outcome}}
+        if count + 1 > max_chunks() or bytes + size > max_bytes() do
+          # Typed refusal: stop consuming, keep what was accumulated, and let
+          # the closing notification fold the task as failed (outcome is not
+          # :complete). The over-cap part is dropped, never accumulated.
+          :telemetry.execute([:a2a, :stream, :refused], %{count: count, bytes: bytes}, %{
+            task_id: task_id,
+            reason: @stream_too_large
+          })
+
+          {:halt, {pending, acc, {:refused, @stream_too_large}, {count, bytes}}}
+        else
+          totals = {count + 1, bytes + size}
+
+          case pending do
+            nil ->
+              {[], {{:chunk, part}, [part | acc], outcome, totals}}
+
+            {:chunk, held} ->
+              store_chunk(server, task_id, artifact_id, held, false)
+              {[held], {{:chunk, part}, [part | acc], outcome, totals}}
+          end
         end
       end,
       fn
-        {{:chunk, held}, acc, _outcome} ->
+        {{:chunk, held}, acc, _outcome, totals} ->
           store_chunk(server, task_id, artifact_id, held, true)
-          {[held], {nil, acc, :complete}}
+          {[held], {nil, acc, :complete, totals}}
 
-        {nil, acc, _outcome} ->
-          {[], {nil, acc, :complete}}
+        {nil, acc, _outcome, totals} ->
+          {[], {nil, acc, :complete, totals}}
       end,
-      fn {_pending, acc, outcome} ->
+      fn {_pending, acc, outcome, _totals} ->
         # A chunk still held here (the stream raised or was abandoned) was
         # never stored; `finish_stream_artifact/2` folds it.
         parts = Enum.reverse(acc)
@@ -163,11 +196,16 @@ defmodule AshA2A.Protocol.Agent.Runtime do
       if server == self() do
         :not_stored
       else
-        try do
-          GenServer.call(server, {:stream_chunk, task_id, artifact_id, part, last?}, 15_000)
-        catch
-          :exit, _ -> :not_stored
-        end
+        # A legitimate "not stored" (task already terminal/cancelled) is a
+        # normal reply from the agent, never an exit. An exit here means the
+        # agent is dead or unreachable (noproc/shutdown/timeout): it propagates
+        # to the consuming transport, which ends the stream with a typed
+        # UNAVAILABLE error instead of completing a task whose agent is gone.
+        GenServer.call(
+          server,
+          {:stream_chunk, task_id, artifact_id, part, last?},
+          Application.get_env(:ash_a2a, :stream_chunk_call_timeout_ms, 15_000)
+        )
       end
 
     case reply do
@@ -234,9 +272,8 @@ defmodule AshA2A.Protocol.Agent.Runtime do
 
     reply =
       :telemetry.span([:a2a, :agent, :message], meta, fn ->
-        result = module.handle_message(message, context)
-        reply_type = elem(result, 0)
-        {result, Map.put(meta, :reply_type, reply_type)}
+        result = safe_handle_message(module, message, context)
+        {result, Map.put(meta, :reply_type, reply_type(result))}
       end)
 
     case handle_reply(reply, task) do
@@ -245,11 +282,25 @@ defmodule AshA2A.Protocol.Agent.Runtime do
     end
   end
 
+  # A raising/throwing/exiting handler propagates: the worker supervisor maps the
+  # exit to the pinned opaque -32603 `internal_error` (see At5HardeningTest).
+  defp safe_handle_message(module, message, context) do
+    module.handle_message(message, context)
+  end
+
+  defp reply_type(result) when is_tuple(result) and tuple_size(result) > 0, do: elem(result, 0)
+  defp reply_type(_), do: :invalid_reply
+
   defp handle_reply({:reply, parts}, task) do
     artifact = Artifact.new(parts)
     agent_msg = Message.new_agent(parts)
     {task, _artifact} = Task.Generation.record_artifact(task, artifact, true)
-    task = %{task | history: task.history ++ [agent_msg]}
+
+    task = %{
+      task
+      | history: Task.Generation.cap_history(task.history ++ [agent_msg], Task.Generation.cap())
+    }
+
     State.transition(task, :completed)
   end
 
@@ -265,7 +316,12 @@ defmodule AshA2A.Protocol.Agent.Runtime do
 
   defp handle_reply({:input_required, parts}, task) do
     agent_msg = Message.new_agent(parts)
-    task = %{task | history: task.history ++ [agent_msg]}
+
+    task = %{
+      task
+      | history: Task.Generation.cap_history(task.history ++ [agent_msg], Task.Generation.cap())
+    }
+
     State.transition(task, :input_required, agent_msg)
   end
 
@@ -295,6 +351,12 @@ defmodule AshA2A.Protocol.Agent.Runtime do
         error_msg = Message.new_agent("Error: #{inspect(reason)}")
         State.transition(task, :failed, error_msg)
     end
+  end
+
+  # Unknown reply shape from the agent: fail the task, never raise.
+  defp handle_reply(other, task) do
+    ref = SafeError.internal(:invalid_agent_reply, {:invalid_reply, reply_type(other)})
+    State.transition(task, :failed, Message.new_agent("Error: #{inspect(ref)}"))
   end
 
   # Reasons that mean "the caller lacks the credentials to continue": the

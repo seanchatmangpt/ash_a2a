@@ -41,6 +41,8 @@ if Code.ensure_loaded?(Plug) and Code.ensure_loaded?(Joken) do
     - `:audience` — Expected audience claim (optional)
     - `:required_claims` — List of claim names that must be present (default: `["sub"]`)
     - `:clock_skew` — Allowed clock skew in seconds (default: 60)
+    - `:require_exp` — Refuse tokens without an `exp` claim (default: `true`; pass
+      `false` to opt out and accept non-expiring tokens)
 
     This module is only compiled when both `:plug` and `:joken` are available.
     """
@@ -52,6 +54,7 @@ if Code.ensure_loaded?(Plug) and Code.ensure_loaded?(Joken) do
             audience: String.t() | nil,
             required_claims: [String.t()],
             clock_skew: non_neg_integer(),
+            require_exp: boolean(),
             jwks: map() | nil,
             oidc_issuer: String.t() | nil,
             jwks_ttl: non_neg_integer()
@@ -86,6 +89,7 @@ if Code.ensure_loaded?(Plug) and Code.ensure_loaded?(Joken) do
         audience: Keyword.get(opts, :audience),
         required_claims: Keyword.get(opts, :required_claims, ["sub"]),
         clock_skew: Keyword.get(opts, :clock_skew, 60),
+        require_exp: Keyword.get(opts, :require_exp, true),
         jwks: Keyword.get(opts, :jwks),
         oidc_issuer: Keyword.get(opts, :oidc_issuer),
         jwks_ttl: Keyword.get(opts, :jwks_ttl, 300)
@@ -135,7 +139,8 @@ if Code.ensure_loaded?(Plug) and Code.ensure_loaded?(Joken) do
             jwks: jwks,
             algorithms: "RS256",
             required_claims: config.required_claims,
-            clock_skew: config.clock_skew
+            clock_skew: config.clock_skew,
+            require_exp: Map.get(config, :require_exp, true)
           ]
           |> maybe_put(:issuer, config.issuer || Map.get(config, :oidc_issuer))
           |> maybe_put(:audience, config.audience)
@@ -208,7 +213,8 @@ if Code.ensure_loaded?(Plug) and Code.ensure_loaded?(Joken) do
       with :ok <- validate_required_claims(claims, config.required_claims),
            :ok <- validate_issuer(claims, config.issuer),
            :ok <- validate_audience(claims, config.audience),
-           :ok <- validate_expiration(claims, config.clock_skew),
+           :ok <-
+             validate_expiration(claims, config.clock_skew, Map.get(config, :require_exp, true)),
            :ok <- validate_not_before(claims, config.clock_skew) do
         :ok
       end
@@ -251,10 +257,10 @@ if Code.ensure_loaded?(Plug) and Code.ensure_loaded?(Joken) do
       end
     end
 
-    defp validate_expiration(claims, clock_skew) do
+    defp validate_expiration(claims, clock_skew, require_exp) do
       case Map.get(claims, "exp") do
         nil ->
-          :ok
+          if require_exp, do: {:error, "missing required claims: exp"}, else: :ok
 
         exp when is_number(exp) ->
           now = System.system_time(:second)

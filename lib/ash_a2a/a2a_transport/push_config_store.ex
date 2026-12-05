@@ -30,6 +30,8 @@ defmodule AshA2A.A2ATransport.PushConfigStore do
 
   use GenServer
 
+  @call_timeout 5_000
+
   @type config :: %{
           required(:id) => String.t(),
           required(:task_id) => String.t(),
@@ -48,7 +50,11 @@ defmodule AshA2A.A2ATransport.PushConfigStore do
 
   @doc "Stores (inserts or replaces) `config` for its task."
   @spec put(GenServer.server(), map()) :: {:ok, config()} | {:error, atom(), String.t()}
-  def put(store, config), do: GenServer.call(store, {:put, config})
+  def put(store, config) do
+    GenServer.call(store, {:put, config}, @call_timeout)
+  catch
+    :exit, _ -> {:error, :store_unavailable, "push config store unavailable"}
+  end
 
   @doc "Fetches one config, or the first config of the task when `config_id` is nil."
   @spec get(GenServer.server(), String.t(), String.t() | nil) :: {:ok, config()} | :error
@@ -77,12 +83,21 @@ defmodule AshA2A.A2ATransport.PushConfigStore do
   end
 
   @doc "Deletes one config. Returns `:error` when it did not exist."
-  @spec delete(GenServer.server(), String.t(), String.t()) :: :ok | :error
-  def delete(store, task_id, config_id), do: GenServer.call(store, {:delete, task_id, config_id})
+  @spec delete(GenServer.server(), String.t(), String.t()) ::
+          :ok | :error | {:error, :store_unavailable}
+  def delete(store, task_id, config_id) do
+    GenServer.call(store, {:delete, task_id, config_id}, @call_timeout)
+  catch
+    :exit, _ -> {:error, :store_unavailable}
+  end
 
   @doc "Deletes every config of `task_id` (called when a terminal task's log is swept)."
-  @spec delete_task(GenServer.server(), String.t()) :: :ok
-  def delete_task(store, task_id), do: GenServer.call(store, {:delete_task, task_id})
+  @spec delete_task(GenServer.server(), String.t()) :: :ok | {:error, :store_unavailable}
+  def delete_task(store, task_id) do
+    GenServer.call(store, {:delete_task, task_id}, @call_timeout)
+  catch
+    :exit, _ -> {:error, :store_unavailable}
+  end
 
   # The table is a named table carrying the store's registered (atom) name.
   defp table(store) when is_atom(store), do: store
@@ -99,7 +114,12 @@ defmodule AshA2A.A2ATransport.PushConfigStore do
         read_concurrency: true
       ])
 
-    {:ok, %{table: table, max_per_task: Keyword.get(opts, :max_per_task, 16)}}
+    {:ok,
+     %{
+       table: table,
+       max_per_task: Keyword.get(opts, :max_per_task, 16),
+       max_total: Keyword.get(opts, :max_total, 4096)
+     }}
   end
 
   @impl true
@@ -108,14 +128,19 @@ defmodule AshA2A.A2ATransport.PushConfigStore do
     existing = :ets.match_object(state.table, {{config.task_id, :_}, :_})
     replacing? = :ets.member(state.table, key)
 
-    if not replacing? and length(existing) >= state.max_per_task do
-      {:reply,
-       {:error, :refused_push_config_limit,
-        "task #{config.task_id} already has #{state.max_per_task} push configs"}, state}
-    else
-      record = Map.put_new(config, :inserted_at, DateTime.utc_now())
-      true = :ets.insert(state.table, {key, record})
-      {:reply, {:ok, record}, state}
+    cond do
+      not replacing? and length(existing) >= state.max_per_task ->
+        {:reply,
+         {:error, :refused_push_config_limit,
+          "task #{config.task_id} already has #{state.max_per_task} push configs"}, state}
+
+      not replacing? and :ets.info(state.table, :size) >= state.max_total ->
+        {:reply,
+         {:error, :refused_push_config_limit,
+          "store already holds #{state.max_total} push configs"}, state}
+
+      true ->
+        do_put(config, key, state)
     end
   end
 
@@ -135,7 +160,14 @@ defmodule AshA2A.A2ATransport.PushConfigStore do
     {:reply, :ok, state}
   end
 
+  defp do_put(config, key, state) do
+    record = Map.put_new(config, :inserted_at, DateTime.utc_now())
+    true = :ets.insert(state.table, {key, record})
+    {:reply, {:ok, record}, state}
+  end
+
   @doc false
   # S42 refusal totality: every typed refusal this module returns is classified.
-  def __sa2a_refusal_codes__, do: %{refused_push_config_limit: :refused_bounds}
+  def __sa2a_refusal_codes__,
+    do: %{refused_push_config_limit: :refused_bounds, store_unavailable: :blocked_resource}
 end

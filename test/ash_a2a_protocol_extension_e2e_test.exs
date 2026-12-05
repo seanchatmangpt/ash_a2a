@@ -71,7 +71,25 @@ defmodule AshA2A.ProtocolExtensionE2ETest do
     |> Plug.Test.conn("/", body)
     |> Plug.Conn.put_req_header("content-type", "application/json")
     |> Plug.Conn.merge_req_headers(req_headers)
+    |> authenticate()
     |> AshA2A.Protocol.Plug.call(plug_opts)
+  end
+
+  # Explicit transport authentication (`allow_anonymous` is false suite-wide): a
+  # real Bearer credential verified by a real AshA2A.Protocol.Plug.Auth pass.
+  defp authenticate(conn) do
+    opts =
+      AshA2A.Protocol.Plug.Auth.init(
+        schemes: %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}},
+        verify: fn
+          "bearer_auth", "w06-valid-token", _conn -> {:ok, %{id: "w06-user"}}
+          _scheme, _credential, _conn -> {:error, "invalid token"}
+        end
+      )
+
+    conn
+    |> Plug.Conn.put_req_header("authorization", "Bearer w06-valid-token")
+    |> AshA2A.Protocol.Plug.Auth.call(opts)
   end
 
   defp message do
@@ -231,9 +249,12 @@ defmodule AshA2A.ProtocolExtensionE2ETest do
     base = [agent: agent, base_url: "http://localhost:4000/a2a", extensions: [@passport]]
 
     [
-      {"Protocol.Plug", AshA2A.Protocol.Plug, AshA2A.Protocol.Plug.init(base)},
+      {"Protocol.Plug", AshA2A.Protocol.Plug,
+       AshA2A.Protocol.Plug.init(base ++ [authorize_task: :allow_all])},
       {"A2ATransport.Plug", AshA2A.A2ATransport.Plug,
-       AshA2A.A2ATransport.Plug.init(base ++ [push_notifications: true])},
+       AshA2A.A2ATransport.Plug.init(
+         base ++ [authorize_task: :allow_all, push_notifications: true]
+       )},
       {"Transport.Plug", AshA2A.Transport.Plug, AshA2A.Transport.Plug.init(base)}
     ]
   end
@@ -273,6 +294,7 @@ defmodule AshA2A.ProtocolExtensionE2ETest do
     |> Plug.Test.conn("/", body)
     |> Plug.Conn.put_req_header("content-type", "application/json")
     |> Plug.Conn.merge_req_headers(req_headers)
+    |> authenticate()
     |> mod.call(opts)
   end
 

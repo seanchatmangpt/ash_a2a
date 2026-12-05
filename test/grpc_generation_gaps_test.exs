@@ -88,6 +88,7 @@ defmodule AshA2A.GRPCGenerationGapsTest do
          port: 0,
          handler: Handler,
          ctx: %{agent: OpenAgent, opts: %{}, transport: transport, principal: :anonymous},
+         allow_anonymous: true,
          name: name}
       )
 

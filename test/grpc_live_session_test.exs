@@ -99,6 +99,7 @@ defmodule AshA2A.GRPCLiveSessionTest do
       start_supervised!(
         {AshA2A.Transport.GRPC.Supervisor,
          port: 0,
+         allow_anonymous: true,
          handler: Handler,
          ctx: %{agent: agent, opts: %{}, transport: transport, principal: :anonymous},
          name: name}
@@ -296,5 +297,22 @@ defmodule AshA2A.GRPCLiveSessionTest do
     assert {:ok, replies} = Stub.subscribe_to_task(ch, req, @v11 ++ [timeout: 10_000])
     assert [{:ok, %Pb.StreamResponse{payload: {:task, %Pb.Task{id: id}}}}] = Enum.take(replies, 1)
     assert id == task.id
+  end
+
+  test "SubscribeToTask rejects negative lastSeenGeneration with INVALID_ARGUMENT", %{
+    transport: t
+  } do
+    ch = connect(LiveAgent, t, __MODULE__.NegLastSeenSup)
+    task = new_task(ch)
+
+    req = %Pb.SubscribeToTaskRequest{id: task.id, last_seen_generation: -1}
+
+    case Stub.subscribe_to_task(ch, req, @v11 ++ [timeout: 10_000]) do
+      {:error, %GRPC.RPCError{status: 3}} ->
+        :ok
+
+      {:ok, replies} ->
+        assert [{:error, %GRPC.RPCError{status: 3}}] = Enum.take(replies, 1)
+    end
   end
 end

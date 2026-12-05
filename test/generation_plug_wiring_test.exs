@@ -38,13 +38,20 @@ defmodule AshA2A.GenerationPlugWiringTest do
   end
 
   defp rpc(agent, method, params) do
-    opts = AshA2A.Protocol.Plug.init(agent: agent, base_url: "http://x/a2a")
+    opts =
+      AshA2A.Protocol.Plug.init(
+        agent: agent,
+        base_url: "http://x/a2a",
+        authorize_task: :allow_all
+      )
+
     envelope = %{"jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params}
 
     conn =
       :post
       |> Plug.Test.conn("/", Jason.encode!(envelope))
       |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> AshA2A.Protocol.Plug.Auth.put_identity(%{identity: "alice"})
       |> AshA2A.Protocol.Plug.call(opts)
 
     Jason.decode!(conn.resp_body)

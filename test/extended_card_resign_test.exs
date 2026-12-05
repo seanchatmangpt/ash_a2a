@@ -58,4 +58,13 @@ defmodule AshA2A.ExtendedCardResignTest do
     assert [_] = out["signatures"]
     assert :ok = verifies?(out, @key)
   end
+
+  test "resign fails closed (raises ArgumentError) when signing configuration is invalid" do
+    stale = public_map(@key) |> add_skill()
+    opts = %{a2a: %{agent_card_opts: [sign_with: [key: :not_a_valid_key, alg: :bogus]]}}
+
+    assert_raise ArgumentError, fn ->
+      ExtendedCard.resign(stale, opts)
+    end
+  end
 end

@@ -184,51 +184,67 @@ defmodule AshA2A.Protocol.Extension do
   @callback handle_response(Task.t() | Message.t(), params :: map(), activation()) ::
               {:ok, Task.t() | Message.t(), activation()}
 
-  @optional_callbacks init: 1, activate: 3, handle_request: 3, handle_response: 3
+  @doc """
+  Optional. Returns the extension's canonical URI without requiring `c:init/1`.
+  When implemented, `fetch/2`, `activated?/2`, and `put_metadata/3` resolve the
+  URI directly instead of calling `init([])` and `declaration/1` at runtime.
+  """
+  @callback uri() :: String.t()
+
+  @optional_callbacks uri: 0, init: 1, activate: 3, handle_request: 3, handle_response: 3
 
   # ---------------------------------------------------------------------------
   # Public helpers (used by extension authors and agent code)
   # ---------------------------------------------------------------------------
 
   @doc """
-  Fetches the activation value for the given extension module from a
-  request context. Returns `{:ok, activation}` or `:error`.
+  Fetches the activation value for the given extension module (or URI string)
+  from a request context. Returns `{:ok, activation}` or `:error`.
   """
-  @spec fetch(map(), module()) :: {:ok, activation()} | :error
-  def fetch(%{extensions: extensions}, module) when is_atom(module) do
-    Map.fetch(extensions, uri_of(module))
+  @spec fetch(map(), module() | String.t()) :: {:ok, activation()} | :error
+  def fetch(%{extensions: extensions}, module_or_uri)
+      when is_atom(module_or_uri) or is_binary(module_or_uri) do
+    Map.fetch(extensions, uri_of(module_or_uri))
   end
 
   def fetch(_ctx, _module), do: :error
 
   @doc """
-  Returns `true` if the given extension module is activated in the context.
+  Returns `true` if the given extension module (or URI string) is activated in
+  the context.
   """
-  @spec activated?(map(), module()) :: boolean()
-  def activated?(ctx, module), do: match?({:ok, _}, fetch(ctx, module))
+  @spec activated?(map(), module() | String.t()) :: boolean()
+  def activated?(ctx, module_or_uri), do: match?({:ok, _}, fetch(ctx, module_or_uri))
 
   @doc """
   Convenience for namespacing a value under an extension's URI inside the
   `metadata` field of a `Message`, `Artifact`, or `Task`.
   """
-  @spec put_metadata(Message.t() | Artifact.t() | Task.t(), module(), term()) ::
+  @spec put_metadata(Message.t() | Artifact.t() | Task.t(), module() | String.t(), term()) ::
           Message.t() | Artifact.t() | Task.t()
-  def put_metadata(%Message{} = msg, module, value) do
-    %{msg | metadata: Map.put(msg.metadata || %{}, uri_of(module), value)}
+  def put_metadata(%Message{} = msg, module_or_uri, value) do
+    %{msg | metadata: Map.put(msg.metadata || %{}, uri_of(module_or_uri), value)}
   end
 
-  def put_metadata(%Artifact{} = artifact, module, value) do
-    %{artifact | metadata: Map.put(artifact.metadata || %{}, uri_of(module), value)}
+  def put_metadata(%Artifact{} = artifact, module_or_uri, value) do
+    %{artifact | metadata: Map.put(artifact.metadata || %{}, uri_of(module_or_uri), value)}
   end
 
-  def put_metadata(%Task{} = task, module, value) do
-    %{task | metadata: Map.put(task.metadata || %{}, uri_of(module), value)}
+  def put_metadata(%Task{} = task, module_or_uri, value) do
+    %{task | metadata: Map.put(task.metadata || %{}, uri_of(module_or_uri), value)}
   end
 
-  defp uri_of(module) do
+  defp uri_of(uri) when is_binary(uri), do: uri
+
+  defp uri_of(module) when is_atom(module) do
     Code.ensure_loaded!(module)
-    state = if function_exported?(module, :init, 1), do: module.init([]), else: nil
-    module.declaration(state).uri
+
+    if function_exported?(module, :uri, 0) do
+      module.uri()
+    else
+      state = if function_exported?(module, :init, 1), do: module.init([]), else: nil
+      module.declaration(state).uri
+    end
   end
 
   # ---------------------------------------------------------------------------

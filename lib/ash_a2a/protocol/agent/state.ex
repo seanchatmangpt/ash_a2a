@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: 2026 ash_a2a contributors <https://github.com/seanchatmangpt/ash_a2a/graphs/contributors>
+#
+# SPDX-License-Identifier: MIT
+
 defmodule AshA2A.Protocol.Agent.State do
   @moduledoc false
 
@@ -10,7 +14,9 @@ defmodule AshA2A.Protocol.Agent.State do
           push_configs: %{push_key() => AshA2A.Protocol.PushNotificationConfig.t()},
           task_store: {module(), AshA2A.Protocol.TaskStore.ref()} | nil,
           push_sender: {module(), keyword()} | nil,
-          subscribers: %{String.t() => [{pid(), reference()}]}
+          subscribers: %{String.t() => [{pid(), reference()}]},
+          subscriber_max: %{reference() => non_neg_integer()},
+          runtime: map()
         }
 
   defstruct module: nil,
@@ -19,7 +25,12 @@ defmodule AshA2A.Protocol.Agent.State do
             push_configs: %{},
             task_store: nil,
             push_sender: nil,
-            subscribers: %{}
+            subscribers: %{},
+            # monitor ref => per-subscribe mailbox bound override
+            subscriber_max: %{},
+            # Transport.Runtime bookkeeping (message-only tasks, accepted output
+            # modes, effective retention limit, rate buckets), owned by that module.
+            runtime: %{}
 
   @doc """
   Registers `pid` as a subscriber to `task_id`, monitoring it.
@@ -28,11 +39,110 @@ defmodule AshA2A.Protocol.Agent.State do
   process, and when the client disconnects that process dies and takes its
   registration with it.
   """
-  @spec add_subscriber(t(), String.t(), pid()) :: t()
-  def add_subscriber(state, task_id, pid) do
-    ref = Process.monitor(pid)
+  @spec add_subscriber(t(), String.t(), pid(), keyword()) :: t()
+  def add_subscriber(state, task_id, pid, opts \\ []) do
     entries = Map.get(state.subscribers, task_id, [])
-    %{state | subscribers: Map.put(state.subscribers, task_id, [{pid, ref} | entries])}
+
+    if Enum.any?(entries, fn {p, _} -> p == pid end) do
+      state
+    else
+      do_add_subscriber(state, task_id, pid, opts, entries)
+    end
+  end
+
+  defp do_add_subscriber(state, task_id, pid, opts, entries) do
+    ref = Process.monitor(pid)
+
+    limits =
+      case Keyword.get(opts, :max_queue) do
+        n when is_integer(n) and n >= 0 -> Map.put(state.subscriber_max, ref, n)
+        _ -> state.subscriber_max
+      end
+
+    %{
+      state
+      | subscribers: Map.put(state.subscribers, task_id, [{pid, ref} | entries]),
+        subscriber_max: limits
+    }
+  end
+
+  @doc """
+  Whether `pid` lives on another node (its mailbox length is unreadable).
+  """
+  @spec remote_pid?(pid()) :: boolean()
+  def remote_pid?(pid) when is_pid(pid), do: node(pid) != node()
+
+  @doc """
+  `config :ash_a2a, :max_remote_subscribers` (default 64).
+  """
+  @spec max_remote_subscribers() :: non_neg_integer()
+  def max_remote_subscribers do
+    case Application.get_env(:ash_a2a, :max_remote_subscribers, 64) do
+      n when is_integer(n) and n >= 0 -> n
+      _ -> 64
+    end
+  end
+
+  @doc """
+  Admission for a new subscriber of `task_id`. A local pid (per `is_remote`)
+  is always admitted; a remote one is refused with `:too_many_subscribers`
+  once `max` remote subscribers are already registered for the task.
+  Remote mailboxes are not bounded by queue length, so this count is their
+  only bound.
+  """
+  @spec subscriber_admission(t(), String.t(), pid(), non_neg_integer(), (pid() -> boolean())) ::
+          :ok | {:error, :too_many_subscribers}
+  def subscriber_admission(state, task_id, pid, max, is_remote) do
+    entries = Map.get(state.subscribers, task_id, [])
+
+    cond do
+      not is_remote.(pid) ->
+        :ok
+
+      Enum.any?(entries, fn {p, _} -> p == pid end) ->
+        :ok
+
+      Enum.count(entries, fn {p, _} -> is_remote.(p) end) >= max ->
+        {:error, :too_many_subscribers}
+
+      true ->
+        :ok
+    end
+  end
+
+  @doc """
+  The `{pid, ref}` subscriber entries of `task_id`.
+  """
+  @spec subscriber_entries(t(), String.t()) :: [{pid(), reference()}]
+  def subscriber_entries(state, task_id), do: Map.get(state.subscribers, task_id, [])
+
+  @doc """
+  The mailbox bound for the subscriber under `ref`: its per-subscribe
+  `:max_queue` override, else `config :ash_a2a, :subscriber_max_queue`
+  (default 1000).
+  """
+  @spec subscriber_limit(t(), reference()) :: non_neg_integer()
+  def subscriber_limit(state, ref) do
+    case Map.fetch(state.subscriber_max, ref) do
+      {:ok, n} ->
+        n
+
+      :error ->
+        case Application.get_env(:ash_a2a, :subscriber_max_queue, 1000) do
+          n when is_integer(n) and n >= 0 -> n
+          _ -> 1000
+        end
+    end
+  end
+
+  @doc """
+  Removes the subscriber under `ref` and demonitors it (used on overflow,
+  where no DOWN is coming).
+  """
+  @spec evict_subscriber(t(), reference()) :: t()
+  def evict_subscriber(state, ref) do
+    Process.demonitor(ref, [:flush])
+    drop_subscriber(state, ref)
   end
 
   @doc """
@@ -48,7 +158,7 @@ defmodule AshA2A.Protocol.Agent.State do
       |> Enum.reject(fn {_task_id, entries} -> entries == [] end)
       |> Map.new()
 
-    %{state | subscribers: subscribers}
+    %{state | subscribers: subscribers, subscriber_max: Map.delete(state.subscriber_max, ref)}
   end
 
   @doc """
@@ -59,11 +169,17 @@ defmodule AshA2A.Protocol.Agent.State do
   """
   @spec drop_subscribers(t(), String.t()) :: t()
   def drop_subscribers(state, task_id) do
-    for {_pid, ref} <- Map.get(state.subscribers, task_id, []) do
-      Process.demonitor(ref, [:flush])
-    end
+    refs =
+      for {_pid, ref} <- Map.get(state.subscribers, task_id, []) do
+        Process.demonitor(ref, [:flush])
+        ref
+      end
 
-    %{state | subscribers: Map.delete(state.subscribers, task_id)}
+    %{
+      state
+      | subscribers: Map.delete(state.subscribers, task_id),
+        subscriber_max: Map.drop(state.subscriber_max, refs)
+    }
   end
 
   @doc """
@@ -127,6 +243,9 @@ defmodule AshA2A.Protocol.Agent.State do
 
   @doc """
   Stores a task in the internal state map and optionally in the external store.
+
+  Delegates to `put_task_checked/2`; when the store write fails the state is
+  returned unchanged (memory is not updated).
   """
   @spec put_task(t(), AshA2A.Protocol.Task.t()) :: t()
   def put_task(state, task) do
@@ -135,8 +254,9 @@ defmodule AshA2A.Protocol.Agent.State do
         state
 
       {:error, _reason} ->
-        # Legacy unchecked path: memory is updated, the failure is on telemetry.
-        %{state | tasks: Map.put(state.tasks, task.id, task)}
+        # Unpersisted tasks are never acknowledged in memory (same law as
+        # `put_task_checked/2`); the failure is on telemetry `put_failed`.
+        state
     end
   end
 
@@ -193,6 +313,27 @@ defmodule AshA2A.Protocol.Agent.State do
     _, _ -> nil
   end
 
+  # Protected store call shared by every non-put store access: a raise/throw/
+  # exit becomes `{:store_failed, typed_internal_error}` (opaque ref; the raw
+  # term is logged server-side only), never an agent crash.
+  defp guarded_store(fun) do
+    fun.()
+  rescue
+    error -> {:store_failed, store_error({:raised, Exception.message(error)})}
+  catch
+    kind, value -> {:store_failed, store_error({kind, value})}
+  end
+
+  defp store_error(reason),
+    do: AshA2A.Transport.SafeError.internal(:internal_error, {:task_store_failed, reason})
+
+  defp unwrap_store(result) do
+    case result do
+      {:store_failed, error} -> {:error, error}
+      other -> other
+    end
+  end
+
   defp safe_store_put(mod, ref, task) do
     case mod.put(ref, task) do
       :ok -> :ok
@@ -208,15 +349,17 @@ defmodule AshA2A.Protocol.Agent.State do
   @doc """
   Retrieves a task, checking the external store first if configured.
   """
-  @spec get_task(t(), String.t()) :: {:ok, AshA2A.Protocol.Task.t()} | {:error, :not_found}
+  @spec get_task(t(), String.t()) ::
+          {:ok, AshA2A.Protocol.Task.t()} | {:error, :not_found | map()}
   def get_task(%{task_store: {mod, ref}} = state, task_id) do
     case Map.fetch(state.tasks, task_id) do
       {:ok, task} ->
         {:ok, task}
 
       :error ->
-        case mod.get(ref, task_id) do
+        case guarded_store(fn -> mod.get(ref, task_id) end) do
           {:ok, _} = ok -> ok
+          {:store_failed, error} -> {:error, error}
           _ -> {:error, :not_found}
         end
     end
@@ -250,10 +393,10 @@ defmodule AshA2A.Protocol.Agent.State do
   Lists tasks with filtering/pagination. Delegates to external store if
   it supports `list_all/2`, otherwise uses the in-memory task map.
   """
-  @spec list_tasks(t(), map()) :: {:ok, map()}
+  @spec list_tasks(t(), map()) :: {:ok, map()} | {:error, term()}
   def list_tasks(%{task_store: {mod, ref}} = state, params) do
     if exports?(mod, :list_all, 2) do
-      mod.list_all(ref, params_to_list_opts(params))
+      unwrap_store(guarded_store(fn -> mod.list_all(ref, params_to_list_opts(params)) end))
     else
       list_from_memory(state, params)
     end
@@ -264,11 +407,111 @@ defmodule AshA2A.Protocol.Agent.State do
   end
 
   @doc """
+  Lists tasks in exactly `status`, following store page tokens, bounded by
+  `:max_pages` (default 10) pages of `:page_size` (default 100).
+
+  Reads only; a store failure yields what was collected so far. Used by the
+  restart reconcile sweep, so it never mutates while paging.
+  """
+  @spec list_by_status(t(), atom(), keyword()) :: [AshA2A.Protocol.Task.t()]
+  def list_by_status(state, status, opts \\ []) do
+    {tasks, _issue} = list_by_status_checked(state, status, opts)
+    tasks
+  end
+
+  @doc """
+  Like `list_by_status/3`, but also reports why the listing may be partial:
+  `{tasks, issue}` where `issue` is `nil` (complete), `:page_error` (a page
+  read failed) or `:truncated` (the page cap was hit with more pages left).
+  """
+  @spec list_by_status_checked(t(), atom(), keyword()) ::
+          {[AshA2A.Protocol.Task.t()], nil | :page_error | :truncated}
+  def list_by_status_checked(state, status, opts \\ []) do
+    max_pages = Keyword.get(opts, :max_pages, 10)
+    page_size = Keyword.get(opts, :page_size, 100)
+    collect_pages(state, status, page_size, nil, max_pages, [])
+  end
+
+  @doc """
+  Writes `task` only if the stored copy still matches `expected` (same
+  generation and not terminal), re-reading the store immediately before the
+  write. Returns `{:error, :stale}` when a concurrent writer (for example a
+  completion landing on a shared store) moved the task. Not atomic across
+  nodes: the store behaviour has no compare-and-set, so this narrows the
+  window to the re-read-to-put gap instead of the whole sweep.
+  """
+  @spec put_task_if_current(t(), AshA2A.Protocol.Task.t(), AshA2A.Protocol.Task.t()) ::
+          {:ok, t()} | {:error, term()}
+  def put_task_if_current(state, expected, task) do
+    fresh =
+      case state.task_store do
+        {mod, ref} -> guarded_store(fn -> mod.get(ref, expected.id) end)
+        _ -> Map.fetch(state.tasks, expected.id) |> then(&if(&1 == :error, do: nil, else: &1))
+      end
+
+    case fresh do
+      {:ok, current} ->
+        if AshA2A.Protocol.Task.terminal?(current) or
+             AshA2A.Protocol.Task.Generation.generation_of(current) !=
+               AshA2A.Protocol.Task.Generation.generation_of(expected) do
+          {:error, :stale}
+        else
+          put_task_checked(state, task)
+        end
+
+      {:store_failed, error} ->
+        {:error, error}
+
+      {:error, :not_found} ->
+        {:error, :stale}
+
+      _ ->
+        put_task_checked(state, task)
+    end
+  end
+
+  defp collect_pages(_state, _status, _size, token, 0, acc),
+    do: {Enum.reverse(acc), if(is_binary(token) and token != "", do: :truncated)}
+
+  defp collect_pages(state, status, size, token, pages_left, acc) do
+    list_opts = [status: status, page_size: size, page_token: token]
+
+    result =
+      case state.task_store do
+        {mod, ref} ->
+          if exports?(mod, :list_all, 2) do
+            unwrap_store(guarded_store(fn -> mod.list_all(ref, list_opts) end))
+          else
+            AshA2A.Protocol.Task.Filter.apply(Map.values(state.tasks), list_opts)
+          end
+
+        _ ->
+          AshA2A.Protocol.Task.Filter.apply(Map.values(state.tasks), list_opts)
+      end
+
+    case result do
+      {:ok, %{tasks: tasks, next_page_token: next}} ->
+        acc = Enum.reverse(tasks, acc)
+
+        if is_binary(next) and next != "" do
+          collect_pages(state, status, size, next, pages_left - 1, acc)
+        else
+          {Enum.reverse(acc), nil}
+        end
+
+      _ ->
+        {Enum.reverse(acc), :page_error}
+    end
+  end
+
+  @doc """
   Stores a push notification config.
 
   When the store does not implement the push callbacks, configs live in the
   agent's in-memory map and are NOT durable (lost on agent restart); that
-  fallback is typed on telemetry `[:a2a, :push_config, :volatile]`. Uses the external store when it implements the push callbacks, the in-memory
+  fallback is typed on telemetry `[:a2a, :push_config, :volatile]`.
+
+  Uses the external store when it implements the push callbacks, the in-memory
   map otherwise — one or the other, never both. A store may be shared between
   agents, so caching configs alongside it would let one agent's stale copy
   shadow another's delete and keep a removed webhook alive.
@@ -277,7 +520,7 @@ defmodule AshA2A.Protocol.Agent.State do
           {t(), {:ok, AshA2A.Protocol.PushNotificationConfig.t()} | {:error, term()}}
   def put_push_config(%{task_store: {mod, ref}} = state, config) do
     if exports?(mod, :set_push_config, 2) do
-      {state, mod.set_push_config(ref, config)}
+      {state, unwrap_store(guarded_store(fn -> mod.set_push_config(ref, config) end))}
     else
       put_push_config_in_memory(state, config)
     end
@@ -292,7 +535,7 @@ defmodule AshA2A.Protocol.Agent.State do
           {:ok, AshA2A.Protocol.PushNotificationConfig.t()} | {:error, :not_found}
   def get_push_config(%{task_store: {mod, ref}} = state, task_id, config_id) do
     if exports?(mod, :get_push_config, 3) do
-      mod.get_push_config(ref, task_id, config_id)
+      unwrap_store(guarded_store(fn -> mod.get_push_config(ref, task_id, config_id) end))
     else
       get_push_config_in_memory(state, task_id, config_id)
     end
@@ -308,7 +551,7 @@ defmodule AshA2A.Protocol.Agent.State do
   @spec list_push_configs(t(), String.t()) :: {:ok, [AshA2A.Protocol.PushNotificationConfig.t()]}
   def list_push_configs(%{task_store: {mod, ref}} = state, task_id) do
     if exports?(mod, :list_push_configs, 2) do
-      mod.list_push_configs(ref, task_id)
+      unwrap_store(guarded_store(fn -> mod.list_push_configs(ref, task_id) end))
     else
       list_push_configs_in_memory(state, task_id)
     end
@@ -318,11 +561,15 @@ defmodule AshA2A.Protocol.Agent.State do
 
   @doc """
   Deletes a push notification config. Idempotent.
+
+  A store that cannot delete raises (`AshA2A.TaskStore.Ekv.WriteError`); the
+  raise propagates rather than being reported as `:ok`.
   """
-  @spec delete_push_config(t(), String.t(), String.t()) :: {t(), :ok}
+  @spec delete_push_config(t(), String.t(), String.t()) :: {t(), :ok | {:error, term()}}
   def delete_push_config(%{task_store: {mod, ref}} = state, task_id, config_id) do
     if exports?(mod, :delete_push_config, 3) do
-      {state, mod.delete_push_config(ref, task_id, config_id)}
+      {state,
+       unwrap_store(guarded_store(fn -> mod.delete_push_config(ref, task_id, config_id) end))}
     else
       delete_push_config_in_memory(state, task_id, config_id)
     end

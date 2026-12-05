@@ -47,6 +47,26 @@ defmodule AshA2A.Transport.Plug do
 
   `:max_body_bytes` (default 1_000_000) bounds the JSON-RPC body read.
 
+  `:resubscribe_timeout` (default `300_000` ms) is the idle bound of a
+  `tasks/resubscribe` stream; `:stream_tick_ms` (default 15 s, or the
+  `:stream_tick_ms` app env) is how often a quiet `message/stream` re-reads the
+  task and writes a keepalive; `:stream_max_idle_ms` (default `:infinity`) closes
+  a `message/stream` after that much silence. Each is a positive integer or
+  `:infinity` (`:stream_tick_ms: :infinity` is treated as unset); anything else
+  raises `ArgumentError` at `init/1`. `:extended_card` (`true`) advertises
+  `capabilities.extendedAgentCard`; `:transport` is carried in the plug ctx for
+  the push/extended-card collaborators.
+
+  `:require_json_content_type` (default `false`) answers `415` to a POST whose
+  `Content-Type` is not `application/json`. Browsers can send a cross-site
+  `text/plain` form POST without a CORS preflight, so requiring a JSON type
+  closes that CSRF vector for cookie-authenticated mounts; it defaults off
+  because existing clients and tests post without the header.
+
+  An over-cap body is answered `-32600` (invalid request), which
+  `test/ash_a2a_plug_hardening2_test.exs` pins; `AshA2A.Protocol.Plug` answers
+  `-32700` for the same condition (documented divergence).
+
   `:versions` (default `AshA2A.Protocol.Version.supported_default/0`) is the
   accepted `A2A-Version` list (currently `["0.3", "1.0", "1.1"]`). The
   negotiated version is recorded at `conn.private[:a2a][:version]` and in the
@@ -79,6 +99,9 @@ defmodule AshA2A.Transport.Plug do
 
   @behaviour Plug
   @behaviour AshA2A.Protocol.JSONRPC
+
+  # Caller-supplied tenant keys are never trusted (mirrors http_json.ex).
+  @tenant_keys ["ash_a2a.tenant", "a2a.tenant"]
 
   import Plug.Conn
 
@@ -119,9 +142,35 @@ defmodule AshA2A.Transport.Plug do
       max_body_bytes: Keyword.get(opts, :max_body_bytes, 1_000_000),
       push_notifications: Keyword.get(opts, :push_notifications, false),
       extensions: ext_declarations,
-      force_ssl: Keyword.get(opts, :force_ssl, nil)
+      force_ssl: Keyword.get(opts, :force_ssl, nil),
+      allow_anonymous: Keyword.get(opts, :allow_anonymous),
+      resubscribe_timeout: timeout_opt!(opts, :resubscribe_timeout, 300_000),
+      stream_tick_ms: timeout_opt!(opts, :stream_tick_ms, nil),
+      stream_max_idle_ms: timeout_opt!(opts, :stream_max_idle_ms, nil),
+      transport: Keyword.get(opts, :transport),
+      extended_card: Keyword.get(opts, :extended_card),
+      require_json_content_type: Keyword.get(opts, :require_json_content_type, false) == true
     }
     |> Map.merge(AshA2A.Transport.SchemaEndpoints.init(opts))
+  end
+
+  # A positive integer (milliseconds) or `:infinity`; anything else is a
+  # configuration error raised at `init/1`, never a silent default.
+  defp timeout_opt!(opts, key, default) do
+    case Keyword.get(opts, key, default) do
+      nil when is_nil(default) ->
+        nil
+
+      :infinity ->
+        :infinity
+
+      ms when is_integer(ms) and ms > 0 ->
+        ms
+
+      other ->
+        raise ArgumentError,
+              "#{inspect(key)} must be a positive integer or :infinity, got: #{inspect(other)}"
+    end
   end
 
   # A module atom or `{module, keyword}` is a negotiated extension; a struct or
@@ -136,46 +185,94 @@ defmodule AshA2A.Transport.Plug do
   # refuses plaintext behind a proxy (`x-forwarded-proto: http`) and serves
   # HSTS. Correctness of the check precedes routing, so it runs before the
   # agent-card / JSON-RPC / schema dispatch clauses below.
-  def call(conn, %{force_ssl: force_ssl} = opts) when force_ssl != nil do
+  def call(conn, opts) do
+    # Every response (card, JSON-RPC, SSE, errors) refuses MIME sniffing.
+    conn
+    |> put_resp_header("x-content-type-options", "nosniff")
+    |> route(opts)
+  end
+
+  defp route(conn, %{force_ssl: force_ssl} = opts) when force_ssl != nil do
     conn =
       put_resp_header(conn, "strict-transport-security", hsts_header(force_ssl))
 
-    case get_req_header(conn, "x-forwarded-proto") do
-      ["http" | _] ->
-        conn
-        |> put_resp_header("content-type", "text/plain; charset=utf-8")
-        |> send_resp(400, "HTTPS required")
-        |> halt()
+    # Fail closed: only a TLS-terminated conn or a proxy-asserted https passes.
+    case {conn.scheme, get_req_header(conn, "x-forwarded-proto")} do
+      {:https, _} ->
+        route(conn, Map.delete(opts, :force_ssl))
+
+      {_, ["https" | _]} ->
+        route(conn, Map.delete(opts, :force_ssl))
 
       _ ->
-        call(conn, Map.delete(opts, :force_ssl))
+        conn
+        |> put_resp_header("content-type", "text/plain; charset=utf-8")
+        |> put_resp_header("cache-control", "no-store")
+        |> send_resp(400, "HTTPS required")
+        |> halt()
     end
   end
 
-  def call(%{method: "GET", path_info: path} = conn, %{agent_card_path: path} = opts) do
+  defp route(%{method: "GET", path_info: path} = conn, %{agent_card_path: path} = opts) do
     serve_agent_card(conn, opts)
   end
 
-  def call(%{method: "POST", path_info: path} = conn, %{json_rpc_path: path} = opts) do
-    handle_json_rpc(conn, opts)
+  defp route(%{method: "POST", path_info: path} = conn, %{json_rpc_path: path} = opts) do
+    conn = Principal.require_caller(conn, opts)
+
+    cond do
+      conn.halted ->
+        conn
+
+      Map.get(opts, :require_json_content_type) == true and not json_content_type?(conn) ->
+        text_error(conn, 415, "Unsupported Media Type")
+
+      true ->
+        handle_json_rpc(conn, opts)
+    end
   end
 
-  def call(%{path_info: path} = conn, %{agent_card_path: path}) do
-    conn |> put_resp_header("allow", "GET") |> send_resp(405, "Method Not Allowed")
+  defp route(%{path_info: path} = conn, %{agent_card_path: path}) do
+    text_error(conn, 405, "Method Not Allowed", "GET")
+  end
+
+  defp route(%{path_info: path} = conn, %{json_rpc_path: path}) do
+    text_error(conn, 405, "Method Not Allowed", "POST")
   end
 
   # Machine-readable schema endpoints (mounted only when `serve_schemas: true`;
   # disabled the helper answers :next and these paths fall through to 404).
   # Membership is tested in the body, not a guard: `SchemaEndpoints.paths/0`
   # is a runtime list, and a guard's `in` right operand must be compile-time.
-  def call(%{path_info: path} = conn, opts) do
+  defp route(%{path_info: path} = conn, opts) do
     if Enum.member?(AshA2A.Transport.SchemaEndpoints.paths(), path) do
       case AshA2A.Transport.SchemaEndpoints.serve(conn, opts) do
         %Plug.Conn{} = conn -> conn
-        :next -> send_resp(conn, 404, "Not Found")
+        :next -> text_error(conn, 404, "Not Found")
       end
     else
-      send_resp(conn, 404, "Not Found")
+      text_error(conn, 404, "Not Found")
+    end
+  end
+
+  # Fixed-body plain-text error: never cacheable, optional `Allow` (405).
+  defp text_error(conn, status, body, allow \\ nil) do
+    conn = if allow, do: put_resp_header(conn, "allow", allow), else: conn
+
+    conn
+    |> put_resp_header("cache-control", "no-store")
+    |> put_resp_content_type("text/plain")
+    |> send_resp(status, body)
+    |> halt()
+  end
+
+  defp json_content_type?(conn) do
+    case get_req_header(conn, "content-type") do
+      [value | _] ->
+        match?({:ok, "application", "json", _}, Plug.Conn.Utils.media_type(value))
+
+      [] ->
+        false
     end
   end
 
@@ -261,22 +358,34 @@ defmodule AshA2A.Transport.Plug do
             "AshA2A.Transport.Plug requires :base_url for ash_a2a agent card requests"
     end
 
-    card = GenServer.call(opts.agent, :get_agent_card)
+    case safe_call(opts.agent, :get_agent_card) do
+      {:error, {:agent_exit, _} = reason} ->
+        send_json(conn, Response.error(nil, wire_error(reason)), 503)
 
-    # `:sign_with` serves the memoised signed body (stable bytes => stable ETag).
-    body =
-      AshA2A.Protocol.Plug.CardServe.signed_body(
-        agent_card_json(card, opts, base_url),
-        Map.get(opts, :sign_with)
-      )
+      card ->
+        # `:sign_with` serves the memoised signed body (stable bytes => stable ETag).
+        body =
+          AshA2A.Protocol.Plug.CardServe.signed_body(
+            agent_card_json(card, opts, base_url),
+            Map.get(opts, :sign_with)
+          )
 
-    AshA2A.Protocol.Plug.CardServe.respond(
-      conn,
-      body,
-      <<?"::utf8, etag_of(body)::binary, ?"::utf8>>,
-      last_modified(opts),
-      "max-age=60"
-    )
+        AshA2A.Protocol.Plug.CardServe.respond(
+          conn,
+          body,
+          <<?"::utf8, etag_of(body)::binary, ?"::utf8>>,
+          last_modified(opts),
+          "max-age=60"
+        )
+    end
+  end
+
+  # An agent that is down (or dies mid-call) is a typed internal error through
+  # the SafeError path, never an uncaught exit out of the plug.
+  defp safe_call(agent, message) do
+    GenServer.call(agent, message)
+  catch
+    :exit, reason -> {:error, {:agent_exit, reason}}
   end
 
   # Agent-card caching headers (spec §8.6.1): Cache-Control and ETag are
@@ -326,7 +435,7 @@ defmodule AshA2A.Transport.Plug do
             agent: opts.agent,
             opts: opts,
             conn: conn,
-            principal: caller(conn),
+            principal: scoped_principal(conn, opts),
             extensions: activations,
             a2a_version: version
           }
@@ -359,7 +468,7 @@ defmodule AshA2A.Transport.Plug do
         conn
         |> put_resp_header("a2a-version", AshA2A.Protocol.Version.safe_echo(rejected))
         |> send_json(
-          Response.error(refused_request_id(conn), Error.version_not_supported(rejected))
+          Response.error(refused_request_id(conn, opts), Error.version_not_supported(rejected))
         )
 
       # Required extension absent from the A2A-Extensions request header
@@ -368,7 +477,7 @@ defmodule AshA2A.Transport.Plug do
         send_json(
           conn,
           Response.error(
-            refused_request_id(conn),
+            refused_request_id(conn, opts),
             Error.extension_support_required(
               "Client missing required extensions: " <> Enum.join(missing, ", ")
             )
@@ -376,7 +485,7 @@ defmodule AshA2A.Transport.Plug do
         )
 
       {:error, %Error{} = err} ->
-        send_json(conn, Response.error(refused_request_id(conn), err))
+        send_json(conn, Response.error(refused_request_id(conn, opts), err))
     end
   end
 
@@ -415,10 +524,12 @@ defmodule AshA2A.Transport.Plug do
 
   defp read_json_body(%{body_params: %{} = params} = conn, _max), do: {:ok, params, conn}
 
-  defp send_json(conn, response) do
+  defp send_json(conn, response, status \\ 200) do
     conn
+    |> put_resp_header("cache-control", "no-store")
     |> put_resp_content_type("application/json")
-    |> send_resp(200, Jason.encode!(AshA2A.Protocol.DowngradeWire.body(conn, response)))
+    |> send_resp(status, Jason.encode!(AshA2A.Protocol.DowngradeWire.body(conn, response)))
+    |> halt()
   end
 
   defp auth(conn), do: conn.private |> Map.get(:a2a, %{}) |> Map.get(:auth)
@@ -428,6 +539,35 @@ defmodule AshA2A.Transport.Plug do
       %{identity: identity} -> Principal.key(identity)
       _ -> :anonymous
     end
+  end
+
+  # Read-path principal: the bare owner key, or `{owner, tenant}` when the
+  # transport-bound metadata (init `:metadata` merged with `put_metadata`, the
+  # same layers `call_opts/3` stores on create) carries a tenant. Client
+  # params never contribute. Runtime.owned_by?/2 then matches create-time
+  # owner AND tenant, so a tenanted task stays visible to its own caller only.
+  defp scoped_principal(conn, opts) do
+    as_map = fn
+      %{} = m ->
+        m
+
+      l when is_list(l) ->
+        if Keyword.keyword?(l), do: Map.new(l, fn {k, v} -> {to_string(k), v} end), else: %{}
+
+      _ ->
+        %{}
+    end
+
+    conn_metadata = as_map.(AshA2A.Protocol.Plug.get_metadata(conn))
+
+    tenant =
+      opts
+      |> Map.get(:metadata, %{})
+      |> then(as_map)
+      |> Map.merge(conn_metadata)
+      |> Principal.tenant()
+
+    Principal.scope(caller(conn), tenant)
   end
 
   # Metadata layers, later wins: init -> put_metadata -> params.metadata ->
@@ -443,7 +583,7 @@ defmodule AshA2A.Transport.Plug do
 
     params_metadata =
       case params["metadata"] do
-        %{} = m -> Map.drop(m, ["a2a.auth", Runtime.owner_key()])
+        %{} = m -> Map.drop(m, ["a2a.auth", Runtime.owner_key()] ++ @tenant_keys)
         _ -> %{}
       end
 
@@ -487,24 +627,29 @@ defmodule AshA2A.Transport.Plug do
     # handle_request/handle_response hooks of the activated extensions run
     # around the agent call (declaration order), as in AshA2A.Protocol.Plug.
     with {:ok, message, params, activations} <-
-           Extension.run_request(activations, message, params) do
+           guard_extension(fn -> Extension.run_request(activations, message, params) end) do
       ctx = Map.put(ctx, :extensions, activations)
 
       case call_agent(ctx.agent, message, call_opts(params, message, ctx)) do
         {:ok, %AshA2A.Protocol.Task{} = task} ->
-          {:ok, task, _} = Extension.run_response(activations, task, params)
-
-          case AshA2A.Protocol.InputModeValidator.apply_output_modes(
-                 task,
-                 Map.get(ctx, :accepted_output_modes)
-               ) do
-            {:ok, task} -> {:ok, Runtime.wire_task(task)}
+          with {:ok, task} <- run_response_hooks(activations, task, params),
+               {:ok, task} <-
+                 AshA2A.Protocol.InputModeValidator.apply_output_modes(
+                   task,
+                   Map.get(ctx, :accepted_output_modes)
+                 ) do
+            {:ok, Runtime.wire_task(task)}
+          else
+            {:error, %Error{} = err} -> {:error, err}
             {:error, reason} -> {:error, wire_error(reason)}
           end
 
         {:ok, %AshA2A.Protocol.Message{} = msg} ->
-          {:ok, msg, _} = Extension.run_response(activations, msg, params)
-          {:ok, msg}
+          case run_response_hooks(activations, msg, params) do
+            {:ok, msg} -> {:ok, msg}
+            {:error, %Error{} = err} -> {:error, err}
+            {:error, reason} -> {:error, wire_error(reason)}
+          end
 
         {:error, reason} ->
           {:error, wire_error(reason)}
@@ -512,10 +657,34 @@ defmodule AshA2A.Transport.Plug do
     end
   end
 
+  # Extension callbacks run in the plug process: an exit is an internal error
+  # (-32603 with a logged ref), never agent_unavailable and never a raw exit.
+  defp guard_extension(fun) do
+    case fun.() do
+      {:error, %Error{}} = err -> err
+      other -> other
+    end
+  catch
+    :exit, reason -> {:error, wire_error({:extension_exit, reason})}
+  end
+
+  defp run_response_hooks(activations, subject, params) do
+    case guard_extension(fn ->
+           AshA2A.Protocol.Extension.run_response(activations, subject, params)
+         end) do
+      {:ok, subject, _activations} -> {:ok, subject}
+      {:error, _} = err -> err
+      other -> {:error, {:extension_hook, other}}
+    end
+  rescue
+    e in MatchError -> {:error, {:extension_hook, e.term}}
+  end
+
   @impl AshA2A.Protocol.JSONRPC
   def handle_get(task_id, _params, ctx) do
     case owned_task(ctx, task_id) do
       {:ok, task} -> {:ok, Runtime.wire_task(task)}
+      {:error, {:agent_exit, _} = reason} -> {:error, wire_error(reason)}
       {:error, _} -> {:error, Error.task_not_found()}
     end
   end
@@ -523,7 +692,7 @@ defmodule AshA2A.Transport.Plug do
   @impl AshA2A.Protocol.JSONRPC
   def handle_cancel(task_id, _params, ctx) do
     with {:ok, _task} <- owned_task(ctx, task_id),
-         :ok <- GenServer.call(ctx.agent, {:cancel, task_id}),
+         :ok <- safe_call(ctx.agent, {:cancel, task_id}),
          {:ok, task} <- owned_task(ctx, task_id) do
       {:ok, Runtime.wire_task(task)}
     else
@@ -535,7 +704,7 @@ defmodule AshA2A.Transport.Plug do
 
   @impl AshA2A.Protocol.JSONRPC
   def handle_list(params, ctx) do
-    case GenServer.call(ctx.agent, {:ash_a2a_list_tasks, ctx.principal, params}) do
+    case safe_call(ctx.agent, {:ash_a2a_list_tasks, ctx.principal, params}) do
       {:ok, %{tasks: tasks} = result} ->
         {:ok, %{result | tasks: Enum.map(tasks, &Runtime.wire_task/1)}}
 
@@ -548,15 +717,28 @@ defmodule AshA2A.Transport.Plug do
   end
 
   defp owned_task(ctx, task_id) when is_binary(task_id) do
-    GenServer.call(ctx.agent, {:ash_a2a_get_task, ctx.principal, task_id})
+    safe_call(ctx.agent, {:ash_a2a_get_task, ctx.principal, task_id})
   end
 
   defp owned_task(_ctx, _task_id), do: {:error, :not_found}
 
   defp call_agent(agent, message, opts) do
-    AshA2A.Protocol.call(agent, message, opts)
+    case AshA2A.Protocol.call(agent, message, opts) do
+      {:error, {:agent_exit, _}} = exit_error -> exit_error
+      other -> other
+    end
   catch
-    :exit, reason -> {:error, SafeError.internal(:internal_error, {:agent_exit, reason})}
+    :exit, reason -> {:error, {:agent_exit, reason}}
+  end
+
+  @doc false
+  # Non-lifecycle agent exit: typed -32000 UNAVAILABLE, same class as
+  # `AshA2A.Protocol.Plug` / `http_json`. The exit reason is logged under a
+  # ref and never put on the wire (SEC-08).
+  @spec agent_unavailable_error(term()) :: Error.t()
+  def agent_unavailable_error(reason) do
+    %{ref: ref} = SafeError.internal(:agent_unavailable, reason)
+    Error.server_busy("agent_unavailable ref=" <> ref, :unavailable)
   end
 
   @doc """
@@ -598,6 +780,8 @@ defmodule AshA2A.Transport.Plug do
   # A2A-specific -32001..-32009 constructors), the free-form `data` map is
   # pinned by test/ash_a2a/transport/transport_court_test.exs, and error.ex is
   # owned by another lane -- hence the one literal left in this file.
+  def wire_error({:agent_exit, _} = reason), do: agent_unavailable_error(reason)
+
   def wire_error(%{code: code}) when code in [:server_busy, :rate_limited],
     do: %Error{code: -32000, message: "Server busy", data: %{"reason" => Atom.to_string(code)}}
 
@@ -629,20 +813,26 @@ defmodule AshA2A.Transport.Plug do
   defp resubscribe(conn, ctx, params, id) do
     case owned_task(ctx, params["id"]) do
       {:ok, task} ->
-        AshA2A.Protocol.Plug.SSE.subscribe_task(
-          conn,
-          ctx.agent,
-          task.id,
-          id,
-          Map.get(ctx.opts, :resubscribe_timeout, 300_000),
-          params: params,
-          version: ctx.a2a_version,
-          # No credential echo: the opening snapshot is the stored task, which
-          # carries the verified identity and the owner key in its metadata.
-          wire_task: &Runtime.wire_task/1
-        )
+        conn =
+          AshA2A.Protocol.Plug.SSE.subscribe_task(
+            conn,
+            ctx.agent,
+            task.id,
+            id,
+            Map.get(ctx.opts, :resubscribe_timeout, 300_000),
+            params: params,
+            version: ctx.a2a_version,
+            # No credential echo: the opening snapshot is the stored task, which
+            # carries the verified identity and the owner key in its metadata.
+            wire_task: &Runtime.wire_task/1
+          )
 
-      {:error, :not_found} ->
+        halt(conn)
+
+      {:error, {:agent_exit, _} = reason} ->
+        send_json(conn, Response.error(id, wire_error(reason)))
+
+      {:error, _not_found} ->
         send_json(conn, Response.error(id, Error.task_not_found()))
     end
   end
@@ -666,26 +856,53 @@ defmodule AshA2A.Transport.Plug do
         stream_opts =
           [subscribed?: true, keepalive: true] ++ Follow.stream_opts(Map.get(ctx, :opts, %{}))
 
-        ctx.agent
-        |> Follow.events(wired, [wired], :send, stream_opts)
-        |> Enum.reduce_while(start_sse(conn), fn
-          :keepalive, conn ->
-            case chunk(conn, ": keepalive\n\n") do
-              {:ok, conn} -> {:cont, conn}
-              {:error, _closed} -> {:halt, conn}
-            end
+        conn = start_sse(conn)
+        Process.put(:ash_a2a_plug_sse_conn, conn)
 
-          event, conn ->
-            {:cont, send_event(conn, jsonrpc_id, event)}
-        end)
+        try do
+          ctx.agent
+          |> Follow.events(wired, [wired], :send, stream_opts)
+          |> Enum.reduce_while(conn, fn
+            :keepalive, conn ->
+              case chunk(conn, ": keepalive\n\n") do
+                {:ok, conn} -> track_conn({:cont, conn})
+                {:error, _closed} -> {:halt, conn}
+              end
+
+            event, conn ->
+              track_conn(send_event(conn, jsonrpc_id, event))
+          end)
+          |> halt()
+        catch
+          # Headers are out: a status can no longer change. Typed -32000
+          # UNAVAILABLE error event on the last good conn, then close; the exit
+          # reason is logged under a ref, never written.
+          :exit, reason ->
+            last = Process.get(:ash_a2a_plug_sse_conn) || conn
+            error = agent_unavailable_error({:agent_exit, reason})
+            payload = Jason.encode!(Response.error(jsonrpc_id, error))
+
+            case chunk(last, "data: " <> payload <> "\n\n") do
+              {:ok, last} -> halt(last)
+              {:error, _closed} -> halt(last)
+            end
+        after
+          Process.delete(:ash_a2a_plug_sse_conn)
+        end
 
       {:ok, %AshA2A.Protocol.Message{} = msg} ->
         conn = start_sse(conn)
-        send_event(conn, jsonrpc_id, msg)
+        {_cont_or_halt, conn} = send_event(conn, jsonrpc_id, msg)
+        halt(conn)
 
       {:error, reason} ->
         send_json(conn, Response.error(jsonrpc_id, wire_error(reason)))
     end
+  end
+
+  defp track_conn({_cont_or_halt, conn} = result) do
+    Process.put(:ash_a2a_plug_sse_conn, conn)
+    result
   end
 
   defp start_sse(conn) do
@@ -693,6 +910,7 @@ defmodule AshA2A.Transport.Plug do
     |> put_resp_header("content-type", "text/event-stream")
     |> put_resp_header("cache-control", "no-cache")
     |> send_chunked(200)
+    |> halt()
   end
 
   # v1.0 StreamResponse frames: the JSON-RPC result is `{"task" | "statusUpdate" |
@@ -703,12 +921,13 @@ defmodule AshA2A.Transport.Plug do
 
     case AshA2A.Protocol.DowngradeWire.frame(conn, envelope) do
       :drop ->
-        conn
+        {:cont, conn}
 
       {:ok, envelope} ->
+        # A failed write means the client is gone: halt the stream.
         case chunk(conn, "data: " <> Jason.encode!(envelope) <> "\n\n") do
-          {:ok, conn} -> conn
-          {:error, _closed} -> conn
+          {:ok, conn} -> {:cont, conn}
+          {:error, _closed} -> {:halt, conn}
         end
     end
   end
@@ -730,12 +949,15 @@ defmodule AshA2A.Transport.Plug do
 
   # The id of a request refused before dispatch (version negotiation), so the
   # error still answers that request (JSON-RPC 2.0). Null when unreadable.
-  defp refused_request_id(%{body_params: %{"id" => id}}) when is_binary(id) or is_number(id),
-    do: id
+  defp refused_request_id(%{body_params: %{"id" => id}}, _opts)
+       when is_binary(id) or is_number(id),
+       do: id
 
-  defp refused_request_id(conn) do
-    with {:ok, body, _conn} <- Plug.Conn.read_body(conn, length: 1_000_000),
-         {:ok, %{"id" => id}} when is_binary(id) or is_number(id) <- Jason.decode(body) do
+  defp refused_request_id(conn, opts) do
+    with {:ok, body, _conn} <-
+           Plug.Conn.read_body(conn, length: Map.get(opts, :max_body_bytes, 1_000_000)),
+         {:ok, %{"id" => id}} when is_binary(id) or is_number(id) <-
+           AshA2A.Protocol.JSONGuard.decode(body) do
       id
     else
       _ -> nil

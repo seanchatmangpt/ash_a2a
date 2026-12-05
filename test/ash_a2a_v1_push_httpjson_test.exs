@@ -150,13 +150,43 @@ defmodule AshA2A.Transport.HTTPJSON.PushHTTPJSONTest do
           agent: agent,
           base_url: "http://x/a2a",
           transport: transport,
+          authorize_task: :allow_all,
           push_notifications: true
         ),
-      off: TransportPlug.init(agent: agent, base_url: "http://x/a2a", transport: transport)
+      off:
+        TransportPlug.init(
+          agent: agent,
+          base_url: "http://x/a2a",
+          transport: transport,
+          authorize_task: :allow_all
+        )
     }
   end
 
   # -- helpers -----------------------------------------------------------------
+
+  @auth_schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+  @auth_token "valid-token-v1-push-httpjson"
+
+  # Real verify callback: accepts exactly @auth_token, rejects everything else.
+  defp verify_callback("bearer_auth", @auth_token, _conn),
+    do: {:ok, %{sub: "user-v1-push-httpjson"}}
+
+  defp verify_callback(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  # Explicit authentication through the real `AshA2A.Protocol.Plug.Auth`.
+  defp authenticate(conn) do
+    auth_opts =
+      AshA2A.Protocol.Plug.Auth.init(
+        schemes: @auth_schemes,
+        verify: &verify_callback/3,
+        error_format: :http_json
+      )
+
+    conn
+    |> Plug.Conn.put_req_header("authorization", "Bearer " <> @auth_token)
+    |> AshA2A.Protocol.Plug.Auth.call(auth_opts)
+  end
 
   defp httpjson_req(method, path, opts, body \\ nil) do
     conn = Plug.Test.conn(method, path, body)
@@ -166,27 +196,59 @@ defmodule AshA2A.Transport.HTTPJSON.PushHTTPJSONTest do
         do: Plug.Conn.put_req_header(conn, "content-type", "application/json"),
         else: conn
 
-    HTTPJSON.call(conn, opts)
+    conn |> authenticate() |> HTTPJSON.call(opts)
   end
 
   defp httpjson_json(method, path, opts, body) do
     method
     |> Plug.Test.conn(path, Jason.encode!(body))
     |> Plug.Conn.put_req_header("content-type", "application/json")
+    |> authenticate()
     |> HTTPJSON.call(opts)
     |> Map.fetch!(:resp_body)
     |> Jason.decode!()
   end
 
-  defp rpc(opts, method, params) do
+  defp rpc_conn(method, params) do
     body = Jason.encode!(%{"jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params})
 
     :post
     |> Plug.Test.conn("/", body)
     |> Plug.Conn.put_req_header("content-type", "application/json")
+  end
+
+  defp rpc(opts, method, params) do
+    method
+    |> rpc_conn(params)
+    |> authenticate()
     |> TransportPlug.call(opts)
     |> Map.fetch!(:resp_body)
     |> Jason.decode!()
+  end
+
+  test "falsifier: an anonymous push-config call is refused 401 on both bindings", %{
+    on: on,
+    httpjson_on: rest
+  } do
+    strict_rpc = %{on | allow_anonymous: false}
+
+    rpc_resp =
+      "tasks/pushNotificationConfig/list"
+      |> rpc_conn(%{"id" => "t"})
+      |> TransportPlug.call(strict_rpc)
+
+    assert rpc_resp.halted
+    assert rpc_resp.status == 401
+
+    strict_rest = %{rest | allow_anonymous: false}
+
+    rest_resp =
+      :get
+      |> Plug.Test.conn("/tasks/tsk-x/pushNotificationConfig")
+      |> HTTPJSON.call(strict_rest)
+
+    assert rest_resp.halted
+    assert rest_resp.status == 401
   end
 
   defp message do
@@ -233,7 +295,7 @@ defmodule AshA2A.Transport.HTTPJSON.PushHTTPJSONTest do
         do: Plug.Conn.put_req_header(conn, "content-type", "application/json"),
         else: conn
 
-    HTTPJSON.call(conn, opts)
+    conn |> authenticate() |> HTTPJSON.call(opts)
   end
 
   defp rest_json(method, path, opts, body \\ nil) do

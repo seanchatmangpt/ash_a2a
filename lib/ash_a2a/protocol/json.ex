@@ -117,43 +117,40 @@ defmodule AshA2A.Protocol.JSON do
   """
   @spec encode(struct()) :: encode_result()
   def encode(%AshA2A.Protocol.Task{} = task) do
-    {:ok, status} = encode(task.status)
+    with {:ok, status} <- encode(task.status),
+         {:ok, history} <- encode_list(task.history),
+         {:ok, artifacts} <- encode_list(task.artifacts),
+         {:ok, timeline} <- encode_list(task.timeline) do
+      # contextId is REQUIRED on the wire (v0.3 TCK + protobuf default "") —
+      # emit an empty string when the struct field is nil.
+      map =
+        %{"id" => task.id, "contextId" => task.context_id || "", "status" => status}
+        |> put_unless_empty("history", history)
+        |> put_unless_empty("artifacts", artifacts)
+        |> put_unless_empty("timeline", timeline)
+        |> put_unless_empty("metadata", strip_internal_metadata(task.metadata))
+        |> put_generation("generation", task.generation)
 
-    # contextId is REQUIRED on the wire (v0.3 TCK + protobuf default "") —
-    # emit an empty string when the struct field is nil.
-    map =
-      %{"id" => task.id, "contextId" => task.context_id || "", "status" => status}
-      |> put_unless_empty("history", encode_list(task.history))
-      |> put_unless_empty("artifacts", encode_list(task.artifacts))
-      |> put_unless_empty("timeline", encode_list(task.timeline))
-      |> put_unless_empty("metadata", strip_internal_metadata(task.metadata))
-      |> put_generation("generation", task.generation)
-
-    {:ok, map}
+      {:ok, map}
+    end
   end
 
   def encode(%AshA2A.Protocol.TimelineEntry{entry: entry, generation: generation}) do
-    base =
-      case entry do
-        {:message, %AshA2A.Protocol.Message{} = m} -> %{"message" => encode!(m)}
-        {:status, %AshA2A.Protocol.Task.Status{} = s} -> %{"status" => encode!(s)}
-        {:unknown, raw} when is_map(raw) -> Map.delete(raw, "generation")
-        {:unknown, _} -> %{}
-      end
-
-    {:ok, put_generation(base, "generation", generation)}
+    with {:ok, base} <- encode_timeline_entry(entry) do
+      {:ok, put_generation(base, "generation", generation)}
+    end
   end
 
   def encode(%AshA2A.Protocol.Event.MessageUpdate{} = event) do
-    {:ok, message} = encode(event.message)
+    with {:ok, message} <- encode(event.message) do
+      map =
+        %{"taskId" => event.task_id, "message" => message}
+        |> put_unless_nil("contextId", event.context_id)
+        |> put_unless_empty("metadata", event.metadata)
+        |> put_generation("generation", event.generation)
 
-    map =
-      %{"taskId" => event.task_id, "message" => message}
-      |> put_unless_nil("contextId", event.context_id)
-      |> put_unless_empty("metadata", event.metadata)
-      |> put_generation("generation", event.generation)
-
-    {:ok, map}
+      {:ok, map}
+    end
   end
 
   def encode(%AshA2A.Protocol.StreamError{} = err) do
@@ -168,43 +165,49 @@ defmodule AshA2A.Protocol.JSON do
   end
 
   def encode(%AshA2A.Protocol.Task.Status{} = status) do
-    map =
-      %{"state" => encode_state(status.state)}
-      |> put_unless_nil_nested("message", status.message)
-      |> put_unless_nil("timestamp", encode_timestamp(status.timestamp))
+    with {:ok, state} <- encode_state(status.state),
+         {:ok, message} <- encode_optional(status.message) do
+      map =
+        %{"state" => state}
+        |> put_unless_nil("message", message)
+        |> put_unless_nil("timestamp", encode_timestamp(status.timestamp))
 
-    {:ok, map}
+      {:ok, map}
+    end
   end
 
   def encode(%AshA2A.Protocol.Message{} = msg) do
-    map =
-      %{
-        "role" => Map.fetch!(@role_to_string, msg.role),
-        "parts" => encode_list(msg.parts)
-      }
-      |> put_unless_nil("messageId", msg.message_id)
-      |> put_unless_nil("taskId", msg.task_id)
-      |> put_unless_nil("contextId", msg.context_id)
-      |> put_unless_empty("referenceTaskIds", msg.reference_task_ids)
-      |> put_unless_empty("metadata", strip_internal_metadata(msg.metadata))
-      |> put_unless_empty("extensions", msg.extensions)
+    with {:ok, role} <- encode_role(msg.role),
+         {:ok, parts} <- encode_list(msg.parts) do
+      map =
+        %{"role" => role, "parts" => parts}
+        |> put_unless_nil("messageId", msg.message_id)
+        |> put_unless_nil("taskId", msg.task_id)
+        |> put_unless_nil("contextId", msg.context_id)
+        |> put_unless_empty("referenceTaskIds", msg.reference_task_ids)
+        |> put_unless_empty("metadata", strip_internal_metadata(msg.metadata))
+        |> put_unless_empty("extensions", msg.extensions)
 
-    {:ok, map}
+      {:ok, map}
+    end
   end
 
   def encode(%AshA2A.Protocol.Artifact{} = artifact) do
-    map =
-      %{"parts" => encode_list(artifact.parts)}
-      |> put_unless_nil("artifactId", artifact.artifact_id)
-      |> put_unless_nil("name", artifact.name)
-      |> put_unless_nil("description", artifact.description)
-      |> put_unless_empty("extensions", artifact.extensions)
-      |> put_unless_empty("metadata", artifact.metadata)
-      |> put_generation("startGeneration", artifact.start_generation)
-      |> put_generation("endGeneration", artifact.end_generation)
-      |> put_unless_nil("role", artifact.role && Map.fetch!(@role_to_string, artifact.role))
+    with {:ok, parts} <- encode_list(artifact.parts),
+         {:ok, role} <- encode_optional_role(artifact.role) do
+      map =
+        %{"parts" => parts}
+        |> put_unless_nil("artifactId", artifact.artifact_id)
+        |> put_unless_nil("name", artifact.name)
+        |> put_unless_nil("description", artifact.description)
+        |> put_unless_empty("extensions", artifact.extensions)
+        |> put_unless_empty("metadata", artifact.metadata)
+        |> put_generation("startGeneration", artifact.start_generation)
+        |> put_generation("endGeneration", artifact.end_generation)
+        |> put_unless_nil("role", role)
 
-    {:ok, map}
+      {:ok, map}
+    end
   end
 
   def encode(%AshA2A.Protocol.Part.Text{} = part) do
@@ -251,29 +254,29 @@ defmodule AshA2A.Protocol.JSON do
   end
 
   def encode(%AshA2A.Protocol.Event.StatusUpdate{} = event) do
-    {:ok, status} = encode(event.status)
+    with {:ok, status} <- encode(event.status) do
+      map =
+        %{"taskId" => event.task_id, "status" => status}
+        |> put_unless_nil("contextId", event.context_id)
+        |> put_unless_empty("metadata", event.metadata)
+        |> put_generation("generation", event.generation)
 
-    map =
-      %{"taskId" => event.task_id, "status" => status}
-      |> put_unless_nil("contextId", event.context_id)
-      |> put_unless_empty("metadata", event.metadata)
-      |> put_generation("generation", event.generation)
-
-    {:ok, map}
+      {:ok, map}
+    end
   end
 
   def encode(%AshA2A.Protocol.Event.ArtifactUpdate{} = event) do
-    {:ok, artifact} = encode(event.artifact)
+    with {:ok, artifact} <- encode(event.artifact) do
+      map =
+        %{"taskId" => event.task_id, "artifact" => artifact}
+        |> put_unless_nil("contextId", event.context_id)
+        |> put_if_true("append", event.append)
+        |> put_if_true("lastChunk", event.last_chunk)
+        |> put_unless_empty("metadata", event.metadata)
+        |> put_generation("generation", event.generation)
 
-    map =
-      %{"taskId" => event.task_id, "artifact" => artifact}
-      |> put_unless_nil("contextId", event.context_id)
-      |> put_if_true("append", event.append)
-      |> put_if_true("lastChunk", event.last_chunk)
-      |> put_unless_empty("metadata", event.metadata)
-      |> put_generation("generation", event.generation)
-
-    {:ok, map}
+      {:ok, map}
+    end
   end
 
   def encode(%AshA2A.Protocol.PushNotificationConfig{} = config) do
@@ -292,13 +295,18 @@ defmodule AshA2A.Protocol.JSON do
     {:error, {:unsupported_type, mod}}
   end
 
+  def encode(other) do
+    {:error, {:unsupported_type, other}}
+  end
+
   @doc """
-  Encodes a streaming event into the v1.0 `StreamResponse` wrapper.
+  Encodes a streaming event into the A2A v1.1 `StreamResponse` wrapper.
 
   Streaming operations and push notification payloads carry exactly one of
-  `task`, `message`, `statusUpdate` or `artifactUpdate`. The wrapper key is
-  the discriminator, which is why the wrapped objects carry no `kind` of
-  their own — the schema rejects unknown properties at both levels.
+  `task`, `message`, `statusUpdate`, `artifactUpdate`, `messageUpdate`, or
+  `error`. The wrapper key is the discriminator, which is why the wrapped
+  objects carry no `kind` of their own — the schema rejects unknown properties
+  at both levels.
   """
   @spec encode_stream_response(struct()) :: encode_result()
   def encode_stream_response(%AshA2A.Protocol.Task{} = task),
@@ -490,12 +498,22 @@ defmodule AshA2A.Protocol.JSON do
   @spec encode_agent_card_checked(
           AshA2A.Protocol.AgentCard.t() | AshA2A.Protocol.Agent.card(),
           keyword()
-        ) :: {:ok, map()} | {:error, {:card_too_large, non_neg_integer()}}
+        ) ::
+          {:ok, map()}
+          | {:error, {:card_too_large, non_neg_integer()} | {:card_not_encodable, term()}}
   def encode_agent_card_checked(card, opts \\ []) do
     map = encode_agent_card(card, opts)
-    size = map |> Jason.encode!() |> byte_size()
 
-    if size <= @max_card_bytes, do: {:ok, map}, else: {:error, {:card_too_large, size}}
+    case Jason.encode(map) do
+      {:ok, body} when byte_size(body) <= @max_card_bytes ->
+        {:ok, map}
+
+      {:ok, body} ->
+        {:error, {:card_too_large, byte_size(body)}}
+
+      {:error, reason} ->
+        {:error, {:card_not_encodable, reason}}
+    end
   end
 
   # Resolves a field from caller opts first (explicit override), then from the
@@ -850,7 +868,7 @@ defmodule AshA2A.Protocol.JSON do
   end
 
   def decode(map, :stream_error) do
-    with {:ok, code} <- require_field(map, "code"),
+    with {:ok, code} <- req(map, "code", :string_or_int),
          {:ok, task_id} <- opt(map, "taskId", :string),
          {:ok, message} <- opt(map, "message", :string),
          {:ok, reference_id} <- opt(map, "referenceId", :string),
@@ -1040,16 +1058,17 @@ defmodule AshA2A.Protocol.JSON do
   @spec decode_stream_request(map()) :: {:ok, map()} | {:error, term()}
   def decode_stream_request(%{} = map) do
     tenant = Map.get(map, "tenant")
+    payload_keys = map |> Map.keys() |> List.delete("tenant") |> Enum.sort()
 
-    case map do
-      %{"sendMessage" => %{} = inner} ->
+    case {payload_keys, map} do
+      {["sendMessage"], %{"sendMessage" => %{} = inner}} ->
         wrap_stream_request(tenant, :send_message, decode_send_message_request(inner))
 
-      %{"subscribe" => %{} = inner} ->
+      {["subscribe"], %{"subscribe" => %{} = inner}} ->
         wrap_stream_request(tenant, :subscribe, decode_subscribe_request(inner))
 
       _ ->
-        {:error, {:unknown_payload, map |> Map.keys() |> List.delete("tenant") |> Enum.sort()}}
+        {:error, {:unknown_payload, payload_keys}}
     end
   end
 
@@ -1088,8 +1107,38 @@ defmodule AshA2A.Protocol.JSON do
   # -------------------------------------------------------------------
 
   defp encode_state(state) do
-    Map.fetch!(@state_to_string, state)
+    case Map.fetch(@state_to_string, state) do
+      {:ok, _} = ok -> ok
+      :error -> {:error, {:invalid_state, state}}
+    end
   end
+
+  defp encode_role(role) do
+    case Map.fetch(@role_to_string, role) do
+      {:ok, _} = ok -> ok
+      :error -> {:error, {:invalid_role, role}}
+    end
+  end
+
+  defp encode_optional_role(nil), do: {:ok, nil}
+  defp encode_optional_role(role), do: encode_role(role)
+
+  defp encode_optional(nil), do: {:ok, nil}
+  defp encode_optional(struct), do: encode(struct)
+
+  defp encode_timeline_entry({:message, %AshA2A.Protocol.Message{} = m}) do
+    with {:ok, encoded} <- encode(m), do: {:ok, %{"message" => encoded}}
+  end
+
+  defp encode_timeline_entry({:status, %AshA2A.Protocol.Task.Status{} = s}) do
+    with {:ok, encoded} <- encode(s), do: {:ok, %{"status" => encoded}}
+  end
+
+  defp encode_timeline_entry({:unknown, raw}) when is_map(raw),
+    do: {:ok, Map.delete(raw, "generation")}
+
+  defp encode_timeline_entry({:unknown, _}), do: {:ok, %{}}
+  defp encode_timeline_entry(other), do: {:error, {:invalid_timeline_entry, other}}
 
   # ProtoJSON `google.protobuf.Timestamp`: RFC 3339 in UTC with `Z`, and 0, 3
   # or 6 fractional digits, whichever is the shortest that loses nothing
@@ -1118,12 +1167,21 @@ defmodule AshA2A.Protocol.JSON do
   defp encode_bytes(nil), do: nil
   defp encode_bytes(bytes) when is_binary(bytes), do: Base.encode64(bytes)
 
-  defp encode_list(items) do
-    Enum.map(items, fn item ->
-      {:ok, encoded} = encode(item)
-      encoded
+  defp encode_list(items) when is_list(items) do
+    items
+    |> Enum.reduce_while({:ok, []}, fn item, {:ok, acc} ->
+      case encode(item) do
+        {:ok, encoded} -> {:cont, {:ok, [encoded | acc]}}
+        {:error, _} = error -> {:halt, error}
+      end
     end)
+    |> case do
+      {:ok, list} -> {:ok, Enum.reverse(list)}
+      {:error, _} = error -> error
+    end
   end
+
+  defp encode_list(other), do: {:error, {:invalid_list, other}}
 
   defp encode_capabilities(caps) when is_map(caps) do
     # v1 dropped state_transition_history from AgentCapabilities (Z16-F3):
@@ -1311,13 +1369,6 @@ defmodule AshA2A.Protocol.JSON do
   defp put_unless_empty(map, _key, val) when val == [], do: map
   defp put_unless_empty(map, key, value), do: Map.put(map, key, value)
 
-  defp put_unless_nil_nested(map, _key, nil), do: map
-
-  defp put_unless_nil_nested(map, key, struct) do
-    {:ok, encoded} = encode(struct)
-    Map.put(map, key, encoded)
-  end
-
   # -------------------------------------------------------------------
   # Private — Decoding helpers
   # -------------------------------------------------------------------
@@ -1412,6 +1463,7 @@ defmodule AshA2A.Protocol.JSON do
   end
 
   defp json_type?(value, :string), do: is_binary(value)
+  defp json_type?(value, :string_or_int), do: is_binary(value) or is_integer(value)
   defp json_type?(value, :map), do: is_map(value)
   defp json_type?(value, :list), do: is_list(value)
   defp json_type?(value, :boolean), do: is_boolean(value)
@@ -1450,7 +1502,7 @@ defmodule AshA2A.Protocol.JSON do
 
   defp decode_timestamp(str) when is_binary(str) do
     case DateTime.from_iso8601(str) do
-      {:ok, dt, _offset} -> {:ok, dt}
+      {:ok, dt, _offset} -> {:ok, %{dt | microsecond: {elem(dt.microsecond, 0), 6}}}
       {:error, _} -> {:error, {:invalid_timestamp, str}}
     end
   end

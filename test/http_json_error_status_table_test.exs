@@ -89,6 +89,7 @@ defmodule AshA2A.HttpJsonErrorStatusTableTest do
     |> Plug.Test.conn("/message:send", body)
     |> Plug.Conn.put_req_header("content-type", "application/json")
     |> Plug.Conn.put_req_header("a2a-version", version)
+    |> AshA2A.Protocol.Plug.Auth.put_identity(%{identity: "alice"})
     |> HTTPJSON.call(opts)
   end
 

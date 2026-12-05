@@ -31,10 +31,11 @@ defmodule AshA2A.A2ATransport.EventLog do
               kind :: String.t(),
               payload :: map(),
               final? :: boolean()
-            ) :: :ok
-  @callback delete(handle(), task_id :: String.t(), seq :: non_neg_integer()) :: :ok
-  @callback delete_task(handle(), task_id :: String.t()) :: :ok
-  @callback load_all(handle()) :: [row()]
+            ) :: :ok | {:error, term()}
+  @callback delete(handle(), task_id :: String.t(), seq :: non_neg_integer()) ::
+              :ok | {:error, term()}
+  @callback delete_task(handle(), task_id :: String.t()) :: :ok | {:error, term()}
+  @callback load_all(handle()) :: [row()] | {:error, term()}
   @callback close(handle()) :: :ok
 
   @doc false
@@ -76,34 +77,42 @@ defmodule AshA2A.A2ATransport.EventLog.Dets do
     dir = Keyword.fetch!(opts, :dir)
     File.mkdir_p!(dir)
     file = dir |> Path.join(Keyword.get(opts, :file, "events.dets")) |> String.to_charlist()
-    name = :"ash_a2a_event_log_#{:erlang.unique_integer([:positive])}"
+    # Deterministic per-file name from a bounded set (no atom minted per open).
+    name = :"ash_a2a_event_log_#{:erlang.phash2(file, 256)}"
     :dets.open_file(name, file: file, type: :set)
+  rescue
+    e -> {:error, e}
   end
 
+  # DETS failures are returned, never raised: a MatchError here would crash the
+  # owning `TaskEvents` server and drop every task's sequence state.
   @impl true
   def append(h, task_id, seq, kind, payload, final?) do
-    :ok = :dets.insert(h, {{task_id, seq}, kind, payload, final?})
-    :ok = :dets.sync(h)
+    with :ok <- :dets.insert(h, {{task_id, seq}, kind, payload, final?}), do: :dets.sync(h)
   end
 
   @impl true
   def delete(h, task_id, seq) do
-    :ok = :dets.delete(h, {task_id, seq})
-    :ok = :dets.sync(h)
+    with :ok <- :dets.delete(h, {task_id, seq}), do: :dets.sync(h)
   end
 
   @impl true
   def delete_task(h, task_id) do
-    :dets.match_delete(h, {{task_id, :_}, :_, :_, :_})
-    :ok = :dets.sync(h)
+    with :ok <- :dets.match_delete(h, {{task_id, :_}, :_, :_, :_}), do: :dets.sync(h)
   end
 
   @impl true
   def load_all(h) do
-    for {{task_id, seq}, kind, payload, final?} <- :dets.match_object(h, :_) do
-      {task_id, seq, kind, payload, final?}
+    case :dets.match_object(h, :_) do
+      {:error, _} = err ->
+        err
+
+      objs when is_list(objs) ->
+        for {{task_id, seq}, kind, payload, final?} <- objs do
+          {task_id, seq, kind, payload, final?}
+        end
+        |> Enum.sort()
     end
-    |> Enum.sort()
   end
 
   @impl true

@@ -92,7 +92,8 @@ defmodule AshA2APlugAuthTest do
       |> put_req_header("authorization", "Bearer valid-token-42")
       |> run_pipeline()
 
-    refute conn.halted
+    # Protocol.Plug halts every reply it sends (l07 law); success is the 200.
+    assert conn.halted
     assert conn.status == 200
 
     body = Jason.decode!(conn.resp_body)

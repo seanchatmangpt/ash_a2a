@@ -153,7 +153,7 @@ defmodule AshA2A.Transport.HTTPJSON do
   extension (`:extensions` option) answers `400` with `-32008`; activated URIs
   echo in the `a2a-extensions` response header. The JSON body read is capped by `:max_body_bytes`
   (default 1,000,000, mirroring `AshA2A.Transport.Plug`): an over-cap body is
-  refused `400` before parse. The `A2A-Version` service parameter arrives as
+  refused `413` before parse. The `A2A-Version` service parameter arrives as
   an HTTP header per §11.2 and is gated exactly like
   `AshA2A.Transport.Plug.handle_json_rpc`: a supported (or absent, `0.3`
   per §3.6.2) version dispatches with the negotiated version echoed in the
@@ -228,6 +228,7 @@ defmodule AshA2A.Transport.HTTPJSON do
           required(:content_type) => String.t(),
           required(:versions) => [String.t()],
           required(:extensions) => list(),
+          optional(:last_modified) => DateTime.t(),
           required(:serve_schemas) => boolean(),
           required(:schema_index) => module() | (-> [AshA2A.Skill.t()]) | [AshA2A.Skill.t()] | nil
         }
@@ -252,17 +253,19 @@ defmodule AshA2A.Transport.HTTPJSON do
     %{
       agent: Keyword.fetch!(opts, :agent),
       base_url: Keyword.get(opts, :base_url),
+      allow_anonymous: Keyword.get(opts, :allow_anonymous),
       agent_card_path: Keyword.get(opts, :agent_card_path, [".well-known", "agent-card.json"]),
       agent_card_opts: Keyword.get(opts, :agent_card_opts, []),
       sign_with: Keyword.get(opts, :sign_with),
-      metadata: Keyword.get(opts, :metadata, %{}),
+      metadata: opts |> Keyword.get(:metadata, %{}) |> normalize_metadata(),
       max_body_bytes: Keyword.get(opts, :max_body_bytes, @default_max_body_bytes),
       transport: Keyword.get(opts, :transport),
       push_notifications: Keyword.get(opts, :push_notifications, false),
       extended_card: validate_provider!(Keyword.get(opts, :extended_card)),
       content_type: Keyword.get(opts, :content_type, @json_ct),
       versions: Keyword.get(opts, :versions, AshA2A.Protocol.Version.supported_default()),
-      extensions: AshA2A.Protocol.Extension.compile(Keyword.get(opts, :extensions, []))
+      extensions: AshA2A.Protocol.Extension.compile(Keyword.get(opts, :extensions, [])),
+      last_modified: Keyword.get(opts, :last_modified, DateTime.utc_now())
     }
     |> Map.merge(AshA2A.Transport.SchemaEndpoints.init(opts))
   end
@@ -285,13 +288,18 @@ defmodule AshA2A.Transport.HTTPJSON do
     conn =
       conn
       |> put_private(:a2a_http_json_ct, response_content_type(conn, opts))
+      |> put_vary_accept()
+      |> put_resp_header("x-content-type-options", "nosniff")
       |> strip_tenant(opts)
+      |> bind_meta_tenant(opts)
 
     # One request span per HTTP request (W15); `ok?` is false on 4xx/5xx.
     AshA2A.Protocol.Telemetry.request_span(:http_json, %{route: route_label(conn)}, fn ->
       conn =
         try do
-          route(conn, opts)
+          if Map.get(conn.private, :a2a, %{}) |> Map.get(:tenant_conflict, false),
+            do: send_error(conn, 404, Error.task_not_found()),
+            else: route(conn, opts)
         rescue
           # `fetch_query_params` raises on a malformed query string (invalid
           # percent-encoding or UTF-8). That is the client's error: answer the
@@ -326,27 +334,126 @@ defmodule AshA2A.Transport.HTTPJSON do
   end
 
   # Default `application/json` (TCK-safe); `application/a2a+json` (§14.1.1)
-  # when the caller's Accept asks for it, or when the plug is configured with
+  # when the caller's Accept negotiates it (respecting RFC 9110 q-values and
+  # q=0 exclusions), or when the plug is configured with
   # `content_type: "application/a2a+json"`.
   defp response_content_type(conn, opts) do
-    accept = conn |> get_req_header("accept") |> Enum.join(",") |> String.downcase()
-    if String.contains?(accept, @a2a_json_ct), do: @a2a_json_ct, else: opts.content_type
+    ranges =
+      conn
+      |> get_req_header("accept")
+      |> Enum.flat_map(&Plug.Conn.Utils.list/1)
+      |> Enum.flat_map(&parse_accept_range/1)
+
+    a2a_q = best_q(ranges, "application", "a2a+json")
+    json_q = best_q(ranges, "application", "json")
+
+    cond do
+      a2a_q != nil and a2a_q > 0.0 and (json_q == nil or a2a_q >= json_q) ->
+        @a2a_json_ct
+
+      true ->
+        opts.content_type
+    end
+  end
+
+  defp parse_accept_range(raw) do
+    case Plug.Conn.Utils.media_type(raw) do
+      {:ok, type, subtype, params} ->
+        case parse_q(Map.get(params, "q")) do
+          {:ok, q} -> [{type, subtype, q}]
+          :error -> []
+        end
+
+      :error ->
+        []
+    end
+  end
+
+  defp parse_q(nil), do: {:ok, 1.0}
+
+  defp parse_q(val) when is_binary(val) do
+    case Float.parse(String.trim(val)) do
+      {q, ""} when q >= 0.0 and q <= 1.0 -> {:ok, q}
+      _ -> :error
+    end
+  end
+
+  defp best_q(ranges, type, subtype) do
+    ranges
+    |> Enum.filter(fn {t, s, _q} -> t == type and s == subtype end)
+    |> Enum.map(fn {_t, _s, q} -> q end)
+    |> case do
+      [] -> nil
+      qs -> Enum.max(qs)
+    end
+  end
+
+  defp put_vary_accept(conn) do
+    existing =
+      conn
+      |> get_resp_header("vary")
+      |> Enum.flat_map(&Plug.Conn.Utils.list/1)
+
+    if Enum.any?(existing, &(String.downcase(&1) == "accept")) do
+      conn
+    else
+      value = Enum.join(existing ++ ["Accept"], ", ")
+      put_resp_header(conn, "vary", value)
+    end
   end
 
   # `/{tenant}/<route>`: the leading segment is a tenant only when the whole
   # path is NOT already a known route and the remainder IS one (so `tasks`,
   # `message:send`, `agent`, `extendedAgentCard` as first segments are never
-  # swallowed as tenants).
+  # swallowed as tenants). Preserves Plug.Conn's `script_name`/`path_info`
+  # forward invariant by appending the stripped tenant to `script_name`.
   defp strip_tenant(%{path_info: [tenant | rest]} = conn, opts) when rest != [] do
     if known_route?(conn.path_info, opts) or not known_route?(rest, opts) do
       conn
     else
       a2a = conn.private |> Map.get(:a2a, %{}) |> Map.put(:tenant, tenant)
-      conn |> put_private(:a2a, a2a) |> Map.put(:path_info, rest)
+
+      conn
+      |> put_private(:a2a, a2a)
+      |> Map.put(:path_info, rest)
+      |> Map.put(:script_name, conn.script_name ++ [tenant])
     end
   end
 
   defp strip_tenant(conn, _opts), do: conn
+
+  # Init `:metadata` as a map; keyword lists become maps, other shapes are ignored.
+  defp normalize_metadata(%{} = m), do: m
+
+  defp normalize_metadata(list) when is_list(list) do
+    if Keyword.keyword?(list), do: Map.new(list, fn {k, v} -> {to_string(k), v} end), else: %{}
+  end
+
+  defp normalize_metadata(_), do: %{}
+
+  # Trusted transport-bound tenant (init `:metadata` merged with `put_metadata`,
+  # the layers `call_opts/5` stores on create). Never from request params.
+  defp bind_meta_tenant(conn, opts) do
+    conn_metadata = AshA2A.Protocol.Plug.get_metadata(conn) |> normalize_metadata()
+
+    case opts |> Map.get(:metadata, %{}) |> Map.merge(conn_metadata) |> Principal.tenant() do
+      nil ->
+        conn
+
+      tenant ->
+        a2a = conn.private |> Map.get(:a2a, %{}) |> Map.put(:meta_tenant, tenant)
+
+        # A host-pinned tenant wins; a differing URL path tenant is refused (404).
+        a2a =
+          case Map.get(a2a, :tenant) do
+            nil -> a2a
+            ^tenant -> a2a
+            _other -> Map.put(a2a, :tenant_conflict, true)
+          end
+
+        put_private(conn, :a2a, a2a)
+    end
+  end
 
   defp known_route?(["message:send"], _), do: true
   defp known_route?(["message:stream"], _), do: true
@@ -381,6 +488,32 @@ defmodule AshA2A.Transport.HTTPJSON do
   # the same-named query parameter (§11.2). Required extensions missing ->
   # -32008 with HTTP 400; activated URIs echo in `a2a-extensions`.
   defp route(conn, opts) do
+    conn = gate_caller(conn, opts)
+    if conn.halted, do: conn, else: route_negotiated(conn, opts)
+  end
+
+  # Caller gate: only known routes are gated (unknown paths stay 404);
+  # `extendedAgentCard` keeps its own 401/400 handling.
+  defp gate_caller(%{path_info: ["extendedAgentCard"]} = conn, _opts), do: conn
+
+  # Schema documents are public docs (the standalone `Transport.Plug` serves
+  # them ungated), so GETs of `SchemaEndpoints.paths/0` skip the gate; every
+  # other method on those paths and every other known route stays gated.
+  defp gate_caller(%{method: "GET", path_info: path} = conn, opts) do
+    cond do
+      Enum.member?(AshA2A.Transport.SchemaEndpoints.paths(), path) -> conn
+      known_route?(path, opts) -> Principal.require_caller(conn, opts, :http_json)
+      true -> conn
+    end
+  end
+
+  defp gate_caller(%{path_info: path} = conn, opts) do
+    if known_route?(path, opts),
+      do: Principal.require_caller(conn, opts, :http_json),
+      else: conn
+  end
+
+  defp route_negotiated(conn, opts) do
     alias AshA2A.Protocol.{Extension, Version}
     conn = Plug.Conn.fetch_query_params(conn)
     version = Version.parse_header(service_param(conn, "a2a-version", "A2A-Version"))
@@ -621,7 +754,8 @@ defmodule AshA2A.Transport.HTTPJSON do
             # `%Error{}` can reach this else (unlike `handle_send/2`, whose
             # `call_agent/3` step produces one); the %Error clause there is
             # live, this one never was.
-            {:error, kind} when kind in [:body_too_large, :parse_error] -> body_error(conn, kind)
+            {:error, kind} when kind in [:body_too_large, :parse_error, :unsupported_media_type] ->
+              body_error(conn, kind)
           end
 
         "GET" ->
@@ -736,7 +870,7 @@ defmodule AshA2A.Transport.HTTPJSON do
       agent: opts.agent,
       transport: opts.transport,
       push_opts: AshA2A.A2ATransport.TaskEvents.push_opts(opts.transport),
-      principal: caller(conn),
+      principal: scoped_caller(conn),
       wire: :v1,
       a2a_version: AshA2A.Protocol.DowngradeWire.version(conn)
     }
@@ -798,7 +932,7 @@ defmodule AshA2A.Transport.HTTPJSON do
               send_error(
                 conn,
                 400,
-                Error.authenticated_extended_card_not_configured(inspect(reason))
+                Error.authenticated_extended_card_not_configured(log_provider_failure(reason))
               )
 
             other ->
@@ -818,7 +952,7 @@ defmodule AshA2A.Transport.HTTPJSON do
   defp invoke_provider(provider, identity, public) do
     do_invoke(provider, identity, public)
   rescue
-    e -> {:error, {:provider_raised, Exception.message(e)}}
+    e -> {:error, {:provider_raised, SafeError.redact(e)}}
   end
 
   defp do_invoke(fun, identity, public) when is_function(fun, 2), do: fun.(identity, public)
@@ -851,19 +985,41 @@ defmodule AshA2A.Transport.HTTPJSON do
             "AshA2A.Transport.HTTPJSON requires :base_url for agent card requests"
     end
 
-    card = GenServer.call(opts.agent, :get_agent_card)
+    case agent_card(opts.agent) do
+      {:ok, card} -> serve_card_body(conn, opts, base_url, card)
+      {:error, %Error{} = error} -> send_error(conn, status_for(error), error)
+    end
+  end
 
-    conn
-    |> put_resp_content_type(Map.get(conn.private, :a2a_http_json_ct, @json_ct))
-    |> send_resp(
-      200,
-      # `:sign_with` serves the memoised signed card (same option and schemes
-      # as the JSON-RPC plugs; see `AshA2A.Protocol.Plug.CardServe.signed_body/2`).
+  defp serve_card_body(conn, opts, base_url, card) do
+    # `:sign_with` serves the memoised signed card (same option and schemes
+    # as the JSON-RPC plugs; see `AshA2A.Protocol.Plug.CardServe.signed_body/2`).
+    body =
       AshA2A.Protocol.Plug.CardServe.signed_body(
         card_json(card, opts, base_url),
         Map.get(opts, :sign_with)
       )
-    )
+
+    etag = <<?"::utf8, :crypto.hash(:md5, body) |> Base.encode16(case: :lower)::binary, ?"::utf8>>
+
+    last_modified =
+      opts
+      |> Map.get(:last_modified, DateTime.utc_now())
+      |> AshA2A.Protocol.Plug.CardServe.http_date()
+
+    conn =
+      conn
+      |> put_resp_header("etag", etag)
+      |> put_resp_header("last-modified", last_modified)
+      |> put_resp_header("cache-control", "max-age=60")
+
+    if AshA2A.Protocol.Plug.CardServe.not_modified?(conn, etag, last_modified) do
+      send_resp(conn, 304, "")
+    else
+      conn
+      |> put_resp_content_type(Map.get(conn.private, :a2a_http_json_ct, @json_ct))
+      |> send_resp(200, body)
+    end
   end
 
   # Same encode path as the JSON-RPC transport: the vendored encoder via the
@@ -909,7 +1065,7 @@ defmodule AshA2A.Transport.HTTPJSON do
       {:error, %Error{} = error} ->
         send_error(conn, status_for(error), error)
 
-      {:error, kind} when kind in [:body_too_large, :parse_error] ->
+      {:error, kind} when kind in [:body_too_large, :parse_error, :unsupported_media_type] ->
         body_error(conn, kind)
 
       {:error, reason} ->
@@ -978,8 +1134,8 @@ defmodule AshA2A.Transport.HTTPJSON do
         {:ok, []}
 
       raw when is_list(raw) ->
-        with :ok <-
-               AshA2A.Protocol.ClientArtifacts.check_user_artifacts(agent_card(opts.agent), raw) do
+        with {:ok, card} <- agent_card(opts.agent),
+             :ok <- AshA2A.Protocol.ClientArtifacts.check_user_artifacts(card, raw) do
           case AshA2A.Protocol.ClientArtifacts.decode_updates(raw) do
             {:ok, decoded} ->
               {:ok, decoded}
@@ -997,10 +1153,12 @@ defmodule AshA2A.Transport.HTTPJSON do
     end
   end
 
+  # `{:ok, card}` (card may legitimately be nil) or a typed 503 UNAVAILABLE
+  # error when the agent process is dead / unresponsive.
   defp agent_card(agent) do
-    GenServer.call(agent, :get_agent_card)
+    {:ok, GenServer.call(agent, :get_agent_card)}
   catch
-    :exit, _ -> nil
+    :exit, reason -> {:error, agent_unavailable({:agent_exit, reason})}
   end
 
   # Message present -> normal call, then client artifacts applied to the
@@ -1024,7 +1182,7 @@ defmodule AshA2A.Transport.HTTPJSON do
       {:error, _} = error -> error
     end
   catch
-    :exit, reason -> {:error, SafeError.internal(:internal_error, {:agent_exit, reason})}
+    :exit, reason -> {:error, agent_unavailable({:agent_exit, reason})}
   end
 
   defp run_send(agent, message, updates, call_opts, _params, _cfg, _conn) do
@@ -1038,7 +1196,7 @@ defmodule AshA2A.Transport.HTTPJSON do
   defp apply_client_updates(agent, %AshA2A.Protocol.Task{id: id}, updates) do
     GenServer.call(agent, {:apply_artifact_updates, id, updates})
   catch
-    :exit, reason -> {:error, SafeError.internal(:internal_error, {:agent_exit, reason})}
+    :exit, reason -> {:error, agent_unavailable({:agent_exit, reason})}
   end
 
   defp apply_client_updates(_agent, result, _updates), do: {:ok, result}
@@ -1192,7 +1350,7 @@ defmodule AshA2A.Transport.HTTPJSON do
       {:error, %Error{} = error} ->
         send_error(conn, status_for(error), error)
 
-      {:error, kind} when kind in [:body_too_large, :parse_error] ->
+      {:error, kind} when kind in [:body_too_large, :parse_error, :unsupported_media_type] ->
         body_error(conn, kind)
 
       {:error, reason} ->
@@ -1316,9 +1474,12 @@ defmodule AshA2A.Transport.HTTPJSON do
   defp put_opt(opts, key, value), do: [{key, value} | opts]
 
   defp call_agent(agent, message, call_opts) do
-    AshA2A.Protocol.call(agent, message, call_opts)
+    case AshA2A.Protocol.call(agent, message, call_opts) do
+      {:error, {:agent_exit, _} = reason} -> {:error, agent_unavailable(reason)}
+      other -> other
+    end
   catch
-    :exit, reason -> {:error, SafeError.internal(:internal_error, {:agent_exit, reason})}
+    :exit, reason -> {:error, agent_unavailable({:agent_exit, reason})}
   end
 
   # -- GET /tasks/{id} ---------------------------------------------------------
@@ -1336,6 +1497,7 @@ defmodule AshA2A.Transport.HTTPJSON do
            {:ok, task} <- long_poll(opts.agent, principal, task, current_gen) do
         send_json(conn, 200, encode_task(task, history, timeline))
       else
+        {:error, %Error{} = error} -> send_error(conn, status_for(error), error)
         {:error, _} -> send_error(conn, 404, Error.task_not_found())
       end
     else
@@ -1512,7 +1674,7 @@ defmodule AshA2A.Transport.HTTPJSON do
   defp list_tasks(agent, principal, params) do
     GenServer.call(agent, {:ash_a2a_list_tasks, principal, params})
   catch
-    :exit, reason -> {:error, SafeError.internal(:internal_error, {:agent_exit, reason})}
+    :exit, reason -> {:error, agent_unavailable({:agent_exit, reason})}
   end
 
   # -- GET /tasks/{id}:subscribe ------------------------------------------------
@@ -1538,6 +1700,9 @@ defmodule AshA2A.Transport.HTTPJSON do
           else
             stream_subscription(conn, opts, task, last_seen)
           end
+
+        {:error, %Error{} = error} ->
+          send_error(conn, status_for(error), error)
 
         {:error, _} ->
           send_error(conn, 404, Error.task_not_found())
@@ -1737,9 +1902,8 @@ defmodule AshA2A.Transport.HTTPJSON do
   # StreamError frames, never a transport failure.
 
   defp handle_live(conn, opts) do
-    card = agent_card(opts.agent)
-
-    with :ok <- require_streaming(card),
+    with {:ok, card} <- agent_card(opts.agent),
+         :ok <- require_streaming(card),
          {:ok, body, conn} <- read_json_body(conn, opts.max_body_bytes) do
       conn = Plug.Conn.fetch_query_params(conn)
       sid = live_sid(conn, body)
@@ -1751,8 +1915,11 @@ defmodule AshA2A.Transport.HTTPJSON do
         live_downlink(conn, opts, request)
       end
     else
-      {:error, %Error{} = error} -> send_error(conn, status_for(error), error)
-      {:error, kind} when kind in [:body_too_large, :parse_error] -> body_error(conn, kind)
+      {:error, %Error{} = error} ->
+        send_error(conn, status_for(error), error)
+
+      {:error, kind} when kind in [:body_too_large, :parse_error, :unsupported_media_type] ->
+        body_error(conn, kind)
     end
   end
 
@@ -1779,7 +1946,7 @@ defmodule AshA2A.Transport.HTTPJSON do
          registry = AshA2A.Transport.Live.registry(),
          pid when is_pid(pid) <- Process.whereis(registry),
          [_ | _] = entries <- Registry.lookup(registry, {:task, opts.agent, id}) do
-      owner = caller(conn)
+      owner = scoped_caller(conn)
       Enum.any?(entries, fn {_pid, entry_owner} -> entry_owner == owner end)
     else
       _ -> false
@@ -1809,7 +1976,7 @@ defmodule AshA2A.Transport.HTTPJSON do
         tenant -> metadata |> Map.drop(@tenant_keys) |> Map.put("ash_a2a.tenant", tenant)
       end
 
-    %{metadata: metadata, principal: caller(conn)}
+    %{metadata: metadata, principal: scoped_caller(conn)}
   end
 
   defp live_downlink(conn, opts, request) do
@@ -2016,15 +2183,24 @@ defmodule AshA2A.Transport.HTTPJSON do
   defp cancel_agent(agent, task_id) do
     GenServer.call(agent, {:cancel, task_id})
   catch
-    :exit, reason -> {:error, SafeError.internal(:internal_error, {:agent_exit, reason})}
+    :exit, reason -> {:error, agent_unavailable({:agent_exit, reason})}
   end
 
   # -- shared helpers ----------------------------------------------------------
 
+  # Non-lifecycle agent exit (noproc / timeout / crash): typed -32000
+  # UNAVAILABLE (HTTP 503), the `:agent_exit` / `:agent_unavailable` refusal
+  # class (`AshA2A.Semantic.Refusal`). The exit reason is logged under a ref,
+  # never put on the wire, and never swallowed into a 200 or a 404.
+  defp agent_unavailable(reason) do
+    %{ref: ref} = SafeError.internal(:agent_unavailable, reason)
+    Error.server_busy("agent_unavailable ref=" <> ref, :unavailable)
+  end
+
   defp owned_task(agent, principal, task_id) do
     GenServer.call(agent, {:ash_a2a_get_task, principal, task_id})
   catch
-    :exit, reason -> {:error, SafeError.internal(:internal_error, {:agent_exit, reason})}
+    :exit, reason -> {:error, agent_unavailable({:agent_exit, reason})}
   end
 
   defp encode_task(task, history_length, timeline_length \\ nil) do
@@ -2038,7 +2214,11 @@ defmodule AshA2A.Transport.HTTPJSON do
 
   defp auth(conn), do: conn.private |> Map.get(:a2a, %{}) |> Map.get(:auth)
 
-  defp tenant(conn), do: conn.private |> Map.get(:a2a, %{}) |> Map.get(:tenant)
+  # Host-pinned put_metadata/init tenant wins; else the path tenant.
+  defp tenant(conn) do
+    a2a = Map.get(conn.private, :a2a, %{})
+    Map.get(a2a, :meta_tenant) || Map.get(a2a, :tenant)
+  end
 
   # Owner key narrowed by the path tenant (W12): `{key, tenant}` when tenanted.
   defp scoped_caller(conn), do: Principal.scope(caller(conn), tenant(conn))
@@ -2189,7 +2369,39 @@ defmodule AshA2A.Transport.HTTPJSON do
 
   defp body_error(conn, :parse_error), do: send_error(conn, 400, Error.parse_error())
 
+  defp body_error(conn, :unsupported_media_type),
+    do: send_error(conn, 415, Error.invalid_request("Unsupported media type"))
+
+  # A declared request media type must be JSON (`application/json`,
+  # `application/a2a+json`, any `+json`); an absent header stays accepted
+  # (TCK/curl clients). Checked before the body is read.
+  defp json_request_media?(conn) do
+    case get_req_header(conn, "content-type") do
+      [] ->
+        true
+
+      # Duplicate content-type headers are ambiguous: refused (415).
+      [_, _ | _] ->
+        false
+
+      [raw] ->
+        case Plug.Conn.Utils.media_type(raw) do
+          {:ok, "application", "json", _} -> true
+          {:ok, "application", subtype, _} -> String.ends_with?(subtype, "+json")
+          _ -> false
+        end
+    end
+  end
+
   defp read_json_body(%{body_params: %Plug.Conn.Unfetched{}} = conn, max) do
+    if json_request_media?(conn),
+      do: do_read_json_body(conn, max),
+      else: {:error, :unsupported_media_type}
+  end
+
+  defp read_json_body(%{body_params: %{} = params} = conn, _max), do: {:ok, params, conn}
+
+  defp do_read_json_body(conn, max) do
     case read_body(conn, length: max) do
       {:ok, body, conn} ->
         case AshA2A.Protocol.JSONGuard.decode(body) do
@@ -2204,6 +2416,4 @@ defmodule AshA2A.Transport.HTTPJSON do
         {:error, :parse_error}
     end
   end
-
-  defp read_json_body(%{body_params: %{} = params} = conn, _max), do: {:ok, params, conn}
 end

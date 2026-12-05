@@ -104,6 +104,14 @@ defmodule AshA2A.GRPCExtensionGateTest do
   end
 
   defp start_listener do
+    existing =
+      case Application.fetch_env(:ash_a2a, @endpoint) do
+        {:ok, kw} when is_list(kw) -> kw
+        _ -> []
+      end
+
+    Application.put_env(:ash_a2a, @endpoint, Keyword.put(existing, :allow_anonymous, true))
+
     {:ok, _pid, port} = GRPC.Server.start_endpoint(@endpoint, 0)
 
     on_exit(fn ->
@@ -300,6 +308,7 @@ defmodule AshA2A.GRPCExtensionGateTest do
     spec =
       {AshA2A.Transport.GRPC.Supervisor,
        port: 0,
+       allow_anonymous: true,
        handler: Handler,
        ctx: %{agent: EchoAgent, opts: [], transport: t, test_pid: self()},
        name: AshA2A.GRPCExtensionGateTest.GrpcListener}
@@ -332,6 +341,7 @@ defmodule AshA2A.GRPCExtensionGateTest do
       start_supervised!(
         {AshA2A.Transport.GRPC.Supervisor,
          port: 0,
+         allow_anonymous: true,
          endpoint: RequiredEndpoint,
          endpoint_config: [extensions: [Ext]],
          name: AshA2A.GRPCExtensionGateTest.RequiredListener}

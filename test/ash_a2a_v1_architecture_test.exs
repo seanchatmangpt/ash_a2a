@@ -51,21 +51,33 @@ defmodule AshA2A.V1ArchitectureTest do
   # FINDING PIN — see moduledoc (a). I/O-bearing protocol modules outside the
   # perimeter, each with the side-effect families enumerated per module.
   @pinned_io_modules %{
-    "lib/ash_a2a/protocol/client.ex" => {:http_client, ["Req.post", "Req.get", "Req.delete"]},
+    "lib/ash_a2a/protocol/client.ex" => {:http_client, ["Req.post", "Req.get", "Req.request"]},
     "lib/ash_a2a/protocol/client/live.ex" => {:http_client, ["Req.post"]},
     "lib/ash_a2a/protocol/card_cache.ex" => {:http_client, ["Req.get"]},
     "lib/ash_a2a/protocol/push_notification_sender/http.ex" => {:http_client, ["Req.post"]},
     "lib/ash_a2a/protocol/registry.ex" =>
-      {:ets, [":ets.new", ":ets.insert", ":ets.lookup", ":ets.tab2list", ":ets.delete"]},
+      {:ets,
+       [":ets.new", ":ets.insert", ":ets.lookup", ":ets.info", ":ets.select", ":ets.delete"]},
     "lib/ash_a2a/protocol/task_store/ets.ex" =>
       {:ets,
        [
          ":ets.new",
          ":ets.insert",
+         ":ets.insert_new",
+         ":ets.select_replace",
+         ":ets.select_count",
+         ":ets.select",
+         ":ets.first",
+         ":ets.take",
+         ":ets.safe_fixtable",
+         ":ets.member",
          ":ets.lookup",
-         ":ets.tab2list",
          ":ets.delete",
-         ":ets.match_object"
+         ":ets.match_object",
+         ":ets.match_delete",
+         ":ets.foldl",
+         ":ets.info",
+         ":ets.update_counter"
        ]}
   }
 

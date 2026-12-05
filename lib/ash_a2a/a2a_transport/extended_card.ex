@@ -70,27 +70,11 @@ defmodule AshA2A.A2ATransport.ExtendedCard do
             |> put_resp_header("cache-control", "private, no-store")
             |> send_json(200, Response.success(id, card |> strip_internal_keys() |> resign(opts)))
 
-          {:error, reason} ->
-            send_json(
-              conn,
-              200,
-              Response.error(
-                id,
-                Error.authenticated_extended_card_not_configured(inspect(reason))
-              )
-            )
+          {:error, {:provider_raised, _redacted} = reason} ->
+            fail(conn, id, reason, "extended card provider failed: provider_raised")
 
           other ->
-            send_json(
-              conn,
-              200,
-              Response.error(
-                id,
-                Error.authenticated_extended_card_not_configured(
-                  "provider returned #{inspect(other)}"
-                )
-              )
-            )
+            fail(conn, id, other, "extended card provider failed")
         end
     end
   end
@@ -125,8 +109,7 @@ defmodule AshA2A.A2ATransport.ExtendedCard do
   # with: the plug's `:sign_with`, or `agent_card_opts[:sign_with]` (a keyword
   # with `:jwk`/`:kid` for the A2A v1.1 `AgentCardSignature` scheme or
   # `:key`/`:alg`/`:kid` for `AshA2A.Protocol.CardSigner`, or a `{key, opts}`
-  # tuple). A JWK that cannot sign raises, as on the public card; the older
-  # scheme keeps serving the card unsigned when it cannot sign.
+  # tuple). Both signing schemes fail closed (raise) when they cannot sign.
   @doc false
   def resign(card, opts) do
     card = AshA2A.Protocol.CardSigner.strip_signatures(card)
@@ -145,11 +128,7 @@ defmodule AshA2A.A2ATransport.ExtendedCard do
         AshA2A.Protocol.Plug.CardServe.sign_card(card, sign_opts)
 
       true ->
-        try do
-          AshA2A.Protocol.CardSigner.sign(card, sign_opts)
-        rescue
-          ArgumentError -> card
-        end
+        AshA2A.Protocol.CardSigner.sign(card, sign_opts)
     end
   end
 
@@ -161,10 +140,29 @@ defmodule AshA2A.A2ATransport.ExtendedCard do
 
   defp signing_opts(_), do: nil
 
+  # The provider's return is logged (redacted) and never put on the wire: a
+  # fixed message is the only client-visible detail.
+  defp fail(conn, id, detail, message) do
+    require Logger
+
+    Logger.error(
+      "A2A extended card provider failed: #{inspect(AshA2A.Transport.SafeError.redact(detail))}"
+    )
+
+    send_json(
+      conn,
+      200,
+      Response.error(id, Error.authenticated_extended_card_not_configured(message))
+    )
+  end
+
   defp call_provider(provider, identity, public) do
     invoke(provider, identity, public)
   rescue
-    e -> {:error, {:provider_raised, Exception.message(e)}}
+    e -> {:error, {:provider_raised, AshA2A.Transport.SafeError.redact(e)}}
+  catch
+    kind, value ->
+      {:error, {:provider_raised, AshA2A.Transport.SafeError.redact({kind, value})}}
   end
 
   defp invoke(fun, identity, public) when is_function(fun, 2), do: fun.(identity, public)

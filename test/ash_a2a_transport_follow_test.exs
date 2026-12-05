@@ -12,10 +12,31 @@ defmodule AshA2A.TransportFollow.Note do
   actions do
     action :slow, :map do
       argument(:delay_ms, :integer, allow_nil?: false)
+      argument(:gate, :string)
 
       run(fn input, _context ->
-        # SLEEP-CLASS: SIMULATED-SLOW-HANDLER (a handler that is quiet while it works)
-        Process.sleep(input.arguments.delay_ms)
+        case input.arguments[:gate] do
+          nil ->
+            # SLEEP-CLASS: SIMULATED-SLOW-HANDLER (a handler that is quiet while it works)
+            Process.sleep(input.arguments.delay_ms)
+
+          gate ->
+            # Blocked on a message the test controls: no clock decides when it returns.
+            case Process.whereis(String.to_existing_atom(gate)) do
+              nil ->
+                :ok
+
+              owner ->
+                send(owner, {:handler_started, self()})
+
+                receive do
+                  :release -> :ok
+                after
+                  10_000 -> :ok
+                end
+            end
+        end
+
         {:ok, %{done: true}}
       end)
     end
@@ -82,10 +103,42 @@ defmodule AshA2A.Transport.FollowTest do
   end
 
   test "the task is answered before the handler returns, and is working", %{agent: agent} do
-    {task, elapsed} = admit(agent, 400)
-    assert elapsed < 400
+    gate = :"follow_gate_#{System.unique_integer([:positive])}"
+    Process.register(self(), gate)
+
+    message =
+      Message.new_user([Part.Data.new(%{"delay_ms" => 0, "gate" => Atom.to_string(gate)})])
+
+    # The handler is blocked until this test releases it, after the reply:
+    # the Task can only have been answered before the handler returned.
+    assert {:ok, %T{} = task} = AshA2A.Protocol.call(agent, message, Follow.admit_opts([]))
     assert task.status.state == :working
+
+    assert :ok = poll_state(agent, task.id, :working, 2_000)
+
+    assert_receive {:handler_started, handler}, 2_000
     assert {:ok, %T{status: %{state: :working}}} = GenServer.call(agent, {:get_task, task.id})
+
+    send(handler, :release)
+    assert :ok = poll_state(agent, task.id, :completed, 2_000)
+  end
+
+  # Deadline-bounded poll on the stored task's state; no sleep.
+  defp poll_state(agent, task_id, state, budget_ms) do
+    deadline = System.monotonic_time(:millisecond) + budget_ms
+    do_poll(agent, task_id, state, deadline)
+  end
+
+  defp do_poll(agent, task_id, state, deadline) do
+    case GenServer.call(agent, {:get_task, task_id}) do
+      {:ok, %T{status: %{state: ^state}}} ->
+        :ok
+
+      other ->
+        if System.monotonic_time(:millisecond) > deadline,
+          do: {:timeout, other},
+          else: do_poll(agent, task_id, state, deadline)
+    end
   end
 
   test "a handler quiet for many ticks does not end the stream", %{agent: agent} do

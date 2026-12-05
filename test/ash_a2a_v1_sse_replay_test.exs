@@ -7,11 +7,29 @@ defmodule AshA2A.V1SSEReplayTest.SlowStreamAgent do
   use AshA2A.Protocol.Agent, name: "v1-sse-replay", description: "streams five parts slowly"
 
   @impl AshA2A.Protocol.Agent
-  def handle_message(_message, _context) do
+  def handle_message(message, _context) do
+    # A message text "gate:<registered-name>" holds the stream before part 3:
+    # the worker announces `{:held, self()}` to the registered test process and
+    # blocks on a receive until it gets `:go` (no timers; the stream is live
+    # exactly as long as the test holds it).
+    gate =
+      with [%{text: "gate:" <> name} | _] <- message.parts,
+           pid when is_pid(pid) <- Process.whereis(String.to_existing_atom(name)) do
+        pid
+      else
+        _ -> nil
+      end
+
     {:stream,
      Stream.map(1..5, fn i ->
-       # SLEEP-CLASS: SIMULATED-SLOW-HANDLER (stream stays live so a client can resubscribe)
-       Process.sleep(60)
+       if gate && i == 3 do
+         send(gate, {:held, self()})
+
+         receive do
+           :go -> :ok
+         end
+       end
+
        AshA2A.Protocol.Part.Text.new("part #{i}")
      end)}
   end
@@ -59,7 +77,12 @@ defmodule AshA2A.V1SSEReplayTest do
 
     http =
       EphemeralHttp.start!(
-        {AshA2A.A2ATransport.Plug, agent: agent, base_url: "http://x/a2a", transport: transport}
+        {AshA2A.A2ATransport.Plug,
+         agent: agent,
+         base_url: "http://x/a2a",
+         transport: transport,
+         authorize_task: :allow_all,
+         allow_anonymous: true}
       )
 
     %{url: http.base_url, agent: agent, transport: transport}
@@ -75,9 +98,17 @@ defmodule AshA2A.V1SSEReplayTest do
       "params" => params
     }
 
-  defp message do
-    {:ok, encoded} = AshA2A.Protocol.JSON.encode(AshA2A.Protocol.Message.new_user("go"))
+  defp message(gate \\ nil) do
+    text = if gate, do: "gate:" <> Atom.to_string(gate), else: "go"
+    {:ok, encoded} = AshA2A.Protocol.JSON.encode(AshA2A.Protocol.Message.new_user(text))
     encoded
+  end
+
+  # Registers the test process as a gate under a unique name and returns it.
+  defp register_gate do
+    gate = :"v1_sse_gate_#{System.unique_integer([:positive])}"
+    Process.register(self(), gate)
+    gate
   end
 
   # Opens `method` in a separate process that forwards every raw chunk of the
@@ -102,7 +133,8 @@ defmodule AshA2A.V1SSEReplayTest do
     end)
   end
 
-  defp open_stream(url), do: open_streaming(url, "message/stream", %{"message" => message()})
+  defp open_stream(url, gate \\ nil),
+    do: open_streaming(url, "message/stream", %{"message" => message(gate)})
 
   defp resubscribe_async(url, task_id, headers \\ []),
     do: open_streaming(url, "tasks/resubscribe", %{"id" => task_id}, headers)
@@ -150,13 +182,20 @@ defmodule AshA2A.V1SSEReplayTest do
   end
 
   defp await_task_id(pid, acc \\ "") do
+    {id, _buf} = await_task_id_with_buf(pid, acc)
+    id
+  end
+
+  defp await_task_id_with_buf(pid, acc \\ "") do
     receive do
       {:chunk, ^pid, data} ->
-        case Enum.find(elem(parse_sse(acc <> data), 1), fn {_id, result} ->
+        buf = acc <> data
+
+        case Enum.find(elem(parse_sse(buf), 1), fn {_id, result} ->
                match?(%{"task" => %{"id" => _}}, result)
              end) do
-          nil -> await_task_id(pid, acc <> data)
-          {_id, %{"task" => %{"id" => id}}} -> id
+          nil -> await_task_id_with_buf(pid, buf)
+          {_id, %{"task" => %{"id" => id}}} -> {id, buf}
         end
     after
       5_000 -> flunk("no first SSE frame")
@@ -174,16 +213,20 @@ defmodule AshA2A.V1SSEReplayTest do
 
   # Collects only until `pred` holds (used to disconnect mid-stream).
   defp collect_until(pid, pred, acc \\ "") do
-    receive do
-      {:chunk, ^pid, data} ->
-        acc = acc <> data
+    if pred.(acc) do
+      acc
+    else
+      receive do
+        {:chunk, ^pid, data} ->
+          acc = acc <> data
 
-        if pred.(acc), do: acc, else: collect_until(pid, pred, acc)
+          if pred.(acc), do: acc, else: collect_until(pid, pred, acc)
 
-      {:stream_closed, ^pid} ->
-        acc
-    after
-      15_000 -> flunk("stream did not produce the expected prefix")
+        {:stream_closed, ^pid} ->
+          acc
+      after
+        15_000 -> flunk("stream did not produce the expected prefix")
+      end
     end
   end
 
@@ -236,21 +279,34 @@ defmodule AshA2A.V1SSEReplayTest do
   @tag :serial
   test "(a) disconnect mid-stream then resubscribe without Last-Event-ID replays the full backlog in order, no gap or overlap",
        %{
-         url: url
+         url: url,
+         transport: transport
        } do
-    a = open_stream(url)
-    task_id = await_task_id(a)
+    gate = register_gate()
+    a = open_stream(url, gate)
+    {task_id, buf} = await_task_id_with_buf(a)
 
     # Disconnect after the first artifact frame has reached the client.
     _prefix =
-      collect_until(a, fn acc ->
-        {:frames, frames, _} = parse_sse(acc)
-        length(frames) >= 3
-      end)
+      collect_until(
+        a,
+        fn acc ->
+          {:frames, frames, _} = parse_sse(acc)
+          length(frames) >= 2
+        end,
+        buf
+      )
 
+    # The stream is held live before part 3 while the client drops.
+    assert_receive {:held, worker}, 5_000
+    reg = AshA2A.A2ATransport.registry_name(transport)
+    prior = reg |> Registry.lookup(task_id) |> Enum.map(&elem(&1, 0)) |> MapSet.new()
     Process.exit(a, :kill)
 
-    resub = resubscribe(url, task_id)
+    resubscriber = Task.async(fn -> resubscribe(url, task_id) end)
+    await_new_subscriber!(reg, task_id, prior, 5_000)
+    send(worker, :go)
+    resub = Task.await(resubscriber, 15_000)
     assert resub.status == 200
     assert hd(Req.Response.get_header(resub, "content-type")) =~ "text/event-stream"
 
@@ -338,15 +394,22 @@ defmodule AshA2A.V1SSEReplayTest do
          agent: agent,
          base_url: "http://x/a2a",
          transport: transport,
+         authorize_task: :allow_all,
+         allow_anonymous: true,
          heartbeat_ms: 20,
          max_idle_ms: 5_000}
       ).base_url
 
-    b = open_stream(heartbeat_url)
+    gate = register_gate()
+    b = open_stream(heartbeat_url, gate)
     task_id2 = await_task_id(b)
+    assert_receive {:held, worker}, 5_000
 
     r = resubscribe_async(heartbeat_url, task_id2, [{"last-event-id", "999999"}])
-    body = collect(r)
+    # The snapshot frame proves the subscriber is attached while the task is live.
+    snapshot_chunk = collect_until(r, fn acc -> match?({:frames, [_ | _], _}, parse_sse(acc)) end)
+    send(worker, :go)
+    body = snapshot_chunk <> collect(r)
     Process.exit(b, :kill)
 
     {:frames, frames2, _keepalives} = parse_sse(body)
@@ -418,19 +481,30 @@ defmodule AshA2A.V1SSEReplayTest do
 
   @tag :serial
   test "(f) two concurrent subscribers receive identical frame sequences", %{url: url} do
-    a = open_stream(url)
+    gate = register_gate()
+    a = open_stream(url, gate)
     task_id = await_task_id(a)
+    assert_receive {:held, worker}, 5_000
 
     b = resubscribe_async(url, task_id)
     c = resubscribe_async(url, task_id)
 
+    # Snapshot frames prove both subscribers are attached while the task is live.
+    attached = fn pid ->
+      collect_until(pid, fn acc -> match?({:frames, [_ | _], _}, parse_sse(acc)) end)
+    end
+
+    b_head = attached.(b)
+    c_head = attached.(c)
+    send(worker, :go)
+
     a_results = a |> collect() |> then(fn body -> elem(parse_sse(body), 1) end)
-    b_frames = b |> collect() |> then(fn body -> elem(parse_sse(body), 1) end)
+    b_frames = b |> collect() |> then(fn body -> elem(parse_sse(b_head <> body), 1) end)
 
     c_frames =
       c
       |> collect()
-      |> then(fn body -> elem(parse_sse(body), 1) end)
+      |> then(fn body -> elem(parse_sse(c_head <> body), 1) end)
 
     # Identical {id, result} sequences from the shared ordered event log.
     assert b_frames == c_frames
@@ -446,6 +520,29 @@ defmodule AshA2A.V1SSEReplayTest do
       assert artifact_texts(results) == for(i <- 1..5, do: "part #{i}")
       assert state(final(results)) == "completed"
       assert_strictly_increasing_ids(frames)
+    end
+  end
+
+  defp await_new_subscriber!(reg, task_id, prior, timeout_ms) do
+    deadline = System.monotonic_time(:millisecond) + timeout_ms
+    poll_new_subscriber(reg, task_id, prior, deadline)
+  end
+
+  defp poll_new_subscriber(reg, task_id, prior, deadline) do
+    present =
+      reg
+      |> Registry.lookup(task_id)
+      |> Enum.any?(fn {pid, _} -> not MapSet.member?(prior, pid) end)
+
+    if present do
+      :ok
+    else
+      if System.monotonic_time(:millisecond) >= deadline do
+        flunk("resubscriber did not attach before timeout")
+      end
+
+      Process.sleep(5)
+      poll_new_subscriber(reg, task_id, prior, deadline)
     end
   end
 end

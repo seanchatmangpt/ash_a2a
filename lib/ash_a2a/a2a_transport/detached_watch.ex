@@ -47,21 +47,57 @@ defmodule AshA2A.A2ATransport.DetachedWatch do
   @doc "As `start/3`, for a caller that holds only the task id."
   @spec start_id(GenServer.server(), atom() | nil, String.t()) :: :ok
   def start_id(agent, transport, task_id) do
-    case GenServer.call(agent, {:get_task, task_id}) do
+    case call(agent, {:get_task, task_id}) do
       {:ok, %AshA2A.Protocol.Task{} = task} -> start(agent, transport, task)
       _ -> :ok
     end
+  end
+
+  @default_call_ms 5_000
+  @default_retry_ms 15_000
+
+  @doc false
+  # Bounded agent call. On an exit (busy or dead agent) retries once within the
+  # deadline, then returns the typed `{:error, :unavailable}`.
+  @spec call(GenServer.server(), term()) :: term() | {:error, :unavailable}
+  def call(agent, msg) do
+    budget = Application.get_env(:ash_a2a, :detached_watch_retry_ms, @default_retry_ms)
+    deadline = System.monotonic_time(:millisecond) + budget
+    attempt(agent, msg, deadline, 1)
+  end
+
+  defp attempt(agent, msg, deadline, retries) do
+    timeout = Application.get_env(:ash_a2a, :detached_watch_call_ms, @default_call_ms)
+    GenServer.call(agent, msg, timeout)
   catch
-    :exit, _ -> :ok
+    :exit, _ ->
+      if retries > 0 and System.monotonic_time(:millisecond) < deadline,
+        do: attempt(agent, msg, deadline, retries - 1),
+        else: {:error, :unavailable}
   end
 
   defp watch(agent, transport, task_id, seen) do
-    case GenServer.call(agent, {:subscribe, task_id}) do
-      {:ok, snapshot} -> seen |> publish(transport, snapshot) |> follow(transport, task_id)
-      _terminal_or_missing -> final(agent, transport, task_id, seen)
+    case call(agent, {:subscribe, task_id}) do
+      {:ok, snapshot} ->
+        seen |> publish(transport, snapshot) |> follow(transport, task_id)
+
+      {:error, :unavailable} ->
+        unavailable(task_id, :subscribe)
+
+      _terminal_or_missing ->
+        final(agent, transport, task_id, seen)
     end
-  catch
-    :exit, _ -> :ok
+  end
+
+  defp unavailable(task_id, step) do
+    require Logger
+
+    Logger.warning(
+      "ash_a2a detached watch: agent unavailable at #{step} for task #{inspect(task_id)}; " <>
+        "final state will not be published by this watcher"
+    )
+
+    {:error, :unavailable}
   end
 
   defp follow(:done, _transport, _task_id), do: :ok
@@ -78,8 +114,9 @@ defmodule AshA2A.A2ATransport.DetachedWatch do
   # The task ended between the answer and the subscription: publish its
   # final state once.
   defp final(agent, transport, task_id, seen) do
-    case GenServer.call(agent, {:get_task, task_id}) do
+    case call(agent, {:get_task, task_id}) do
       {:ok, task} -> publish(seen, transport, task)
+      {:error, :unavailable} -> unavailable(task_id, :get_task)
       _ -> :ok
     end
   end

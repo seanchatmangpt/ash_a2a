@@ -23,6 +23,9 @@ defmodule AshA2A.Bidi.Plug do
     * `-32001` `TASK_NOT_FOUND` — unknown task id. Owner-scoped exactly like
       `tasks/resubscribe`: a task the verified caller does not own is
       indistinguishable from a missing one.
+    * `-32000` `RESOURCE_EXHAUSTED` — the task's input buffer is full
+      (backpressure); the stream is still open and the client should back off
+      and retry.
     * `-32004` `BIDI_INPUT_CLOSED` — the task exists but its input channel is
       gone (never opened, explicitly closed, task finished, or the stream
       consumer died). This is the "late input after completion" refusal.
@@ -44,6 +47,7 @@ defmodule AshA2A.Bidi.Plug do
 
   alias AshA2A.A2ATransport
   alias AshA2A.A2ATransport.Ownership
+  alias AshA2A.Transport.Principal
   alias AshA2A.Bidi
   alias AshA2A.Protocol.JSONRPC.{Error, Response}
 
@@ -88,6 +92,12 @@ defmodule AshA2A.Bidi.Plug do
   # -- per-stream input endpoint -----------------------------------------------------
 
   defp handle_input(conn, task_id, opts) do
+    conn = Principal.require_caller(conn, opts)
+
+    if conn.halted, do: conn, else: do_handle_input(conn, task_id, opts)
+  end
+
+  defp do_handle_input(conn, task_id, opts) do
     with {:ok, body, conn} <- read_json(conn),
          {:ok, id, params} <- envelope(body, "bidi/input") do
       cond do
@@ -103,6 +113,9 @@ defmodule AshA2A.Bidi.Plug do
               case Bidi.deliver(task_id, message) do
                 {:ok, :accepted} ->
                   send_json(conn, id, Response.success(id, %{"accepted" => true}))
+
+                {:error, :queue_full} ->
+                  send_json(conn, id, Response.error(id, bidi_overloaded_error()))
 
                 {:error, _reason} ->
                   send_json(conn, id, Response.error(id, bidi_closed_error()))
@@ -121,6 +134,12 @@ defmodule AshA2A.Bidi.Plug do
   # -- explicit close ------------------------------------------------------------------
 
   defp handle_close(conn, task_id, opts) do
+    conn = Principal.require_caller(conn, opts)
+
+    if conn.halted, do: conn, else: do_handle_close(conn, task_id, opts)
+  end
+
+  defp do_handle_close(conn, task_id, opts) do
     with {:ok, body, conn} <- read_json(conn),
          body = normalize_body(body),
          {:ok, id, _params} <- envelope(body, "bidi/close", :allow_empty_params) do
@@ -177,6 +196,13 @@ defmodule AshA2A.Bidi.Plug do
 
   defp owned?(conn, task_id, opts) do
     match?({:ok, _}, Ownership.fetch(opts.a2a.agent, task_id, Ownership.caller(conn)))
+  end
+
+  defp bidi_overloaded_error do
+    Error.server_busy(
+      "the task's input queue is full; back off and retry",
+      :resource_exhausted
+    )
   end
 
   defp bidi_closed_error do

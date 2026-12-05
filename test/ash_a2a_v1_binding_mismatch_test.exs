@@ -45,6 +45,27 @@ defmodule AshA2A.V1BindingMismatchTest.EchoAgent do
     name: "binding_mismatch_echo_agent"
 end
 
+defmodule AshA2A.V1BindingMismatchTest.Authed do
+  @moduledoc """
+  Explicit authentication in front of a real binding plug (`allow_anonymous` is
+  false suite-wide): stamps a verified identity exactly as a real auth plug in
+  the host pipeline would, then delegates to the wrapped plug module.
+  """
+
+  @behaviour Plug
+
+  @impl Plug
+  def init(%{plug: _, opts: _} = wrapped), do: wrapped
+  def init({plug, opts}), do: %{plug: plug, opts: plug.init(opts)}
+
+  @impl Plug
+  def call(conn, %{plug: plug, opts: opts}) do
+    conn
+    |> AshA2A.Protocol.Plug.Auth.put_identity(%{identity: %{id: "w06-user"}})
+    |> plug.call(opts)
+  end
+end
+
 defmodule AshA2A.V1BindingMismatchTest do
   @moduledoc """
   Cross-binding mismatch conformance court (lane Z3): what actually happens
@@ -95,12 +116,14 @@ defmodule AshA2A.V1BindingMismatchTest do
 
     rpc =
       EphemeralHttp.start!(
-        {TransportPlug, agent: agent, base_url: "http://127.0.0.1/rpc", transport: transport}
+        {AshA2A.V1BindingMismatchTest.Authed,
+         {TransportPlug, [agent: agent, base_url: "http://127.0.0.1/rpc", transport: transport]}}
       )
 
     rest =
       EphemeralHttp.start!(
-        {RestBinding, RestBinding.init(agent: agent, base_url: "http://127.0.0.1/rest")}
+        {AshA2A.V1BindingMismatchTest.Authed,
+         {RestBinding, [agent: agent, base_url: "http://127.0.0.1/rest"]}}
       )
 
     %{rpc: rpc, rest: rest, uniq: uniq}

@@ -45,6 +45,29 @@ defmodule AshA2A.Transport.HTTPJSONTest.EchoAgent do
     name: "http_json_echo_agent"
 end
 
+defmodule AshA2A.Transport.HTTPJSONTest.Authed do
+  @moduledoc """
+  Explicit authentication in front of the binding (`allow_anonymous` is false
+  suite-wide): stamps a verified identity exactly as a real auth plug in the
+  host pipeline would, then delegates to the real `AshA2A.Transport.HTTPJSON`.
+  """
+
+  @behaviour Plug
+
+  alias AshA2A.Transport.HTTPJSON
+
+  @impl Plug
+  def init(opts) when is_map(opts), do: opts
+  def init(opts), do: HTTPJSON.init(opts)
+
+  @impl Plug
+  def call(conn, opts) do
+    conn
+    |> AshA2A.Protocol.Plug.Auth.put_identity(%{identity: %{id: "w06-user"}})
+    |> HTTPJSON.call(opts)
+  end
+end
+
 defmodule AshA2A.Transport.HTTPJSONTest do
   @moduledoc """
   End-to-end court for the A2A v1.0 HTTP+JSON/REST transport binding
@@ -75,7 +98,7 @@ defmodule AshA2A.Transport.HTTPJSONTest do
     plug_opts =
       Binding.init(agent: agent, base_url: "http://127.0.0.1/fixture")
 
-    %{server: EphemeralHttp.start!({Binding, plug_opts})}
+    %{server: EphemeralHttp.start!({AshA2A.Transport.HTTPJSONTest.Authed, plug_opts})}
   end
 
   # -- helpers ----------------------------------------------------------------
@@ -264,7 +287,7 @@ defmodule AshA2A.Transport.HTTPJSONTest do
     # A second real server, same binding, tiny body cap.
     small =
       EphemeralHttp.start!(
-        {Binding,
+        {AshA2A.Transport.HTTPJSONTest.Authed,
          Binding.init(
            agent: AshA2A.Transport.HTTPJSONTest.EchoAgent,
            base_url: "http://127.0.0.1/fixture",

@@ -80,7 +80,10 @@ defmodule AshA2A.TransportHttpBindingTest do
       end
 
     conn = put_req_header(conn, "content-type", "application/json")
-    conn = if auth, do: put_private(conn, :a2a, %{auth: auth}), else: conn
+    # Explicit authentication: a verified identity is always bound; callers
+    # that exercise identity-specific behaviour pass their own.
+    auth = auth || %{identity: "alice"}
+    conn = put_private(conn, :a2a, %{auth: auth})
     HTTPJSON.call(conn, opts)
   end
 

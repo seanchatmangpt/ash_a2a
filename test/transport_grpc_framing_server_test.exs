@@ -109,7 +109,7 @@ defmodule AshA2A.TransportGrpcServerTest do
       handler: Handler,
       ctx: %{
         agent: agent,
-        opts: %{authorize_task: nil},
+        opts: %{authorize_task: :allow_all},
         transport: transport,
         stream_idle_ms: 2_000
       }

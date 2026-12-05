@@ -84,6 +84,9 @@ defmodule AshA2A.GRPCWave2ErrorInfoTest do
       )
     )
 
+    # Per-server opt-in: this court drives anonymous callers.
+    Application.put_env(:ash_a2a, @endpoint, allow_anonymous: true)
+
     {:ok, _pid, port} = GRPC.Server.start_endpoint(@endpoint, 0)
 
     on_exit(fn ->

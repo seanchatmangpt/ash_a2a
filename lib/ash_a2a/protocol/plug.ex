@@ -52,6 +52,17 @@ if Code.ensure_loaded?(Plug) do
       operations are distinct so an authorizer can grant read access to a
       task without also granting the ability to rewrite its webhooks.
       Denied requests return `TaskNotFoundError` so task IDs are not leaked.
+      Also accepts `:allow_all` (explicit opt-in to unauthenticated tasks) and
+      `:deny` (refuse every task-scoped operation). When omitted, the
+      `:default_authorize_task` application env value is used (default
+      `:deny`; `:allow_all` is explicit opt-in only).
+    - `:allow_anonymous` — boolean; explicit opt-in to unauthenticated
+      JSON-RPC callers. Default (nil) falls back to
+      `config :ash_a2a, :allow_anonymous` (default `false`), so the JSON-RPC
+      route fails closed with 401 unless an upstream auth plug bound an
+      identity (`AshA2A.Protocol.Plug.Auth`) or this is `true`.
+    - `:max_body_bytes` — cap for a raw (unparsed) JSON-RPC request body read
+      (default `1_000_000`); oversize bodies return a parse error.
     - `:extensions` — list of `AshA2A.Protocol.Extension` modules (or `{module, opts}`
       tuples) declaring protocol extensions this server supports. Required
       extensions are validated against the client's `A2A-Extensions`
@@ -121,6 +132,8 @@ if Code.ensure_loaded?(Plug) do
 
     import Plug.Conn
 
+    require Logger
+
     alias AshA2A.Protocol.JSONRPC.{Error, Response}
 
     # -- Public helpers for per-request overrides ------------------------------
@@ -180,15 +193,39 @@ if Code.ensure_loaded?(Plug) do
         agent_card_opts: Keyword.get(opts, :agent_card_opts, []),
         last_modified: Keyword.get(opts, :last_modified, DateTime.utc_now()),
         metadata: Keyword.get(opts, :metadata, %{}),
-        authorize_task: Keyword.get(opts, :authorize_task),
+        authorize_task: resolve_authorize(Keyword.get(opts, :authorize_task)),
         extensions: AshA2A.Protocol.Extension.compile(Keyword.get(opts, :extensions, [])),
         versions: Keyword.get(opts, :versions, AshA2A.Protocol.Version.supported_default()),
         resubscribe_timeout: Keyword.get(opts, :resubscribe_timeout, 60_000),
         transport: Keyword.get(opts, :transport, nil),
         sign_with: Keyword.get(opts, :sign_with),
-        capability_overrides: Keyword.get(opts, :capability_overrides, %{})
+        capability_overrides: Keyword.get(opts, :capability_overrides, %{}),
+        max_body_bytes: Keyword.get(opts, :max_body_bytes, 1_000_000),
+        allow_anonymous: Keyword.get(opts, :allow_anonymous)
       }
     end
+
+    @doc false
+    # nil -> app-env default (`:default_authorize_task`, `:deny` unless set).
+    # `:allow_all` is an explicit opt-in only (option or app env); an implicit
+    # `:allow_all` via app env warns once per init.
+    @spec resolve_authorize(term()) :: term()
+    def resolve_authorize(nil) do
+      case Application.get_env(:ash_a2a, :default_authorize_task, :deny) do
+        :allow_all ->
+          Logger.warning(
+            "AshA2A.Protocol.Plug: :default_authorize_task is :allow_all; tasks are " <>
+              "unauthenticated. Prefer authorize_task: :allow_all per plug."
+          )
+
+          :allow_all
+
+        other ->
+          other
+      end
+    end
+
+    def resolve_authorize(value), do: value
 
     @impl Plug
     @spec call(Plug.Conn.t(), map()) :: Plug.Conn.t()
@@ -198,8 +235,22 @@ if Code.ensure_loaded?(Plug) do
     end
 
     def call(%{method: "POST", path_info: path} = conn, %{json_rpc_path: path} = opts) do
-      resolved = resolve_opts(conn, opts)
-      handle_json_rpc(conn, resolved)
+      conn = require_caller(conn, opts)
+
+      cond do
+        conn.halted ->
+          conn
+
+        not json_content_type?(conn) ->
+          conn
+          |> put_resp_content_type("text/plain")
+          |> send_resp(415, "Unsupported Media Type")
+          |> halt()
+
+        true ->
+          resolved = resolve_opts(conn, opts)
+          handle_json_rpc(conn, resolved)
+      end
     end
 
     def call(
@@ -214,10 +265,39 @@ if Code.ensure_loaded?(Plug) do
       conn
       |> put_resp_header("allow", "GET")
       |> send_resp(405, "Method Not Allowed")
+      |> halt()
     end
 
     def call(conn, _opts) do
-      send_resp(conn, 404, "Not Found")
+      conn |> send_resp(404, "Not Found") |> halt()
+    end
+
+    # Fail-closed caller gate, mirroring AshA2A.Transport.Plug. A wrapper that
+    # already ran `Principal.require_caller/2` (AshA2A.A2ATransport.Plug) marks
+    # the conn with `conn.private[:a2a][:caller_checked]` so the gate is not
+    # applied twice with divergent options.
+    defp require_caller(conn, opts) do
+      if conn.private |> Map.get(:a2a, %{}) |> Map.get(:caller_checked) == true do
+        conn
+      else
+        AshA2A.Transport.Principal.require_caller(conn, opts)
+      end
+    end
+
+    # Absent content-type is tolerated (raw bodies from bare clients); a present
+    # non-JSON type is refused. Accepts `application/json` and `+json` suffixes.
+    defp json_content_type?(conn) do
+      case get_req_header(conn, "content-type") do
+        [] ->
+          true
+
+        [value | _] ->
+          type =
+            value |> String.split(";", parts: 2) |> hd() |> String.trim() |> String.downcase()
+
+          type in ["application/json", "application/json-rpc", "application/jsonrequest"] or
+            String.ends_with?(type, "+json")
+      end
     end
 
     # -- JWKS publication ------------------------------------------------------
@@ -265,8 +345,27 @@ if Code.ensure_loaded?(Plug) do
     end
 
     defp serve_agent_card(conn, opts) do
-      card = GenServer.call(opts.agent, :get_agent_card)
+      case fetch_agent_card(opts.agent) do
+        {:ok, card} ->
+          serve_agent_card(conn, opts, card)
 
+        {:error, %Error{} = error} ->
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(503, Jason.encode!(Response.error(nil, error)))
+          |> halt()
+      end
+    end
+
+    # Agent exit (noproc / timeout / crash): typed -32000 UNAVAILABLE, HTTP 503,
+    # same shape as `AshA2A.Transport.Plug`'s agent card.
+    defp fetch_agent_card(agent) do
+      {:ok, GenServer.call(agent, :get_agent_card)}
+    catch
+      :exit, reason -> {:error, agent_unavailable_error({:agent_exit, reason})}
+    end
+
+    defp serve_agent_card(conn, opts, card) do
       agent_card_opts =
         card
         |> merge_extension_declarations(opts.agent_card_opts, opts.extensions)
@@ -425,16 +524,23 @@ if Code.ensure_loaded?(Plug) do
             id: config.id || AshA2A.Protocol.ID.generate("pcfg")
         }
 
-        {:ok, _stored} = GenServer.call(agent, {:set_push_config, config})
+        case agent_call(agent, {:set_push_config, config}) do
+          {:ok, _stored} ->
+            # Every state change this task had happened while the webhook was
+            # still unregistered — a task that finishes in one turn would
+            # otherwise never see a delivery, though the spec requires at least
+            # one per configured webhook.
+            GenServer.cast(agent, {:deliver_push, task.id})
 
-        # Every state change this task had happened while the webhook was
-        # still unregistered — a task that finishes in one turn would
-        # otherwise never see a delivery, though the spec requires at least
-        # one per configured webhook.
-        GenServer.cast(agent, {:deliver_push, task.id})
+          {:error, %Error{}} = unavailable ->
+            {:agent_unavailable, unavailable}
+
+          {:error, reason} ->
+            {:agent_unavailable, {:error, internal_error(reason)}}
+        end
+      else
+        _ -> :ok
       end
-
-      :ok
     end
 
     defp register_inline_push_config(_agent, _result, _params, _plug_opts), do: :ok
@@ -486,7 +592,7 @@ if Code.ensure_loaded?(Plug) do
     end
 
     defp dispatch_json_rpc(conn, opts, activations) do
-      case read_json_body(conn) do
+      case read_json_body(conn, opts) do
         {:ok, decoded, conn} ->
           context = %{
             agent: opts.agent,
@@ -596,12 +702,14 @@ if Code.ensure_loaded?(Plug) do
 
     # Returns the decoded JSON body, handling both pre-parsed (Phoenix with
     # Plug.Parsers) and raw (standalone Bandit) request bodies.
-    defp read_json_body(%{body_params: %Plug.Conn.Unfetched{}} = conn) do
-      case read_body(conn) do
+    defp read_json_body(%{body_params: %Plug.Conn.Unfetched{}} = conn, opts) do
+      max = Map.get(opts, :max_body_bytes, 1_000_000)
+
+      case read_body(conn, length: max) do
         {:ok, body, conn} ->
-          case Jason.decode(body) do
+          case AshA2A.Protocol.JSONGuard.decode(body) do
             {:ok, decoded} -> {:ok, decoded, conn}
-            {:error, %Jason.DecodeError{}} -> {:error, :parse_error}
+            _ -> {:error, :parse_error}
           end
 
         {:more, _partial, _conn} ->
@@ -614,7 +722,7 @@ if Code.ensure_loaded?(Plug) do
 
     # Any already-decoded body: a map, or a list (a JSON-RPC batch handed on by
     # `AshA2A.A2ATransport.Plug`), which `JSONRPC.handle/3` answers itself.
-    defp read_json_body(%{body_params: params} = conn) do
+    defp read_json_body(%{body_params: params} = conn, _opts) do
       {:ok, params, conn}
     end
 
@@ -622,6 +730,7 @@ if Code.ensure_loaded?(Plug) do
       conn
       |> put_resp_content_type("application/json")
       |> send_resp(200, Jason.encode!(AshA2A.Protocol.DowngradeWire.body(conn, response)))
+      |> halt()
     end
 
     # -- JSONRPC behaviour callbacks -------------------------------------------
@@ -632,7 +741,9 @@ if Code.ensure_loaded?(Plug) do
       activations = Map.get(ctx, :extensions, [])
 
       with {:ok, message, params, activations} <-
-             AshA2A.Protocol.Extension.run_request(activations, message, params) do
+             guarded_callback(:extension_request, fn ->
+               AshA2A.Protocol.Extension.run_request(activations, message, params)
+             end) do
         call_opts =
           params
           |> build_call_opts(plug_opts)
@@ -640,19 +751,29 @@ if Code.ensure_loaded?(Plug) do
           |> maybe_put_fallback(:context_id, message.context_id)
           |> Keyword.put(:extensions, AshA2A.Protocol.Extension.to_context_map(activations))
 
-        case AshA2A.Protocol.call(agent, message, call_opts) do
+        case protocol_call(agent, message, call_opts) do
           {:ok, result} ->
-            register_inline_push_config(agent, result, params, plug_opts)
+            case register_inline_push_config(agent, result, params, plug_opts) do
+              {:agent_unavailable, {:error, %Error{}} = unavailable} ->
+                unavailable
 
-            {:ok, result, _activations} =
-              AshA2A.Protocol.Extension.run_response(activations, result, params)
-
-            case AshA2A.Protocol.InputModeValidator.apply_output_modes(
-                   result,
-                   Map.get(ctx, :accepted_output_modes)
-                 ) do
-              {:ok, result} -> {:ok, result}
-              {:error, reason} -> {:error, internal_error_or_typed(reason)}
+              _ ->
+                with {:ok, result, _activations} <-
+                       guarded_callback(:extension_response, fn ->
+                         AshA2A.Protocol.Extension.run_response(activations, result, params)
+                       end),
+                     {:ok, result} <-
+                       guarded_callback(:output_modes, fn ->
+                         AshA2A.Protocol.InputModeValidator.apply_output_modes(
+                           result,
+                           Map.get(ctx, :accepted_output_modes)
+                         )
+                       end) do
+                  {:ok, result}
+                else
+                  {:error, %Error{} = error} -> {:error, error}
+                  {:error, reason} -> {:error, internal_error_or_typed(reason)}
+                end
             end
 
           {:error, :not_found} ->
@@ -668,6 +789,9 @@ if Code.ensure_loaded?(Plug) do
                     ]) ->
             {:error, internal_error_or_typed(reason)}
 
+          {:error, {:agent_exit, _} = reason} ->
+            {:error, agent_unavailable_error(reason)}
+
           {:error, :message_on_task} ->
             {:error, Error.invalid_agent_response("Message reply to a task-scoped request")}
 
@@ -679,9 +803,10 @@ if Code.ensure_loaded?(Plug) do
 
     @impl AshA2A.Protocol.JSONRPC
     def handle_get(task_id, params, %{agent: agent, opts: plug_opts}) do
-      case GenServer.call(agent, {:get_task, task_id}) do
+      case agent_call(agent, {:get_task, task_id}) do
         {:ok, task} -> authorize_task(:get, task, params, plug_opts)
         {:error, :not_found} -> {:error, Error.task_not_found()}
+        {:error, %Error{}} = unavailable -> unavailable
       end
     end
 
@@ -689,7 +814,10 @@ if Code.ensure_loaded?(Plug) do
     def handle_cancel(task_id, params, %{agent: agent, opts: plug_opts}) do
       with {:ok, task} <- fetch_task(agent, task_id),
            {:ok, _task} <- authorize_task(:cancel, task, params, plug_opts) do
-        case GenServer.call(agent, {:cancel, task_id}) do
+        case agent_call(agent, {:cancel, task_id}) do
+          {:error, %Error{}} = unavailable ->
+            unavailable
+
           :ok ->
             fetch_task(agent, task_id)
 
@@ -709,9 +837,12 @@ if Code.ensure_loaded?(Plug) do
 
     @impl AshA2A.Protocol.JSONRPC
     def handle_list(params, %{agent: agent, opts: plug_opts}) do
-      case GenServer.call(agent, {:list_tasks, params}) do
+      case agent_call(agent, {:list_tasks, params}) do
+        {:error, %Error{}} = unavailable ->
+          unavailable
+
         {:ok, result} ->
-          {:ok, authorize_task_list(result, params, plug_opts)}
+          authorize_task_list(result, params, plug_opts)
 
         {:error, :invalid_page_token} ->
           {:error, Error.invalid_params("\"pageToken\" is invalid")}
@@ -728,7 +859,8 @@ if Code.ensure_loaded?(Plug) do
              authorized_task(agent, config.task_id, :push_set, params, plug_opts) do
         config = %{config | id: config.id || AshA2A.Protocol.ID.generate("pcfg")}
 
-        case GenServer.call(agent, {:set_push_config, config}) do
+        case agent_call(agent, {:set_push_config, config}) do
+          {:error, %Error{}} = unavailable -> unavailable
           {:ok, _config} = ok -> ok
           {:error, reason} -> {:error, internal_error(reason)}
         end
@@ -739,12 +871,18 @@ if Code.ensure_loaded?(Plug) do
     def handle_get_push_config(task_id, config_id, params, %{agent: agent, opts: plug_opts}) do
       with :ok <- push_declared(plug_opts),
            {:ok, _task} <- authorized_task(agent, task_id, :push_get, params, plug_opts) do
-        case GenServer.call(agent, {:get_push_config, task_id, config_id}) do
+        case agent_call(agent, {:get_push_config, task_id, config_id}) do
+          {:error, %Error{}} = unavailable ->
+            unavailable
+
           {:ok, _config} = ok ->
             ok
 
           {:error, :not_found} ->
             {:error, Error.task_not_found("Push notification config not found")}
+
+          {:error, reason} ->
+            {:error, internal_error(reason)}
         end
       end
     end
@@ -753,7 +891,7 @@ if Code.ensure_loaded?(Plug) do
     def handle_list_push_configs(task_id, params, %{agent: agent, opts: plug_opts}) do
       with :ok <- push_declared(plug_opts),
            {:ok, _task} <- authorized_task(agent, task_id, :push_list, params, plug_opts) do
-        GenServer.call(agent, {:list_push_configs, task_id})
+        agent_call(agent, {:list_push_configs, task_id})
       end
     end
 
@@ -761,17 +899,67 @@ if Code.ensure_loaded?(Plug) do
     def handle_delete_push_config(task_id, config_id, params, %{agent: agent, opts: plug_opts}) do
       with :ok <- push_declared(plug_opts),
            {:ok, _task} <- authorized_task(agent, task_id, :push_delete, params, plug_opts) do
-        GenServer.call(agent, {:delete_push_config, task_id, config_id})
+        agent_call(agent, {:delete_push_config, task_id, config_id})
       end
     end
 
     # -- Helpers ---------------------------------------------------------------
 
     defp fetch_task(agent, task_id) do
-      case GenServer.call(agent, {:get_task, task_id}) do
+      case agent_call(agent, {:get_task, task_id}) do
         {:ok, task} -> {:ok, task}
         {:error, :not_found} -> {:error, :not_found}
+        {:error, %Error{}} = unavailable -> unavailable
       end
+    end
+
+    # The agent GenServer.call sites are the only place an exit means "agent
+    # unavailable"; callback exits (authorizers, extensions) are not caught here.
+    defp agent_call(agent, request) do
+      GenServer.call(agent, request)
+    catch
+      :exit, {:timeout, _} = reason ->
+        if non_idempotent?(request),
+          do: {:error, outcome_unknown_error(reason)},
+          else: {:error, agent_unavailable_error({:agent_exit, reason})}
+
+      :exit, reason ->
+        {:error, agent_unavailable_error({:agent_exit, reason})}
+    end
+
+    defp non_idempotent?({:cancel, _}), do: true
+    defp non_idempotent?({:set_push_config, _}), do: true
+    defp non_idempotent?({:delete_push_config, _, _}), do: true
+    defp non_idempotent?(_), do: false
+
+    # A call timeout on a mutating request: the agent may still have applied it.
+    # Typed -32000, distinct message; reason logged under a ref only.
+    defp outcome_unknown_error(reason) do
+      %{ref: ref} = AshA2A.Transport.SafeError.internal(:outcome_unknown, reason)
+      Error.server_busy("outcome unknown, verify before retry ref=" <> ref, :unavailable)
+    end
+
+    # Extension / output-mode callback exits are internal errors (-32603 + ref,
+    # no reason on the wire), never agent_unavailable.
+    defp guarded_callback(site, fun) do
+      fun.()
+    catch
+      :exit, reason -> {:error, internal_error({site, reason})}
+    end
+
+    defp protocol_call(agent, message, call_opts) do
+      AshA2A.Protocol.call(agent, message, call_opts)
+    catch
+      :exit, reason -> {:error, {:agent_exit, reason}}
+    end
+
+    # Non-lifecycle agent exit (noproc / timeout / crash): typed -32000
+    # UNAVAILABLE (HTTP 503), the `:agent_exit` / `:agent_unavailable`
+    # refusal class (`AshA2A.Semantic.Refusal`, :blocked_resource). The exit
+    # reason is logged under a ref, never sent on the wire (SEC-08).
+    defp agent_unavailable_error(reason) do
+      %{ref: ref} = AshA2A.Transport.SafeError.internal(:agent_unavailable, reason)
+      Error.server_busy("agent_unavailable ref=" <> ref, :unavailable)
     end
 
     # SEC-08: internal failure reasons never reach the wire verbatim — the
@@ -802,15 +990,44 @@ if Code.ensure_loaded?(Plug) do
       case fetch_task(agent, task_id) do
         {:ok, task} -> authorize_task(operation, task, params, plug_opts)
         {:error, :not_found} -> {:error, Error.task_not_found()}
+        {:error, %Error{} = error} -> {:error, error}
       end
     end
 
-    defp authorize_task(_operation, task, _params, %{authorize_task: nil}), do: {:ok, task}
-
+    # Single-task paths (get/cancel/resubscribe/push): a crashed authorizer and
+    # an authorizer-returned error both surface as the same plain wire error.
     defp authorize_task(operation, task, params, plug_opts) do
+      case authorize_task_tagged(operation, task, params, plug_opts) do
+        {:error, {:authorizer_exit, %Error{} = error}} -> {:error, error}
+        other -> other
+      end
+    end
+
+    # Crash stays distinguishable: `{:error, {:authorizer_exit, error}}` is a
+    # crashed authorizer; `{:error, %Error{}}` is a returned denial/error.
+    defp authorize_task_tagged(_operation, task, _params, %{authorize_task: :allow_all}),
+      do: {:ok, task}
+
+    defp authorize_task_tagged(operation, task, _params, %{authorize_task: deny})
+         when deny in [nil, :deny] do
+      commit_refusal_receipt(operation, task, Error.task_not_found())
+      {:error, Error.task_not_found()}
+    end
+
+    # Absent key: fail closed, never a KeyError.
+    defp authorize_task_tagged(operation, task, _params, plug_opts)
+         when not is_map_key(plug_opts, :authorize_task) do
+      commit_refusal_receipt(operation, task, Error.task_not_found())
+      {:error, Error.task_not_found()}
+    end
+
+    defp authorize_task_tagged(operation, task, params, plug_opts) do
       context = authorization_context(params, plug_opts)
 
-      case call_authorizer(plug_opts.authorize_task, operation, task, context) do
+      case guarded_authorizer(Map.get(plug_opts, :authorize_task), operation, task, context) do
+        {:authorizer_exit, error} ->
+          {:error, {:authorizer_exit, error}}
+
         :ok ->
           {:ok, task}
 
@@ -857,14 +1074,73 @@ if Code.ensure_loaded?(Plug) do
       })
     end
 
-    defp authorize_task_list(result, _params, %{authorize_task: nil}), do: result
+    # One list-level refusal receipt (not N per-task receipts) for a blanket deny.
+    defp commit_list_refusal_receipt([]), do: :ok
+
+    defp commit_list_refusal_receipt(tasks) do
+      task_ids = Enum.map(tasks, & &1.id)
+
+      refusal =
+        AshA2A.Semantic.Refusal.new(
+          :refused_authority,
+          :denied,
+          :protocol_plug_authorize,
+          :list
+        )
+        |> AshA2A.Semantic.Refusal.commit({:tasks, task_ids})
+
+      :telemetry.execute([:ash_a2a, :protocol, :plug, :authorize_refused], %{}, %{
+        operation: :list,
+        task_ids: task_ids,
+        refusal: refusal,
+        wire_code: Error.task_not_found().code
+      })
+    end
+
+    defp authorize_task_list(result, _params, %{authorize_task: :allow_all}), do: {:ok, result}
 
     defp authorize_task_list(%{tasks: tasks} = result, params, plug_opts) do
-      authorized =
-        Enum.filter(tasks, fn task ->
-          match?({:ok, ^task}, authorize_task(:list, task, params, plug_opts))
-        end)
+      with {:ok, authorized} <- authorize_each(tasks, params, plug_opts) do
+        {:ok, shrink_list(result, tasks, authorized)}
+      end
+    end
 
+    defp authorize_each(tasks, params, plug_opts) do
+      if Map.get(plug_opts, :authorize_task) in [nil, :deny] do
+        # Blanket deny: every task is refused, so commit ONE list-level receipt.
+        commit_list_refusal_receipt(tasks)
+        {:ok, []}
+      else
+        Enum.reduce_while(tasks, {:ok, []}, fn task, {:ok, acc} ->
+          case authorize_task_tagged(:list, task, params, plug_opts) do
+            {:ok, ^task} ->
+              {:cont, {:ok, [task | acc]}}
+
+            # Only a crashed authorizer is tagged: an outage must not read as
+            # "no tasks", so fail the whole list. An authorizer-RETURNED error
+            # (any code, even -32603) is a per-task denial like :deny: that
+            # task is filtered out, the rest of the list survives.
+            {:error, {:authorizer_exit, %Error{} = error}} ->
+              :telemetry.execute([:ash_a2a, :protocol, :plug, :authorizer_exit], %{}, %{
+                operation: :list,
+                task_id: task.id,
+                wire_code: error.code
+              })
+
+              {:halt, {:error, error}}
+
+            _denied ->
+              {:cont, {:ok, acc}}
+          end
+        end)
+        |> case do
+          {:ok, acc} -> {:ok, Enum.reverse(acc)}
+          other -> other
+        end
+      end
+    end
+
+    defp shrink_list(result, tasks, authorized) do
       # page_size echoes the REQUESTED cap (already set by Task.Filter.apply),
       # not the post-authorization result length — same contract as Y10
       # (commit 68e4724e): filtering shrinks the page, not the reported cap.
@@ -884,6 +1160,13 @@ if Code.ensure_loaded?(Plug) do
       %{result | tasks: authorized, total_size: total_size}
     end
 
+    # A callback exit is an internal error (-32603 + ref), never agent_unavailable.
+    defp guarded_authorizer(authorizer, operation, task, context) do
+      call_authorizer(authorizer, operation, task, context)
+    catch
+      :exit, reason -> {:authorizer_exit, internal_error({:authorizer_exit, reason})}
+    end
+
     defp call_authorizer(fun, operation, task, context) when is_function(fun, 3) do
       fun.(operation, task, context)
     end
@@ -892,9 +1175,13 @@ if Code.ensure_loaded?(Plug) do
       fun.(operation, task)
     end
 
-    defp call_authorizer({module, function}, operation, task, context) do
+    defp call_authorizer({module, function}, operation, task, context)
+         when is_atom(module) and is_atom(function) do
       apply(module, function, [operation, task, context])
     end
+
+    # Unrecognized authorizer shape: deny (fail closed).
+    defp call_authorizer(_other, _operation, _task, _context), do: :deny
 
     defp authorization_context(params, plug_opts) do
       %{metadata: request_metadata(params, plug_opts), params: params}
@@ -938,7 +1225,7 @@ if Code.ensure_loaded?(Plug) do
     # answering as a different principal, or silently downgrading auth to
     # :anonymous). Mirrors AshA2A.Transport.Plug.call_opts/2, which drops the
     # same keys for the same reason.
-    @reserved_metadata_keys ["a2a.auth", "ash_a2a.owner"]
+    @reserved_metadata_keys ["a2a.auth", "ash_a2a.owner", "ash_a2a.tenant", "a2a.tenant"]
 
     defp request_metadata(params, plug_opts) do
       caller_metadata =

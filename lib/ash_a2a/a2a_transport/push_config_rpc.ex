@@ -237,10 +237,11 @@ defmodule AshA2A.A2ATransport.PushConfigRPC do
   defp build(task_id, raw, push_opts, default_version) when is_map(raw) do
     with {:ok, url} <- fetch_string(raw, "url"),
          {:ok, version} <- protocol_version(raw, default_version),
-         :ok <- admit(url, push_opts),
          :ok <- bounded(url, "url", @max_url),
+         :ok <- admit(url, push_opts),
          :ok <- optional_string(raw, "token"),
          :ok <- optional_bounded(raw, "token", @max_token),
+         :ok <- token_safe(raw["token"]),
          :ok <- optional_id(raw),
          :ok <- optional_map(raw, "authentication"),
          :ok <- validate_authentication(raw["authentication"]) do
@@ -339,6 +340,15 @@ defmodule AshA2A.A2ATransport.PushConfigRPC do
         :ok
     end
   end
+
+  # The token travels as `X-A2A-Notification-Token`: CR/LF/NUL is header injection.
+  defp token_safe(token) when is_binary(token) do
+    if String.contains?(token, ["\r", "\n", "\0"]),
+      do: {:error, Error.invalid_params("\"token\" contains control characters")},
+      else: :ok
+  end
+
+  defp token_safe(_), do: :ok
 
   # Credentials travel inside a header: CR/LF/NUL is header injection.
   defp credentials_safe(nil), do: :ok

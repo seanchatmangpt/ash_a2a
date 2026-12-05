@@ -107,17 +107,30 @@ defmodule AshA2A.Bidi.Channel do
         :eof
     after
       timeout ->
+        result =
+          try do
+            case GenServer.call(pid, {:bidi_cancel, req}) do
+              :cancelled ->
+                :timeout
+
+              :not_waiting ->
+                receive do
+                  {:bidi_input, ^req, msg} -> msg
+                after
+                  0 -> :timeout
+                end
+            end
+          catch
+            :exit, _reason ->
+              receive do
+                {:bidi_input, ^req, msg} -> msg
+              after
+                0 -> :eof
+              end
+          end
+
         Process.demonitor(mref, [:flush])
-
-        # Drain this pull's own late reply so it cannot pollute the mailbox:
-        # the unique `req` makes every stale message matchable and droppable.
-        receive do
-          {:bidi_input, ^req, _} -> :ok
-        after
-          0 -> :ok
-        end
-
-        :timeout
+        result
     end
   end
 
@@ -161,6 +174,17 @@ defmodule AshA2A.Bidi.Channel do
     end
   end
 
+  def handle_call({:bidi_cancel, req}, _from, state) do
+    case state.waiter do
+      {_pid, ^req} ->
+        demonitor_waiter(state.waiter_mref)
+        {:reply, :cancelled, %{state | waiter: nil, waiter_mref: nil}}
+
+      _ ->
+        {:reply, :not_waiting, state}
+    end
+  end
+
   # -- pull protocol ---------------------------------------------------------------
 
   @impl GenServer
@@ -197,6 +221,7 @@ defmodule AshA2A.Bidi.Channel do
         # (timeout path drains its own late reply).
         if state.waiter do
           send(elem(state.waiter, 0), {:bidi_input, elem(state.waiter, 1), :eof})
+          demonitor_waiter(state.waiter_mref)
         end
 
         {:noreply, %{state | waiter: {pid, req}, waiter_mref: Process.monitor(pid)}}
@@ -238,7 +263,7 @@ defmodule AshA2A.Bidi.Channel do
 
       {pid, req} ->
         send(pid, {:bidi_input, req, {:ok, message}})
-        Process.demonitor(state.waiter_mref, [:flush])
+        demonitor_waiter(state.waiter_mref)
         %{state | waiter: nil, waiter_mref: nil}
     end
   end
@@ -251,8 +276,12 @@ defmodule AshA2A.Bidi.Channel do
   defp close_state(state) do
     if state.waiter do
       send(elem(state.waiter, 0), {:bidi_input, elem(state.waiter, 1), :eof})
+      demonitor_waiter(state.waiter_mref)
     end
 
     %{state | closed?: true, waiter: nil, waiter_mref: nil}
   end
+
+  defp demonitor_waiter(nil), do: :ok
+  defp demonitor_waiter(mref), do: Process.demonitor(mref, [:flush])
 end

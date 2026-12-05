@@ -52,6 +52,8 @@ if Code.ensure_loaded?(Plug) do
 
     @behaviour Plug
 
+    require Logger
+
     import Plug.Conn
 
     alias AshA2A.Protocol.SecurityScheme.{APIKey, HTTPAuth, MutualTLS, OAuth2, OpenIDConnect}
@@ -96,8 +98,10 @@ if Code.ensure_loaded?(Plug) do
 
       %{
         mtls_header: mtls_header,
-        # gRPC metadata is client-controlled: `AshA2A.Transport.GRPC.Auth`
-        # honours `:mtls_header` only when this is explicitly `true`.
+        # Forwarded cert headers/metadata are client-controlled unless terminated
+        # by a trusted proxy: both HTTP (`Plug.Auth`) and gRPC
+        # (`AshA2A.Transport.GRPC.Auth`) honour `:mtls_header` only when this is
+        # explicitly `true`.
         trust_forwarded_cert: Keyword.get(opts, :trust_forwarded_cert, false) == true,
         schemes: schemes,
         verify: verify,
@@ -235,18 +239,25 @@ if Code.ensure_loaded?(Plug) do
     defp safe_verify(verify, name, credential, conn) do
       verify.(name, credential, conn)
     rescue
-      # A crashing credential verifier must not escape as a 500 with the
-      # exception detail; the caller gets the generic fail-closed 401 and the
-      # real reason goes to the logs at the caller's discretion.
-      _ -> {:error, :verify_raised}
+      exception ->
+        # A crashing credential verifier must not escape as a 500 with the
+        # exception detail; the caller gets the generic fail-closed 401 while
+        # the real failure is logged for diagnostics.
+        Logger.warning(
+          "AshA2A.Protocol.Plug.Auth verify/3 raised for scheme #{inspect(name)}: " <>
+            Exception.format(:error, exception, __STACKTRACE__)
+        )
+
+        {:error, :verify_raised}
     end
 
     defp evaluate_requirements(conn, requirements, opts) do
       results =
         Enum.reduce_while(requirements, %{}, fn {name, scopes}, acc ->
           scheme = Map.fetch!(opts.schemes, name)
-          # Declared scopes travel with the conn so verifiers enforce them.
-          conn = assign(conn, :a2a_required_scopes, List.wrap(scopes))
+          # Declared scopes travel in `conn.private[:a2a][:required_scopes]`
+          # so verifiers enforce them without leaking into `conn.assigns`.
+          conn = put_required_scopes(conn, List.wrap(scopes))
 
           case extract_credential(conn, scheme, opts) do
             {:ok, credential} ->
@@ -298,6 +309,11 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
+    defp put_required_scopes(conn, scopes) do
+      a2a = Map.get(conn.private, :a2a, %{})
+      put_private(conn, :a2a, Map.put(a2a, :required_scopes, scopes))
+    end
+
     # -- Credential extraction -------------------------------------------------
 
     defp extract_credential(conn, %HTTPAuth{scheme: scheme} = auth, _opts)
@@ -315,7 +331,7 @@ if Code.ensure_loaded?(Plug) do
 
     defp extract_credential(conn, %APIKey{in: "header", name: name}, _opts) do
       case get_req_header(conn, String.downcase(name)) do
-        [value | _] -> {:ok, value}
+        [value | _] -> non_blank_credential(value)
         [] -> :missing
       end
     end
@@ -323,19 +339,13 @@ if Code.ensure_loaded?(Plug) do
     defp extract_credential(conn, %APIKey{in: "query", name: name}, _opts) do
       conn = fetch_query_params(conn)
 
-      case conn.query_params[name] do
-        nil -> :missing
-        value -> {:ok, value}
-      end
+      non_blank_credential(conn.query_params[name])
     end
 
     defp extract_credential(conn, %APIKey{in: "cookie", name: name}, _opts) do
       conn = fetch_cookies(conn)
 
-      case conn.req_cookies[name] do
-        nil -> :missing
-        value -> {:ok, value}
-      end
+      non_blank_credential(conn.req_cookies[name])
     end
 
     defp extract_credential(conn, %OAuth2{}, _opts) do
@@ -349,16 +359,27 @@ if Code.ensure_loaded?(Plug) do
     # mTLS: the credential is `%{der: binary, fingerprint: hex_sha256,
     # source: :peer | :header}`. The peer certificate comes from the TLS
     # socket (`Plug.Conn.get_peer_data/1`); a forwarded-cert header is only
-    # honoured when `:mtls_header` is configured (trusted proxy only).
+    # honoured when `:mtls_header` is configured and `:trust_forwarded_cert`
+    # is explicitly `true` (trusted proxy only).
     defp extract_credential(conn, %MutualTLS{}, opts) do
       case peer_cert(conn) do
         der when is_binary(der) ->
           {:ok, cert_credential(der, :peer)}
 
         _ ->
-          header_cert(conn, Map.get(opts, :mtls_header))
+          if Map.get(opts, :trust_forwarded_cert, false) == true do
+            header_cert(conn, Map.get(opts, :mtls_header))
+          else
+            :unsupported
+          end
       end
     end
+
+    defp non_blank_credential(value) when is_binary(value) do
+      if String.trim(value) == "", do: :missing, else: {:ok, value}
+    end
+
+    defp non_blank_credential(_), do: :missing
 
     defp peer_cert(conn) do
       case get_peer_data(conn) do
@@ -413,8 +434,14 @@ if Code.ensure_loaded?(Plug) do
       case get_req_header(conn, "authorization") do
         [value | _] ->
           case String.split(value, " ", parts: 2) do
-            [scheme, credential] -> {String.downcase(scheme), credential}
-            _ -> nil
+            [scheme, credential] ->
+              case String.trim(credential) do
+                "" -> nil
+                trimmed -> {String.downcase(scheme), trimmed}
+              end
+
+            _ ->
+              nil
           end
 
         [] ->
@@ -478,6 +505,12 @@ if Code.ensure_loaded?(Plug) do
       |> put_resp_content_type("application/json")
       |> send_resp(401, refusal_body(opts, 401, %{"error" => "Unauthorized"}))
       |> halt()
+    end
+
+    @doc false
+    @spec unauthenticated_body(:jsonrpc | :http_json) :: String.t()
+    def unauthenticated_body(format) when format in [:jsonrpc, :http_json] do
+      refusal_body(%{error_format: format}, 401, %{"error" => "Unauthorized"})
     end
 
     defp send_insufficient_scope(conn, opts, scopes) do

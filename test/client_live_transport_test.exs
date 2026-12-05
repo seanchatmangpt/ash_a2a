@@ -30,6 +30,36 @@ defmodule AshA2A.ClientLiveTransportTest.RpcMismatchPlug do
   end
 end
 
+defmodule AshA2A.ClientLiveTransportTest.AuthedBinding do
+  @moduledoc false
+  # Real auth front for the HTTP+JSON binding: `AshA2A.Protocol.Plug.Auth`
+  # verifies a Bearer token with a real verify callback and binds the identity;
+  # a missing or wrong token is a real 401 before the binding runs.
+  @behaviour Plug
+
+  @schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+
+  @token "live-transport-token"
+  def token, do: @token
+
+  def verify("bearer_auth", @token, _conn), do: {:ok, %{sub: "live-transport-client"}}
+  def verify(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  @impl Plug
+  def init(opts) do
+    %{
+      auth: AshA2A.Protocol.Plug.Auth.init(schemes: @schemes, verify: &__MODULE__.verify/3),
+      binding: AshA2A.Transport.HTTPJSON.init(opts)
+    }
+  end
+
+  @impl Plug
+  def call(conn, %{auth: auth, binding: binding}) do
+    conn = AshA2A.Protocol.Plug.Auth.call(conn, auth)
+    if conn.halted, do: conn, else: AshA2A.Transport.HTTPJSON.call(conn, binding)
+  end
+end
+
 defmodule AshA2A.ClientLiveTransportTest do
   @moduledoc """
   V11 integration courts: the v1.1 client against the real `HTTPJSON` binding on
@@ -48,7 +78,7 @@ defmodule AshA2A.ClientLiveTransportTest do
   alias AshA2A.Protocol.Event.{MessageUpdate, StatusUpdate}
   alias AshA2A.Protocol.Task, as: T
   alias AshA2A.Test.EphemeralHttp
-  alias AshA2A.Transport.HTTPJSON, as: Binding
+  alias AshA2A.ClientLiveTransportTest.AuthedBinding
 
   defmodule OpenAgent do
     use AshA2A.Protocol.Agent,
@@ -80,20 +110,33 @@ defmodule AshA2A.ClientLiveTransportTest do
       do: start_supervised!(AshA2A.Transport.Live.Supervisor)
 
     open =
-      EphemeralHttp.start!(
-        {Binding, Binding.init(agent: OpenAgent, base_url: "http://127.0.0.1/open")}
-      )
+      EphemeralHttp.start!({AuthedBinding, agent: OpenAgent, base_url: "http://127.0.0.1/open"})
 
     art =
-      EphemeralHttp.start!(
-        {Binding, Binding.init(agent: ArtAgent, base_url: "http://127.0.0.1/art")}
-      )
+      EphemeralHttp.start!({AuthedBinding, agent: ArtAgent, base_url: "http://127.0.0.1/art"})
+
+    headers = [{"authorization", "Bearer " <> AuthedBinding.token()}]
 
     %{
-      open: Client.new(open.base_url, transport: :http_json, version: "1.1"),
-      art: Client.new(art.base_url, transport: :http_json, version: "1.1"),
+      open: Client.new(open.base_url, transport: :http_json, version: "1.1", headers: headers),
+      art: Client.new(art.base_url, transport: :http_json, version: "1.1", headers: headers),
       art_url: art.base_url
     }
+  end
+
+  test "falsifier: an anonymous client is refused {:unauthorized, _}, a wrong token too",
+       %{art_url: url} do
+    anon = Client.new(url, transport: :http_json, version: "1.1")
+    assert {:error, {:unauthorized, _}} = Client.send_message(anon, "hello")
+
+    wrong =
+      Client.new(url,
+        transport: :http_json,
+        version: "1.1",
+        headers: [{"authorization", "Bearer wrong-token"}]
+      )
+
+    assert {:error, {:unauthorized, _}} = Client.send_message(wrong, "hello")
   end
 
   test "ifGenerationMatch mismatch maps to {:task_generation_mismatch, details}", %{art: art} do
@@ -158,7 +201,11 @@ defmodule AshA2A.ClientLiveTransportTest do
 
     assert {:ok, _} = Client.send_message(client, "next", task_id: id)
 
-    assert [{:event, first} | _] = Enum.take(stream, 1)
+    assert [{:event, first} | _] =
+             stream
+             |> Stream.drop_while(&match?({:gap, _, _}, &1))
+             |> Enum.take(1)
+
     refute match?(%T{}, first)
 
     assert match?(%StatusUpdate{}, first) or match?(%MessageUpdate{}, first) or

@@ -58,6 +58,7 @@ defmodule AshA2A.PushConfigProtocolVersionTest do
           agent: agent,
           base_url: "http://x/a2a",
           transport: transport,
+          authorize_task: :allow_all,
           push_notifications: true
         )
     }
@@ -83,6 +84,7 @@ defmodule AshA2A.PushConfigProtocolVersionTest do
       :post
       |> Plug.Test.conn("/", body)
       |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> AshA2A.Protocol.Plug.Auth.put_identity(%{identity: "alice"})
 
     conn = Enum.reduce(headers, conn, fn {k, v}, c -> Plug.Conn.put_req_header(c, k, v) end)
     conn |> TransportPlug.call(opts) |> Map.fetch!(:resp_body) |> Jason.decode!()
@@ -107,6 +109,32 @@ defmodule AshA2A.PushConfigProtocolVersionTest do
 
     assert {:ok, %{}} =
              PushDelivery.payload_for(%{protocol_version: "1.1"}, "message-update", %{})
+  end
+
+  test "payload_for/3 strips Artifact.role for < 1.1 configs while keeping it for 1.1" do
+    art_payload = %{
+      "artifactUpdate" => %{
+        "taskId" => "t",
+        "generation" => 4,
+        "artifact" => %{
+          "artifactId" => "a1",
+          "role" => "ROLE_USER",
+          "startGeneration" => 3,
+          "endGeneration" => 4
+        }
+      }
+    }
+
+    assert {:ok, %{"artifactUpdate" => %{"artifact" => art10} = ev10}} =
+             PushDelivery.payload_for(%{protocol_version: "1.0"}, "artifact-update", art_payload)
+
+    refute Map.has_key?(ev10, "generation")
+    refute Map.has_key?(art10, "role")
+    refute Map.has_key?(art10, "startGeneration")
+    refute Map.has_key?(art10, "endGeneration")
+
+    assert {:ok, ^art_payload} =
+             PushDelivery.payload_for(%{protocol_version: "1.1"}, "artifact-update", art_payload)
   end
 
   test "1.0 config gets no generation / message-update; 1.1 config gets both, in generation order",

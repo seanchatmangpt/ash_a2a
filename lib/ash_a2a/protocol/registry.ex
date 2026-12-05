@@ -25,6 +25,8 @@ defmodule AshA2A.Protocol.Registry do
 
   use GenServer
 
+  @meta_key {__MODULE__, :disclose}
+
   # --- Client API ---
 
   @doc """
@@ -145,9 +147,11 @@ defmodule AshA2A.Protocol.Registry do
     end
   end
 
+  # The disclosure closure lives in a meta row of the (protected) table, so it dies with the
+  # owning GenServer; no :persistent_term entry exists to leak across restarts.
   defp disclose(registry, card, principal) do
-    case :persistent_term.get({__MODULE__, :disclose, registry}, nil) do
-      fun when is_function(fun, 2) -> fun.(card, principal)
+    case :ets.lookup(registry, @meta_key) do
+      [{@meta_key, fun}] when is_function(fun, 2) -> fun.(card, principal)
       _ -> card
     end
   end
@@ -211,22 +215,46 @@ defmodule AshA2A.Protocol.Registry do
   """
   @spec all(GenServer.server()) :: [{module(), AshA2A.Protocol.Agent.card()}]
   def all(registry) do
-    :ets.tab2list(registry)
+    :ets.select(registry, [{{:"$1", :"$2"}, [{:is_atom, :"$1"}], [{{:"$1", :"$2"}}]}])
+  end
+
+  @doc """
+  Like `all/1` but every card is passed through the registry's `:disclose` callback for
+  `principal`; entries the callback hides (`nil`) are omitted. Without a callback this equals
+  `all/1`. Prefer this over `all/1` for any caller-facing listing.
+  """
+  @spec all(GenServer.server(), term()) :: [{module(), AshA2A.Protocol.Agent.card()}]
+  def all(registry, principal) do
+    Enum.flat_map(all(registry), fn {mod, card} ->
+      case disclose(registry, card, principal) do
+        nil -> []
+        shown -> [{mod, shown}]
+      end
+    end)
   end
 
   # --- GenServer callbacks ---
 
   @impl GenServer
   def init({name, agents, disclose}) do
-    :persistent_term.put({__MODULE__, :disclose, name}, disclose)
+    Process.flag(:trap_exit, true)
 
-    table = :ets.new(name, [:named_table, :public, :set, read_concurrency: true])
+    # :protected -- any process may read, only this GenServer writes.
+    table = :ets.new(name, [:named_table, :protected, :set, read_concurrency: true])
+    if is_function(disclose, 2), do: :ets.insert(table, {@meta_key, disclose})
 
     for mod <- agents do
       :ets.insert(table, {mod, mod.agent_card()})
     end
 
     {:ok, table}
+  end
+
+  @impl GenServer
+  def terminate(_reason, table) do
+    # Table is owned by this process and is deleted with it; explicit for clarity.
+    if :ets.info(table) != :undefined, do: :ets.delete(table)
+    :ok
   end
 
   @impl GenServer

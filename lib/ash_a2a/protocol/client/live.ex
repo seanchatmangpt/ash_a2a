@@ -85,7 +85,8 @@ if Code.ensure_loaded?(Req) do
           json: first_request,
           headers: [{"accept", "text/event-stream"}],
           into: :self,
-          retry: false
+          retry: false,
+          redirect: false
         )
 
       case result do
@@ -147,7 +148,8 @@ if Code.ensure_loaded?(Req) do
              json: request,
              headers: headers,
              params: params,
-             retry: false
+             retry: false,
+             redirect: false
            ) do
         {:ok, %Req.Response{status: 200, body: body}} ->
           decode_ack(body)

@@ -35,7 +35,12 @@ defmodule AshA2A.SecurityRefusalsL13Test do
   end
 
   defp http_plugs(agent) do
-    base = [agent: agent, base_url: "http://localhost:4000/a2a"]
+    base = [
+      agent: agent,
+      base_url: "http://localhost:4000/a2a",
+      authorize_task: :allow_all,
+      allow_anonymous: true
+    ]
 
     [
       {AshA2A.Protocol.Plug, AshA2A.Protocol.Plug.init(base)},

@@ -83,6 +83,7 @@ defmodule AshA2APlugAuthorizeRefusalReceiptTest do
       TransportPlug.init(
         agent: agent,
         base_url: "http://x/a2a",
+        allow_anonymous: true,
         authorize_task: fn _operation, _task, _context -> :deny end
       )
 
@@ -197,7 +198,54 @@ defmodule AshA2APlugAuthorizeRefusalReceiptTest do
     assert a1.receipt != b.receipt
   end
 
-  test "denied tasks/list filtering commits one receipt per refused task", %{agent: agent} do
+  test "blanket :deny tasks/list commits exactly ONE list-level receipt", %{agent: agent} do
+    plug =
+      AshA2A.Protocol.Plug.init(
+        agent: agent,
+        base_url: "http://x/a2a",
+        allow_anonymous: true,
+        authorize_task: :deny
+      )
+
+    a_id = create_task_id(plug)
+    b_id = create_task_id(plug)
+
+    assert %{"result" => %{"tasks" => []}} = rpc(plug, "tasks/list", %{})
+
+    assert_receive {:refused, %{operation: :list, task_ids: ids}}, 1_000
+    assert Enum.sort(ids) == Enum.sort([a_id, b_id])
+    # telemetry handlers run synchronously in the emitting process, so any
+    # second receipt would already be in the mailbox.
+    refute_received {:refused, %{operation: :list}}
+  end
+
+  test "list-level refusal payload carries :task_ids and conforms to the telemetry catalog", %{
+    agent: agent
+  } do
+    plug =
+      AshA2A.Protocol.Plug.init(
+        agent: agent,
+        base_url: "http://x/a2a",
+        allow_anonymous: true,
+        authorize_task: :deny
+      )
+
+    a_id = create_task_id(plug)
+    assert %{"result" => %{"tasks" => []}} = rpc(plug, "tasks/list", %{})
+
+    assert_receive {:refused, %{operation: :list} = meta}, 1_000
+    assert meta.task_ids == [a_id]
+    assert %Refusal{receipt: receipt} = meta.refusal
+    assert byte_size(receipt) == 32
+
+    assert %{metadata: declared} =
+             Enum.find(AshA2A.Telemetry.Events.all(), &(&1.event == @event))
+
+    assert Map.keys(meta) -- declared == []
+    assert :task_ids in declared
+  end
+
+  test "denying fn tasks/list filtering commits one receipt per refused task", %{agent: agent} do
     # `tasks/list` is owner-scoped in the wrapper transport, so this court
     # drives the vendored `AshA2A.Protocol.Plug` directly (its `handle_list`
     # is where `authorize_task_list` runs).
@@ -205,6 +253,7 @@ defmodule AshA2APlugAuthorizeRefusalReceiptTest do
       AshA2A.Protocol.Plug.init(
         agent: agent,
         base_url: "http://x/a2a",
+        allow_anonymous: true,
         authorize_task: fn _op, _task, _ctx -> :deny end
       )
 
@@ -226,6 +275,7 @@ defmodule AshA2APlugAuthorizeRefusalReceiptTest do
       AshA2A.Protocol.Plug.init(
         agent: agent,
         base_url: "http://x/a2a",
+        allow_anonymous: true,
         authorize_task: fn _op, _task, _ctx ->
           {:error, AshA2A.Protocol.JSONRPC.Error.internal_error("policy engine down")}
         end

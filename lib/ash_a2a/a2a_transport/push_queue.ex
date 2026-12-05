@@ -18,28 +18,65 @@ defmodule AshA2A.A2ATransport.PushQueue do
   proceed to the next).
   """
 
-  defstruct keys: %{}, refs: %{}
+  defstruct keys: %{}, refs: %{}, pending: 0
 
-  @type t :: %__MODULE__{keys: map(), refs: map()}
+  @type t :: %__MODULE__{keys: map(), refs: map(), pending: non_neg_integer()}
 
   @doc "An empty queue set."
   @spec new() :: t()
   def new, do: %__MODULE__{}
 
-  @doc "Queues `job` under `key`; returns `{queues, :ok | :dropped}` (`:dropped` when `cap` is reached)."
-  @spec enqueue(t(), term(), term(), (term() -> {:ok, reference()} | :error), pos_integer()) ::
-          {t(), :ok | :dropped}
-  def enqueue(%__MODULE__{} = pq, key, job, start_fun, cap) do
-    case Map.get(pq.keys, key) do
-      nil ->
-        {run(pq, key, :queue.new(), job, start_fun), :ok}
+  @default_max_pending 100_000
 
-      {q, ref} ->
-        if :queue.len(q) >= cap,
-          do: {pq, :dropped},
-          else: {%{pq | keys: Map.put(pq.keys, key, {:queue.in(job, q), ref})}, :ok}
+  @doc "Default bound on total pending jobs (running + queued) across all keys."
+  @spec default_max_pending() :: pos_integer()
+  def default_max_pending, do: @default_max_pending
+
+  @doc """
+  Total pending jobs (running + queued) across all keys.
+
+      iex> AshA2A.A2ATransport.PushQueue.pending(AshA2A.A2ATransport.PushQueue.new())
+      0
+  """
+  @spec pending(t()) :: non_neg_integer()
+  def pending(%__MODULE__{pending: pending}), do: pending
+
+  @doc """
+  Queues `job` under `key`; returns `{queues, :ok | :dropped | {:error, :queue_full}}`.
+
+  `:dropped` when the per-key `cap` is reached (checked first); `{:error, :queue_full}`
+  when the total pending jobs across all keys reached `max_pending` (default
+  `default_max_pending/0`). Either way the queue is returned unchanged. The total is
+  a running counter, so the check is O(1).
+  """
+  @spec enqueue(
+          t(),
+          term(),
+          term(),
+          (term() -> {:ok, reference()} | :error),
+          pos_integer(),
+          pos_integer()
+        ) :: {t(), :ok | :dropped | {:error, :queue_full}}
+  def enqueue(pq, key, job, start_fun, cap, max_pending \\ @default_max_pending)
+
+  def enqueue(%__MODULE__{} = pq, key, job, start_fun, cap, max_pending) do
+    case Map.get(pq.keys, key) do
+      {q, _ref} = entry ->
+        cond do
+          :queue.len(q) >= cap -> {pq, :dropped}
+          pq.pending >= max_pending -> {pq, {:error, :queue_full}}
+          true -> {push(pq, key, entry, job), :ok}
+        end
+
+      nil ->
+        if pq.pending >= max_pending,
+          do: {pq, {:error, :queue_full}},
+          else: {run(%{pq | pending: pq.pending + 1}, key, :queue.new(), job, start_fun), :ok}
     end
   end
+
+  defp push(pq, key, {q, ref}, job),
+    do: %{pq | keys: Map.put(pq.keys, key, {:queue.in(job, q), ref}), pending: pq.pending + 1}
 
   @doc "Handles the monitor `ref` of a finished job: starts the key's next job, if any."
   @spec down(t(), reference(), (term() -> {:ok, reference()} | :error)) :: t()
@@ -50,7 +87,7 @@ defmodule AshA2A.A2ATransport.PushQueue do
 
       {key, refs} ->
         {q, _} = Map.fetch!(pq.keys, key)
-        advance(%{pq | refs: refs}, key, q, start_fun)
+        advance(%{pq | refs: refs, pending: pq.pending - 1}, key, q, start_fun)
     end
   end
 
@@ -71,7 +108,7 @@ defmodule AshA2A.A2ATransport.PushQueue do
         %{pq | keys: Map.put(pq.keys, key, {q, ref}), refs: Map.put(pq.refs, ref, key)}
 
       :error ->
-        advance(pq, key, q, start_fun)
+        advance(%{pq | pending: pq.pending - 1}, key, q, start_fun)
     end
   end
 end

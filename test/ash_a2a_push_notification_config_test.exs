@@ -129,9 +129,13 @@ defmodule AshA2A.PushNotificationConfigTest do
         "params" => %{"taskId" => "some-task", "pushNotificationConfig" => %{}}
       }
 
-      assert {:reply, %{"error" => %{"code" => -32_003}}} =
+      assert {:reply, %{"error" => %{"code" => -32_003}} = refusal} =
                AshA2A.Protocol.JSONRPC.handle(request, JSONRPCHandler, %{})
 
+      # Final-state pairing: the reply is a bare refusal carrying no task result.
+      refute Map.has_key?(refusal, "result")
+
+      # Effect guard: the handler's send side effect (real Agent state) is untouched.
       assert Agent.get(counter, & &1) == 0
 
       # Positive control: dispatch a real `message/send` through the *same*
@@ -152,9 +156,10 @@ defmodule AshA2A.PushNotificationConfigTest do
         }
       }
 
-      assert {:reply, %{"result" => _}} =
+      assert {:reply, %{"result" => _} = sent} =
                AshA2A.Protocol.JSONRPC.handle(send_request, JSONRPCHandler, %{})
 
+      refute Map.has_key?(sent, "error")
       assert Agent.get(counter, & &1) == 1
 
       Agent.stop(counter)

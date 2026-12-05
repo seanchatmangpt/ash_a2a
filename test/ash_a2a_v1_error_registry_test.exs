@@ -155,10 +155,39 @@ defmodule AshA2A.Protocol.V1ErrorRegistryTest do
     %{agent: name, pid: pid, plug_opts: plug_opts}
   end
 
+  @auth_schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+  @token "valid-token-v1-error-registry"
+
+  # Real verify callback: accepts exactly @token, rejects everything else.
+  defp verify_callback("bearer_auth", @token, _conn), do: {:ok, %{sub: "user-v1-error-registry"}}
+  defp verify_callback(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  # Explicit authentication through the real `AshA2A.Protocol.Plug.Auth`.
+  defp authenticate(conn) do
+    auth_opts =
+      AshA2A.Protocol.Plug.Auth.init(
+        schemes: @auth_schemes,
+        verify: &verify_callback/3,
+        error_format: :http_json
+      )
+
+    conn
+    |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
+    |> AshA2A.Protocol.Plug.Auth.call(auth_opts)
+  end
+
+  defp anonymous_rest_conn(plug_opts, method, path, body) do
+    method
+    |> Plug.Test.conn(path, body)
+    |> Plug.Conn.put_req_header("content-type", "application/json")
+    |> AshA2A.Transport.HTTPJSON.call(plug_opts)
+  end
+
   defp rest_conn(plug_opts, method, path, body) do
     method
     |> Plug.Test.conn(path, body)
     |> Plug.Conn.put_req_header("content-type", "application/json")
+    |> authenticate()
     |> AshA2A.Transport.HTTPJSON.call(plug_opts)
   end
 
@@ -536,6 +565,19 @@ defmodule AshA2A.Protocol.V1ErrorRegistryTest do
              } = Jason.decode!(conn.resp_body)
     end
 
+    test "falsifier: an anonymous caller is refused 401 UNAUTHENTICATED, never dispatched" do
+      %{plug_opts: opts} = start_agent(AshA2A.V1ErrorRegistry.EchoAgent)
+      strict = Map.put(opts, :allow_anonymous, false)
+
+      conn = anonymous_rest_conn(strict, "post", "/message:send", Jason.encode!(%{}))
+
+      assert conn.halted
+      assert conn.status == 401
+
+      assert %{"error" => %{"code" => 401, "status" => "UNAUTHENTICATED"}} =
+               Jason.decode!(conn.resp_body)
+    end
+
     test "server busy is answered -32000 / 503 over the real binding" do
       # A real agent with a zero in-flight cap: admission genuinely refuses.
       %{plug_opts: opts} = start_agent(AshA2A.V1ErrorRegistry.BusyAgent)
@@ -547,19 +589,28 @@ defmodule AshA2A.Protocol.V1ErrorRegistryTest do
                Jason.decode!(conn.resp_body)
     end
 
-    test "a real transport-to-agent failure is answered -32603 / 500, ref-only" do
+    test "a real transport-to-agent failure is answered -32000 UNAVAILABLE / 503, ref-only" do
       # A genuinely dead agent process: the transport's GenServer call exits
-      # and its typed fail-closed conversion (SafeError) drives the real
-      # error_for/1 catch-all -> -32603 path.
+      # and is answered as the typed -32000 UNAVAILABLE (HTTP 503); the exit
+      # reason is logged under a ref and never put on the wire.
       %{agent: agent, plug_opts: opts} = start_agent(AshA2A.V1ErrorRegistry.EchoAgent)
       GenServer.stop(agent)
 
       conn = post_json(opts, "/tasks/tsk-x:cancel", %{})
-      assert conn.status == 500
+      assert conn.status == 503
 
-      assert %{"error" => %{"code" => 500, "details" => details}} = Jason.decode!(conn.resp_body)
-      assert %{"ref" => ref} = details
+      assert %{
+               "error" => %{
+                 "code" => 503,
+                 "status" => "UNAVAILABLE",
+                 "details" => [info]
+               }
+             } = Jason.decode!(conn.resp_body)
+
+      assert info["reason"] == "UNAVAILABLE"
+      assert %{"detail" => "agent_unavailable ref=" <> ref} = info["metadata"]
       assert is_binary(ref) and ref != ""
+      refute conn.resp_body =~ "noproc"
     end
   end
 

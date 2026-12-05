@@ -23,7 +23,12 @@ defmodule AshA2AA2AMethodsTest do
 
     %{
       agent: name,
-      plug_opts: AshA2A.Protocol.Plug.init(agent: name, base_url: "http://localhost:4000/a2a")
+      plug_opts:
+        AshA2A.Protocol.Plug.init(
+          agent: name,
+          base_url: "http://localhost:4000/a2a",
+          authorize_task: :allow_all
+        )
     }
   end
 
@@ -39,7 +44,25 @@ defmodule AshA2AA2AMethodsTest do
     :post
     |> Plug.Test.conn("/", body)
     |> Plug.Conn.put_req_header("content-type", "application/json")
+    |> authenticate()
     |> AshA2A.Protocol.Plug.call(plug_opts)
+  end
+
+  # Explicit transport authentication (`allow_anonymous` is false suite-wide): a
+  # real Bearer credential verified by a real AshA2A.Protocol.Plug.Auth pass.
+  defp authenticate(conn) do
+    opts =
+      AshA2A.Protocol.Plug.Auth.init(
+        schemes: %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}},
+        verify: fn
+          "bearer_auth", "w06-valid-token", _conn -> {:ok, %{id: "w06-user"}}
+          _scheme, _credential, _conn -> {:error, "invalid token"}
+        end
+      )
+
+    conn
+    |> Plug.Conn.put_req_header("authorization", "Bearer w06-valid-token")
+    |> AshA2A.Protocol.Plug.Auth.call(opts)
   end
 
   defp message do
@@ -139,6 +162,7 @@ defmodule AshA2AA2AMethodsTest do
       :post
       |> Plug.Test.conn("/", body)
       |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> authenticate()
       |> AshA2A.Transport.Plug.call(opts)
 
     assert [ct] = Plug.Conn.get_resp_header(conn, "content-type")
@@ -186,5 +210,77 @@ defmodule AshA2AA2AMethodsTest do
   test "unknown method is -32601", %{plug_opts: o} do
     body = o |> rpc("no/such", %{}) |> Map.fetch!(:resp_body) |> Jason.decode!()
     assert %{"error" => %{"code" => -32601}} = body
+  end
+
+  describe "allow_anonymous=false falsifiers (POST /jsonrpc)" do
+    setup %{agent: agent} do
+      %{
+        rpc_opts:
+          AshA2A.Protocol.Plug.init(
+            agent: agent,
+            base_url: "http://localhost:4000/a2a",
+            json_rpc_path: ["jsonrpc"],
+            authorize_task: :allow_all
+          )
+      }
+    end
+
+    defp post_jsonrpc(rpc_opts, token) do
+      body =
+        Jason.encode!(%{
+          "jsonrpc" => "2.0",
+          "id" => 1,
+          "method" => "message/send",
+          "params" => %{"message" => message()}
+        })
+
+      conn =
+        :post
+        |> Plug.Test.conn("/jsonrpc", body)
+        |> Plug.Conn.put_req_header("content-type", "application/json")
+
+      conn =
+        if token,
+          do: Plug.Conn.put_req_header(conn, "authorization", "Bearer " <> token),
+          else: conn
+
+      auth_opts =
+        AshA2A.Protocol.Plug.Auth.init(
+          schemes: %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}},
+          verify: fn
+            "bearer_auth", "w06-valid-token", _conn -> {:ok, %{id: "w06-user"}}
+            _scheme, _credential, _conn -> {:error, "invalid token"}
+          end
+        )
+
+      conn = AshA2A.Protocol.Plug.Auth.call(conn, auth_opts)
+      if conn.halted, do: conn, else: AshA2A.Protocol.Plug.call(conn, rpc_opts)
+    end
+
+    test "token \"none\" is 401 with www-authenticate Bearer realm=\"a2a\"", %{rpc_opts: o} do
+      conn = post_jsonrpc(o, "none")
+
+      assert conn.status == 401
+      assert Plug.Conn.get_resp_header(conn, "www-authenticate") == [~s(Bearer realm="a2a")]
+    end
+
+    test "the Bearer-valid caller on the same route is admitted (paired positive)", %{rpc_opts: o} do
+      conn = post_jsonrpc(o, "w06-valid-token")
+
+      assert conn.status == 200
+      assert %{"result" => %{"task" => %{"id" => id}}} = Jason.decode!(conn.resp_body)
+      assert is_binary(id)
+    end
+
+    test "an unauthenticated POST with no auth plug is refused by the caller gate", %{rpc_opts: o} do
+      conn =
+        :post
+        |> Plug.Test.conn("/jsonrpc", "{}")
+        |> Plug.Conn.put_req_header("content-type", "application/json")
+        |> AshA2A.Protocol.Plug.call(o)
+
+      assert conn.status == 401
+      assert Plug.Conn.get_resp_header(conn, "www-authenticate") == [~s(Bearer realm="a2a")]
+    end
   end
 end

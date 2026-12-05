@@ -53,7 +53,12 @@ defmodule AshA2A.ListTasksParamsBindingsTest do
   import Plug.Conn
   import Plug.Test
 
+  alias AshA2A.Protocol.Plug.Auth
   alias AshA2A.Transport.Grpc.Dispatch
+
+  # Explicit verified identity bound the same way `Auth.call/2` binds it after
+  # a successful verify; `allow_anonymous` stays false.
+  @identity %{identity: %{sub: "list-tasks-bindings-test"}}
 
   # {label, JSON params (JSON-RPC and gRPC), raw query string (HTTP+JSON)}
   @bad_inputs [
@@ -97,6 +102,7 @@ defmodule AshA2A.ListTasksParamsBindingsTest do
       conn =
         conn(:post, "/", body)
         |> put_req_header("content-type", "application/json")
+        |> Auth.put_identity(@identity)
         |> AshA2A.Transport.Plug.call(opts)
 
       assert %{"error" => %{"code" => -32_602}} = Jason.decode!(conn.resp_body)
@@ -114,7 +120,10 @@ defmodule AshA2A.ListTasksParamsBindingsTest do
 
     if query do
       test "HTTP+JSON refuses #{label} with 400 INVALID_ARGUMENT", %{http_opts: opts} do
-        conn = conn(:get, "/tasks?" <> unquote(query)) |> AshA2A.Transport.HTTPJSON.call(opts)
+        conn =
+          conn(:get, "/tasks?" <> unquote(query))
+          |> Auth.put_identity(@identity)
+          |> AshA2A.Transport.HTTPJSON.call(opts)
 
         assert conn.status == 400
         assert %{"error" => %{"status" => "INVALID_ARGUMENT"}} = Jason.decode!(conn.resp_body)
@@ -136,8 +145,35 @@ defmodule AshA2A.ListTasksParamsBindingsTest do
 
   test "HTTP+JSON accepts includeArtifacts=true and =false", %{http_opts: opts} do
     for v <- ["true", "false"] do
-      conn = conn(:get, "/tasks?includeArtifacts=" <> v) |> AshA2A.Transport.HTTPJSON.call(opts)
+      conn =
+        conn(:get, "/tasks?includeArtifacts=" <> v)
+        |> Auth.put_identity(@identity)
+        |> AshA2A.Transport.HTTPJSON.call(opts)
+
       assert conn.status == 200
     end
+  end
+
+  test "falsifier: an unauthenticated caller is refused 401 on both bindings, never validated",
+       %{rpc_opts: rpc_opts, http_opts: http_opts} do
+    body =
+      Jason.encode!(%{
+        "jsonrpc" => "2.0",
+        "id" => 1,
+        "method" => "tasks/list",
+        "params" => %{"pageSize" => 0}
+      })
+
+    rpc =
+      conn(:post, "/", body)
+      |> put_req_header("content-type", "application/json")
+      |> AshA2A.Transport.Plug.call(rpc_opts)
+
+    assert rpc.halted
+    assert rpc.status == 401
+
+    http = conn(:get, "/tasks?pageSize=0") |> AshA2A.Transport.HTTPJSON.call(http_opts)
+    assert http.halted
+    assert http.status == 401
   end
 end

@@ -15,7 +15,17 @@ if Code.ensure_loaded?(Plug) do
         SecurityValidators.verify_jwt(token, config)
 
     Options: `:ttl` (seconds), `:force` (bypass cache).
+
+    ## Egress policy
+
+    The discovery URL and the document-derived `jwks_uri` are admitted by
+    `AshA2A.Protocol.FetchPolicy` (https required; private, loopback,
+    link-local and metadata ranges refused) and redirects are never followed.
+    Opt out with `config :ash_a2a, :fetch_policy, oidc_discovery:
+    [require_https: false, block_private_ips: false]`.
     """
+
+    alias AshA2A.Protocol.FetchPolicy
 
     @default_ttl 300
 
@@ -89,7 +99,30 @@ if Code.ensure_loaded?(Plug) do
     defp fetch_doc(issuer) do
       url = String.trim_trailing(issuer, "/") <> "/.well-known/openid-configuration"
 
-      case Req.get(url, retry: false, decode_body: true) do
+      with {:ok, pin} <- admit(url, :discovery_error) do
+        do_fetch_doc(url, pin, issuer)
+      end
+    end
+
+    # Discovery documents and JWKS are capped at 1 MB; the connect target is
+    # the admitted IP (FetchPolicy.fetch/5).
+    @max_doc_bytes 1_048_576
+
+    defp admit(url, code) do
+      case FetchPolicy.admit_pinned(url, :oidc_discovery) do
+        {:ok, pin} -> {:ok, pin}
+        err -> {:error, FetchPolicy.error_map(err, code)}
+      end
+    end
+
+    defp too_large(code, max),
+      do: {:error, %{code: code, detail: "response body exceeds #{max} bytes"}}
+
+    defp do_fetch_doc(url, pin, issuer) do
+      case FetchPolicy.fetch(:get, url, pin, @max_doc_bytes) do
+        {:error, {:refused_fetch_too_large, max}} ->
+          too_large(:discovery_error, max)
+
         {:ok, %Req.Response{status: 200, body: %{"issuer" => ^issuer} = doc}} ->
           {:ok, doc}
 
@@ -108,7 +141,16 @@ if Code.ensure_loaded?(Plug) do
     end
 
     defp fetch_jwks(uri) do
-      case Req.get(uri, retry: false, decode_body: true) do
+      with {:ok, pin} <- admit(uri, :jwks_error) do
+        do_fetch_jwks(uri, pin)
+      end
+    end
+
+    defp do_fetch_jwks(uri, pin) do
+      case FetchPolicy.fetch(:get, uri, pin, @max_doc_bytes) do
+        {:error, {:refused_fetch_too_large, max}} ->
+          too_large(:jwks_error, max)
+
         {:ok, %Req.Response{status: 200, body: %{"keys" => keys} = jwks}} when is_list(keys) ->
           {:ok, jwks}
 

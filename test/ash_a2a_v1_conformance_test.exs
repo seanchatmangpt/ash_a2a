@@ -288,7 +288,12 @@ defmodule AshA2A.Protocol.V1ConformanceTest do
 
       %{
         agent: name,
-        plug_opts: AshA2A.Protocol.Plug.init(agent: name, base_url: @base_url)
+        plug_opts:
+          AshA2A.Protocol.Plug.init(
+            agent: name,
+            base_url: @base_url,
+            authorize_task: :allow_all
+          )
       }
     end
 
@@ -358,7 +363,12 @@ defmodule AshA2A.Protocol.V1ConformanceTest do
 
       %{
         agent: name,
-        plug_opts: AshA2A.Protocol.Plug.init(agent: name, base_url: "http://localhost:4104/a2a")
+        plug_opts:
+          AshA2A.Protocol.Plug.init(
+            agent: name,
+            base_url: "http://localhost:4104/a2a",
+            authorize_task: :allow_all
+          )
       }
     end
 
@@ -421,6 +431,23 @@ defmodule AshA2A.Protocol.V1ConformanceTest do
                fetched
     end
 
+    test "falsifier: an anonymous message/send is refused 401 and creates no task", %{
+      plug_opts: plug_opts
+    } do
+      strict = %{plug_opts | allow_anonymous: false}
+
+      conn =
+        "message/send"
+        |> rpc_conn(%{"message" => data_message(%{})})
+        |> AshA2A.Protocol.Plug.call(strict)
+
+      assert conn.halted
+      assert conn.status == 401
+
+      assert %{"result" => listed} = plug_opts |> rpc("tasks/list", %{}) |> decode_response()
+      assert Map.get(listed, "tasks", []) == []
+    end
+
     test "positive control: an out-of-band follow-up without the task's pending argument stays parked",
          %{
            plug_opts: plug_opts
@@ -462,7 +489,24 @@ defmodule AshA2A.Protocol.V1ConformanceTest do
     JSON.encode!(Message.new_user([Part.Data.new(data)]))
   end
 
-  defp rpc(plug_opts, method, params) do
+  @auth_schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+  @token "valid-token-v1-conformance"
+
+  # Real verify callback: accepts exactly @token, rejects everything else.
+  defp verify_callback("bearer_auth", @token, _conn), do: {:ok, %{sub: "user-v1-conformance"}}
+  defp verify_callback(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  # Explicit authentication through the real `AshA2A.Protocol.Plug.Auth`.
+  defp authenticate(conn) do
+    auth_opts =
+      AshA2A.Protocol.Plug.Auth.init(schemes: @auth_schemes, verify: &verify_callback/3)
+
+    conn
+    |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
+    |> AshA2A.Protocol.Plug.Auth.call(auth_opts)
+  end
+
+  defp rpc_conn(method, params) do
     body =
       Jason.encode!(%{
         "jsonrpc" => "2.0",
@@ -475,6 +519,12 @@ defmodule AshA2A.Protocol.V1ConformanceTest do
     |> Plug.Test.conn("/", body)
     |> Plug.Conn.put_req_header("content-type", "application/json")
     |> Plug.Conn.put_req_header("a2a-version", "1.0")
+  end
+
+  defp rpc(plug_opts, method, params) do
+    method
+    |> rpc_conn(params)
+    |> authenticate()
     |> AshA2A.Protocol.Plug.call(plug_opts)
   end
 

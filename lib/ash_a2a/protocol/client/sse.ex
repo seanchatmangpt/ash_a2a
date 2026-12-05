@@ -2,6 +2,8 @@ if Code.ensure_loaded?(Req) do
   defmodule AshA2A.Protocol.Client.SSE do
     @moduledoc false
 
+    require Logger
+
     # Pure stateful SSE line parser for consuming Server-Sent Events streams.
     #
     # Accumulates incoming chunks, splits on double-newline event boundaries,
@@ -15,13 +17,19 @@ if Code.ensure_loaded?(Req) do
     @bom <<0xEF, 0xBB, 0xBF>>
 
     # `pending` is the current incomplete event as reversed iodata WITHOUT a
-    # (a "\n" opening the next chunk is the rest of that CRLF); `head` collects the
-    # (a "\n" opening the next chunk is the rest of that CRLF); `head`
+    # trailing "\n" (`nl?` records it); `skip_lf?` drops the "\n" opening the
+    # next chunk when it is the rest of a CRLF; `head` collects the
     # first bytes while they could still be a UTF-8 BOM (ignored at stream
     # start, WHATWG SSE). Per-chunk work is proportional to the chunk, so a
-    # stream delivered one byte at a time is linear overall.
+    # stream delivered one byte at a time is linear overall. `size` is the byte
+    # size of `pending`; past `@max_event_bytes` the incomplete event is
+    # discarded so a peer that never sends a blank line cannot grow memory
+    # without bound.
+    @max_event_bytes 16 * 1024 * 1024
+
     @type state :: %{
             pending: iodata(),
+            size: non_neg_integer(),
             nl?: boolean(),
             skip_lf?: boolean(),
             head: binary() | nil
@@ -31,7 +39,7 @@ if Code.ensure_loaded?(Req) do
     Creates a new SSE parser state.
     """
     @spec new() :: state()
-    def new, do: %{pending: [], nl?: false, skip_lf?: false, head: ""}
+    def new, do: %{pending: [], size: 0, nl?: false, skip_lf?: false, head: ""}
 
     @doc """
     Feeds a chunk of data into the parser.
@@ -82,28 +90,46 @@ if Code.ensure_loaded?(Req) do
 
       case :binary.split(scan, "\n\n", [:global]) do
         [only] ->
-          {[], %{state | skip_lf?: cr?} |> keep(only)}
+          {[], %{state | skip_lf?: cr?} |> keep(only) |> bound()}
 
         [first | rest] ->
           {complete, [last]} = Enum.split(rest, -1)
           head_event = IO.iodata_to_binary(Enum.reverse([first | state.pending]))
           events = decode_events([head_event | complete])
-          {events, %{state | pending: [], nl?: false, skip_lf?: cr?} |> keep(last)}
+
+          {events,
+           %{state | pending: [], size: 0, nl?: false, skip_lf?: cr?}
+           |> keep(last)
+           |> bound()}
       end
     end
 
     # Stores `text` as the pending tail, peeling a trailing "\n" into `nl?`.
     defp keep(state, text) do
+      size = state.size + byte_size(text)
+
       if String.ends_with?(text, "\n") do
         %{
           state
           | pending: [binary_part(text, 0, byte_size(text) - 1) | state.pending],
+            size: size,
             nl?: true
         }
       else
-        %{state | pending: [text | state.pending], nl?: false}
+        %{state | pending: [text | state.pending], size: size, nl?: false}
       end
     end
+
+    defp bound(%{size: size} = state) when size > @max_event_bytes do
+      Logger.warning(
+        "AshA2A.Protocol.Client.SSE: discarded #{size} bytes of an unterminated SSE event " <>
+          "(limit #{@max_event_bytes})"
+      )
+
+      %{state | pending: [], size: 0, nl?: false}
+    end
+
+    defp bound(state), do: state
 
     # Extract `data:` lines from each raw event block, join them, and
     # JSON-decode. Non-data lines (event:, id:, retry:, comments) are ignored.
@@ -115,9 +141,22 @@ if Code.ensure_loaded?(Req) do
           |> Enum.filter(&String.starts_with?(&1, "data:"))
           |> Enum.map_join("\n", fn "data:" <> rest -> String.trim_leading(rest, " ") end)
 
-        case Jason.decode(data) do
-          {:ok, decoded} -> [decoded]
-          {:error, _} -> []
+        case data do
+          "" ->
+            []
+
+          _ ->
+            case Jason.decode(data) do
+              {:ok, decoded} ->
+                [decoded]
+
+              {:error, reason} ->
+                Logger.warning(
+                  "AshA2A.Protocol.Client.SSE: dropped undecodable SSE frame: #{inspect(reason)}"
+                )
+
+                []
+            end
         end
       end)
     end

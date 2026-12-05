@@ -52,10 +52,27 @@ defmodule AshA2A.TransportPlugForceSslTest do
            ]
   end
 
-  test "no x-forwarded-proto header passes through (direct TLS termination)" do
+  test "https scheme conn without x-forwarded-proto passes through (direct TLS termination)" do
+    opts = mounted(force_ssl: @force_ssl)
+
+    conn =
+      :get
+      |> Plug.Test.conn("https://example.test/no/such/path")
+      |> AshA2A.Transport.Plug.call(opts)
+
+    assert conn.scheme == :https
+    assert conn.status == 404
+    assert Plug.Conn.get_resp_header(conn, "strict-transport-security") != []
+  end
+
+  test "http conn with no x-forwarded-proto header is refused 400 (fail closed)" do
     opts = mounted(force_ssl: @force_ssl)
     conn = request("/no/such/path", opts, [])
-    assert conn.status == 404
+
+    assert conn.scheme == :http
+    assert conn.status == 400
+    assert conn.halted
+    assert conn.resp_body == "HTTPS required"
     assert Plug.Conn.get_resp_header(conn, "strict-transport-security") != []
   end
 

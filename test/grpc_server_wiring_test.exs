@@ -79,6 +79,7 @@ defmodule AshA2A.GRPCServerWiringTest do
       start_supervised!(
         {AshA2A.Transport.GRPC.Supervisor,
          port: 0,
+         allow_anonymous: true,
          handler: handler,
          ctx: %{agent: EchoAgent, opts: %{}, transport: transport, principal: :anonymous},
          name: name}

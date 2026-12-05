@@ -43,7 +43,13 @@ defmodule AshA2A.ProtocolVersionNegotiationTest do
   end
 
   defp plugs(agent, extra \\ []) do
-    base = [agent: agent, base_url: "http://localhost:4000/a2a"] ++ extra
+    base =
+      [
+        agent: agent,
+        base_url: "http://localhost:4000/a2a",
+        authorize_task: :allow_all,
+        allow_anonymous: true
+      ] ++ extra
 
     [
       {"Protocol.Plug", AshA2A.Protocol.Plug, AshA2A.Protocol.Plug.init(base)},
@@ -158,7 +164,14 @@ defmodule AshA2A.ProtocolVersionNegotiationTest do
 
   describe "negotiated version reaches downstream code" do
     test "Protocol.Plug records it at conn.private[:a2a][:version]", %{agent: agent} do
-      opts = AshA2A.Protocol.Plug.init(agent: agent, base_url: "http://localhost:4000/a2a")
+      opts =
+        AshA2A.Protocol.Plug.init(
+          agent: agent,
+          base_url: "http://localhost:4000/a2a",
+          authorize_task: :allow_all,
+          allow_anonymous: true
+        )
+
       conn = send_message(AshA2A.Protocol.Plug, opts, [{"a2a-version", "1.1"}])
       assert Version.get_negotiated(conn) == "1.1"
       assert Version.at_least?(Version.get_negotiated(conn), "1.1")
@@ -169,13 +182,25 @@ defmodule AshA2A.ProtocolVersionNegotiationTest do
     end
 
     test "Transport.Plug records it at conn.private[:a2a][:version]", %{agent: agent} do
-      opts = AshA2A.Transport.Plug.init(agent: agent, base_url: "http://localhost:4000/a2a")
+      opts =
+        AshA2A.Transport.Plug.init(
+          agent: agent,
+          base_url: "http://localhost:4000/a2a",
+          allow_anonymous: true
+        )
+
       conn = send_message(AshA2A.Transport.Plug, opts, [{"a2a-version", "1.1"}])
       assert Version.get_negotiated(conn) == "1.1"
     end
 
     test "A2ATransport.Plug records it on locally-gated methods", %{agent: agent} do
-      opts = AshA2A.A2ATransport.Plug.init(agent: agent, base_url: "http://localhost:4000/a2a")
+      opts =
+        AshA2A.A2ATransport.Plug.init(
+          agent: agent,
+          base_url: "http://localhost:4000/a2a",
+          authorize_task: :allow_all,
+          allow_anonymous: true
+        )
 
       body =
         Jason.encode!(%{"jsonrpc" => "2.0", "id" => 1, "method" => "tasks/list", "params" => %{}})

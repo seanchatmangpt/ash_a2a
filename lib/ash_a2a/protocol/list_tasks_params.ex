@@ -87,18 +87,9 @@ defmodule AshA2A.Protocol.ListTasksParams do
   defp history(%{"history_length" => v}), do: v
   defp history(_), do: nil
 
-  defp timeline(%{"timelineLength" => v}), do: norm_int(v)
-  defp timeline(%{"timeline_length" => v}), do: norm_int(v)
+  defp timeline(%{"timelineLength" => v}), do: v
+  defp timeline(%{"timeline_length" => v}), do: v
   defp timeline(_), do: nil
-
-  defp norm_int(v) when is_binary(v) do
-    case Integer.parse(v) do
-      {n, ""} -> n
-      _ -> v
-    end
-  end
-
-  defp norm_int(v), do: v
 
   defp bad_nonneg?(nil), do: false
   defp bad_nonneg?(v), do: not is_integer(v) or v < 0

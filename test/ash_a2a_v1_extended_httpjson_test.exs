@@ -318,19 +318,18 @@ defmodule AshA2A.V1ExtendedHTTPJSONTest do
     resp = post_agent!(server)
 
     assert resp.status == 401
-    assert resp.headers["www-authenticate"] == ["Bearer"]
+    assert resp.headers["www-authenticate"] == [~s(Bearer realm="a2a")]
 
     assert %{
              "error" => %{
                "code" => 401,
-               "message" => "Request payload validation error",
-               "status" => "INVALID_ARGUMENT",
+               "message" => "Unauthorized",
+               "status" => "UNAUTHENTICATED",
                "details" => [
                  %{
                    "@type" => "type.googleapis.com/google.rpc.ErrorInfo",
-                   "reason" => "INVALID_REQUEST",
-                   "domain" => "a2a-protocol.org",
-                   "metadata" => %{"detail" => "authentication required"}
+                   "reason" => "UNAUTHENTICATED",
+                   "domain" => "a2a-protocol.org"
                  }
                ]
              }
@@ -392,7 +391,8 @@ defmodule AshA2A.V1ExtendedHTTPJSONTest do
              }
            } = Jason.decode!(resp.body)
 
-    assert detail =~ ":denied"
+    assert detail == "extended card provider failed"
+    refute detail =~ ":denied"
     refute Jason.decode!(resp.body) |> Map.has_key?("skills")
   end
 
@@ -411,8 +411,9 @@ defmodule AshA2A.V1ExtendedHTTPJSONTest do
              }
            } = Jason.decode!(resp.body)
 
-    assert detail =~ "provider_raised"
-    assert detail =~ "boom"
+    assert detail == "extended card provider failed"
+    refute detail =~ "provider_raised"
+    refute detail =~ "boom"
     refute Jason.decode!(resp.body) |> Map.has_key?("skills")
   end
 
@@ -453,7 +454,8 @@ defmodule AshA2A.V1ExtendedHTTPJSONTest do
              }
            } = Jason.decode!(resp.body)
 
-    assert detail =~ "callback_not_permitted"
+    assert detail == "extended card provider failed"
+    refute detail =~ "callback_not_permitted"
     refute :persistent_term.get({__MODULE__, :forbidden_mfa_ran}, false)
   end
 
@@ -502,20 +504,19 @@ defmodule AshA2A.V1ExtendedHTTPJSONTest do
     resp = rpc!(server, "agent/getAuthenticatedExtendedCard")
 
     assert resp.status == 401
-    assert resp.headers["www-authenticate"] == ["Bearer"]
+    assert resp.headers["www-authenticate"] == [~s(Bearer realm="a2a")]
 
     assert %{
              "jsonrpc" => "2.0",
-             "id" => 7,
+             "id" => nil,
              "error" => %{
                "code" => -32_600,
-               "message" => "Request payload validation error",
+               "message" => "Unauthenticated",
                "data" => [
                  %{
                    "@type" => "type.googleapis.com/google.rpc.ErrorInfo",
-                   "reason" => "INVALID_REQUEST",
-                   "domain" => "a2a-protocol.org",
-                   "metadata" => %{"detail" => "authentication required"}
+                   "reason" => "UNAUTHENTICATED",
+                   "domain" => "a2a-protocol.org"
                  }
                ]
              }
@@ -586,7 +587,8 @@ defmodule AshA2A.V1ExtendedHTTPJSONTest do
              }
            } = resp.body
 
-    assert detail =~ ":denied"
+    assert detail == "extended card provider failed"
+    refute detail =~ ":denied"
     refute Map.has_key?(resp.body, "result")
   end
 
@@ -601,7 +603,7 @@ defmodule AshA2A.V1ExtendedHTTPJSONTest do
              resp.body
 
     assert detail =~ "provider_raised"
-    assert detail =~ "boom"
+    refute detail =~ "boom"
     refute Map.has_key?(resp.body, "result")
   end
 
@@ -708,7 +710,8 @@ defmodule AshA2A.V1ExtendedHTTPJSONTest do
     assert %{"error" => %{"code" => -32_007, "data" => [%{"metadata" => %{"detail" => detail}}]}} =
              resp.body
 
-    assert detail =~ "callback_not_permitted"
+    assert detail == "extended card provider failed"
+    refute detail =~ "callback_not_permitted"
     refute :persistent_term.get({__MODULE__, :forbidden_mfa_ran}, false)
   end
 end

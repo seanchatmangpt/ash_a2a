@@ -24,7 +24,9 @@ defmodule AshA2A.Protocol.ResultAggregator do
 
   @spec apply_event(Event.t(), PTask.t() | nil) :: PTask.t() | nil
   def apply_event(%Message{}, nil), do: nil
-  def apply_event(%Message{} = m, %PTask{} = t), do: %{t | history: t.history ++ [m]}
+
+  def apply_event(%Message{} = m, %PTask{} = t),
+    do: %{t | history: PTask.Generation.cap_history(t.history ++ [m], PTask.Generation.cap())}
 
   def apply_event(%{task_id: id} = ev, nil) when is_binary(id) do
     apply_event(ev, PTask.new(id: id, context_id: Map.get(ev, :context_id)))
@@ -34,7 +36,15 @@ defmodule AshA2A.Protocol.ResultAggregator do
     if PTask.terminal?(t) do
       t
     else
-      history = if ev.status.message, do: t.history ++ [ev.status.message], else: t.history
+      history =
+        if ev.status.message,
+          do:
+            PTask.Generation.cap_history(
+              t.history ++ [ev.status.message],
+              PTask.Generation.cap()
+            ),
+          else: t.history
+
       %{t | status: ev.status, history: history, context_id: t.context_id || ev.context_id}
     end
   end

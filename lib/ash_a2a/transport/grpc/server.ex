@@ -20,7 +20,7 @@ defmodule AshA2A.Transport.GRPC.Server do
 
       Application.put_env(:ash_a2a, AshA2A.Transport.GRPC.Server,
         handler: MyApp.A2APlug,
-        ctx: %{agent: agent_pid, opts: %{authorize_task: nil}}
+        ctx: %{agent: agent_pid, opts: %{authorize_task: :allow_all}}
       )
 
   Optional env keys beside `:handler`/`:ctx`: `:versions` (supported
@@ -70,6 +70,8 @@ defmodule AshA2A.Transport.GRPC.Server do
       AshA2A.Transport.GRPC.Codec.WebText,
       AshA2A.Transport.GRPC.Codec.JSON
     ]
+
+  require Logger
 
   alias AshA2A.A2ATransport
   alias AshA2A.A2ATransport.{PushConfigRPC, SSE, TaskEvents}
@@ -232,15 +234,26 @@ defmodule AshA2A.Transport.GRPC.Server do
                 # An undecodable StreamRequest rejects that request only.
                 send(parent, {ref, :rejected, message})
 
-              {:error, _} ->
-                :ok
+              {:error, other} ->
+                Logger.warning(
+                  "a2a gRPC live uplink request dropped: " <>
+                    inspect(AshA2A.Transport.SafeError.redact(other))
+                )
             end
           end)
-        catch
-          _, _ -> :ok
-        end
 
-        send(parent, {ref, :half_closed})
+          send(parent, {ref, :half_closed})
+        catch
+          kind, reason ->
+            # A reader crash is not a client half-close: report it so the RPC
+            # ends with a typed error instead of a clean end-of-uplink.
+            Logger.warning(
+              "a2a gRPC live uplink reader crashed (#{inspect(kind)}): " <>
+                inspect(AshA2A.Transport.SafeError.redact(reason))
+            )
+
+            send(parent, {ref, :reader_crashed})
+        end
       end)
 
     # A session that dies without its closing notice still ends the RPC.
@@ -248,7 +261,7 @@ defmodule AshA2A.Transport.GRPC.Server do
 
     outcome =
       try do
-        live_loop(mat, session, {ref, mon}, version)
+        live_loop(mat, session, {ref, mon}, {version, idle_timeout(ctx)})
       after
         Process.demonitor(mon, [:flush])
         Process.unlink(reader)
@@ -262,11 +275,20 @@ defmodule AshA2A.Transport.GRPC.Server do
     end
   end
 
-  defp live_loop(mat, session, {ref, mon} = refs, version) do
+  # `ctx[:stream_max_idle_ms]` bounds the silence on the downlink (same knob
+  # as `follow/6`); absent, the stream waits for the session as before.
+  defp idle_timeout(ctx) do
+    case Map.get(ctx, :stream_max_idle_ms) do
+      ms when is_integer(ms) and ms > 0 -> ms
+      _ -> :infinity
+    end
+  end
+
+  defp live_loop(mat, session, {ref, mon} = refs, {version, idle} = cfg) do
     receive do
       {:a2a_live, _sid, event} ->
         send_live_event(mat, event, version)
-        live_loop(mat, session, refs, version)
+        live_loop(mat, session, refs, cfg)
 
       {:a2a_live_closed, _sid, _reason} ->
         :ok
@@ -280,13 +302,19 @@ defmodule AshA2A.Transport.GRPC.Server do
       {^ref, :rejected, message} ->
         error = AshA2A.Transport.Live.stream_error("INVALID_ARGUMENT", message, nil, nil)
         send_live_event(mat, error, version)
-        live_loop(mat, session, refs, version)
+        live_loop(mat, session, refs, cfg)
+
+      {^ref, :reader_crashed} ->
+        {:error, GRPC.RPCError.exception(status: 13, message: "live uplink failed")}
 
       {^ref, :half_closed} ->
         # Client half-close: the uplink is complete, the downlink is not. The
         # session closes itself once the accepted work has answered.
         AshA2A.Transport.Live.uplink_done(session)
-        live_loop(mat, session, refs, version)
+        live_loop(mat, session, refs, cfg)
+    after
+      idle ->
+        {:error, GRPC.RPCError.exception(status: 4, message: "stream idle deadline exceeded")}
     end
   end
 
@@ -313,17 +341,20 @@ defmodule AshA2A.Transport.GRPC.Server do
 
   defp last_seen_generation(params) do
     case Map.get(params, "lastSeenGeneration") do
+      nil ->
+        {:ok, nil}
+
       n when is_integer(n) and n >= 0 ->
-        n
+        {:ok, n}
 
       s when is_binary(s) ->
         case Integer.parse(s) do
-          {n, ""} when n >= 0 -> n
-          _ -> nil
+          {n, ""} when n >= 0 -> {:ok, n}
+          _ -> {:error, :invalid_last_seen_generation}
         end
 
       _ ->
-        nil
+        {:error, :invalid_last_seen_generation}
     end
   end
 
@@ -748,14 +779,23 @@ defmodule AshA2A.Transport.GRPC.Server do
 
         # v1.1 lastSeenGeneration: when set and the stored task can replay
         # from it, no snapshot is sent, only the events after that generation;
-        # otherwise the stream opens with the snapshot (never an error).
-        opening =
-          case last_seen_generation(params) do
-            nil -> [wired]
-            seen -> replay_from(wired, seen)
-          end
+        # otherwise the stream opens with the snapshot. Negative/invalid values
+        # fail closed with INVALID_ARGUMENT (matching SSE -32602).
+        case last_seen_generation(params) do
+          {:ok, nil} ->
+            {:ok, follow(agent, ctx, wired, [wired], :subscribe, [])}
 
-        {:ok, follow(agent, ctx, wired, opening, :subscribe, [])}
+          {:ok, seen} ->
+            {:ok, follow(agent, ctx, wired, replay_from(wired, seen), :subscribe, [])}
+
+          {:error, :invalid_last_seen_generation} ->
+            {:error,
+             GRPC.RPCError.exception(
+               status: 3,
+               message: "last_seen_generation must be a non-negative integer",
+               details: [error_info("INVALID_PARAMS", "last_seen_generation")]
+             )}
+        end
       end
     else
       {:error, code, msg, details} ->
@@ -885,12 +925,87 @@ defmodule AshA2A.Transport.GRPC.Server do
   # Returns the verified auth map (`%{identity: ...}`) or nil when anonymous.
   # Fail-closed: a configured-but-malformed endpoint env or a malformed auth
   # option refuses the call (INTERNAL) instead of silently admitting it.
-  defp auth!(mat) do
+  defp auth!(mat), do: mat |> auth_inner() |> enforce_caller(mat)
+
+  # Any verified auth passes; anonymous (nil) passes only when allowed.
+  # This includes an interceptor that returns `:ok` (no identity): it is
+  # anonymous and is refused with UNAUTHENTICATED(16) unless `allow_anonymous`
+  # is true in the endpoint env (`GRPC.Supervisor` option `:allow_anonymous`)
+  # or `Principal.allow_anonymous?/1` is true by application config.
+  defp enforce_caller(nil, mat) do
+    if anonymous_allowed?(mat),
+      do: nil,
+      else: raise(GRPC.RPCError, status: 16, message: ~s({"error":"Unauthorized"}))
+  end
+
+  defp enforce_caller(auth, _mat), do: auth
+
+  defp anonymous_allowed?(mat) do
+    case Application.get_env(:ash_a2a, AshA2A.Transport.GRPC.Server.Endpoint, []) do
+      kw when is_list(kw) ->
+        case listener_value(kw, mat, :allow_anonymous) do
+          flag when is_boolean(flag) -> flag
+          _ -> Principal.allow_anonymous?(%{})
+        end
+
+      _ ->
+        Principal.allow_anonymous?(%{})
+    end
+  end
+
+  # Per-listener value registered by the gRPC supervisor under
+  # `:listeners[{endpoint, local_port}]`; nil when this listener has no entry
+  # (or its local port cannot be determined), so callers fall back to the
+  # global key.
+  defp listener_value(kw, mat, field) do
+    with %{} = listeners <- Keyword.get(kw, :listeners),
+         port when is_integer(port) <- local_port(mat),
+         %{} = entry <- Map.get(listeners, {Map.get(mat, :endpoint), port}),
+         value when not is_nil(value) <- Map.get(entry, field) do
+      value
+    else
+      _ -> Keyword.get(kw, field)
+    end
+  end
+
+  # The listener's local port. The cowboy adapter exposes only the remote peer,
+  # so read the accepted socket: the request process is spawned under the
+  # connection process (its `$ancestors`), which is linked to the socket port.
+  defp local_port(mat) do
+    with %{pid: pid} when is_pid(pid) <- Map.get(mat, :payload),
+         {:dictionary, dict} <- Process.info(pid, :dictionary),
+         ancestors when is_list(ancestors) <- Keyword.get(dict, :"$ancestors") do
+      ancestors
+      |> Enum.filter(&is_pid/1)
+      |> Enum.find_value(&socket_port/1)
+    else
+      _ -> nil
+    end
+  end
+
+  defp socket_port(conn) do
+    with {:links, links} <- Process.info(conn, :links) do
+      Enum.find_value(links, fn
+        l when is_port(l) ->
+          case :inet.sockname(l) do
+            {:ok, {_ip, p}} when is_integer(p) -> p
+            _ -> nil
+          end
+
+        _ ->
+          nil
+      end)
+    else
+      _ -> nil
+    end
+  end
+
+  defp auth_inner(mat) do
     AshA2A.Transport.GRPC.UnknownMethod.ensure_installed(Map.get(mat, :endpoint))
 
     case Application.get_env(:ash_a2a, AshA2A.Transport.GRPC.Server.Endpoint, []) do
       kw when is_list(kw) ->
-        case Keyword.get(kw, :auth) do
+        case listener_value(kw, mat, :auth) do
           nil -> nil
           {module, opts} when is_atom(module) -> run_auth(module, mat, opts)
           _bad -> raise GRPC.RPCError, status: 13, message: "gRPC auth misconfigured"
@@ -922,13 +1037,13 @@ defmodule AshA2A.Transport.GRPC.Server do
   # principal/auth. They are written last, so a static or caller-supplied value
   # can never override the verified identity; owner scoping over gRPC then
   # works exactly like the HTTP bindings.
-  defp call_ctx(nil), do: ctx()
+  defp call_ctx(nil), do: Map.put(ctx(), :principal, :anonymous)
 
   defp call_ctx(%{identity: identity} = auth) do
     ctx() |> Map.put(:auth, auth) |> Map.put(:principal, AshA2A.Transport.Principal.key(identity))
   end
 
-  defp call_ctx(_other), do: ctx()
+  defp call_ctx(_other), do: Map.put(ctx(), :principal, :anonymous)
 
   # A2A-Version gate (spec §3.6.2), mirroring the landed HTTP-binding gate in
   # AshA2A.Transport.Plug.handle_json_rpc/1 (plug.ex lines ~208-243): parse
@@ -1119,8 +1234,9 @@ defmodule AshA2A.Transport.GRPC.Server do
      |> normalize_params(req)}
   rescue
     e ->
-      {:error,
-       GRPC.RPCError.exception(status: 3, message: "bad request: #{Exception.message(e)}")}
+      %{ref: ref} = AshA2A.Transport.SafeError.internal(:invalid_argument, e, __STACKTRACE__)
+
+      {:error, GRPC.RPCError.exception(status: 3, message: "bad request (ref=#{ref})")}
   end
 
   # A `google.protobuf.Struct` number is always a double, so a client's `300`
@@ -1225,7 +1341,11 @@ defmodule AshA2A.Transport.GRPC.Server.Endpoint do
   `{:error, %GRPC.RPCError{}}` return, typically UNAUTHENTICATED(16)) refuse
   the call. The shipped default is `AshA2A.Transport.GRPC.Auth`, which drives
   the same `AshA2A.Protocol.Plug.Auth` pipeline the HTTP bindings use.
-  Unconfigured, the endpoint admits anonymous traffic (backward compatible).
+  An interceptor that returns `:ok` (no verified identity) yields an anonymous
+  caller. Anonymous callers, including an unconfigured endpoint, are refused
+  with UNAUTHENTICATED(16) unless `allow_anonymous: true` is set in the same
+  env key (`AshA2A.Transport.GRPC.Supervisor` option `:allow_anonymous`) or
+  `:ash_a2a, :allow_anonymous` is true.
   """
 
   use GRPC.Endpoint

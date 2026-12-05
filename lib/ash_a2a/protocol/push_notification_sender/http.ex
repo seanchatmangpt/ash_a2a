@@ -45,6 +45,7 @@ if Code.ensure_loaded?(Req) do
     @default_attempts 3
     @base_backoff_ms 200
     @max_backoff_ms 5_000
+    @max_response_bytes 65_536
 
     @impl AshA2A.Protocol.PushNotificationSender
     def deliver(config, payload, opts \\ []) do
@@ -105,13 +106,45 @@ if Code.ensure_loaded?(Req) do
         receive_timeout: Keyword.get(opts, :timeout, @default_timeout),
         json: payload,
         retry: false,
-        redirect: false
+        redirect: false,
+        compressed: false,
+        decode_body: false,
+        # The receiver's body is never read: discard it, fail past 64 KB.
+        into: AshA2A.Protocol.FetchPolicy.discard_collector(@max_response_bytes)
       ]
 
-      case Req.post(url, req_opts) do
-        {:ok, %Req.Response{status: status}} when status in 200..299 -> :ok
-        {:ok, %Req.Response{status: status}} -> {:error, {:http_status, status}}
-        {:error, reason} -> {:error, reason}
+      # Total per-attempt deadline (receive_timeout is per chunk).
+      deadline = Keyword.get(opts, :attempt_deadline, 30_000)
+
+      task =
+        Task.async(fn ->
+          try do
+            Req.post(url, req_opts)
+          rescue
+            e -> {:error, e}
+          catch
+            kind, reason -> {:error, {kind, reason}}
+          end
+        end)
+
+      case Task.yield(task, deadline) || Task.shutdown(task, :brutal_kill) do
+        {:ok, {:ok, %Req.Response{private: %{a2a_overflow: true}}}} ->
+          {:error, {:response_too_large, @max_response_bytes}}
+
+        {:ok, {:ok, %Req.Response{status: status}}} when status in 200..299 ->
+          :ok
+
+        {:ok, {:ok, %Req.Response{status: status}}} ->
+          {:error, {:http_status, status}}
+
+        {:ok, {:error, reason}} ->
+          {:error, reason}
+
+        nil ->
+          {:error, {:attempt_deadline_exceeded, deadline}}
+
+        {:exit, reason} ->
+          {:error, {:exit, reason}}
       end
     end
 
@@ -120,14 +153,7 @@ if Code.ensure_loaded?(Req) do
     # delivery (rebinding) cannot redirect the request inward.
     defp target(url, nil), do: {url, [], []}
 
-    defp target(_url, {%URI{} = uri, ip}) do
-      host = if tuple_size(ip) == 4, do: to_string(:inet.ntoa(ip)), else: "[#{:inet.ntoa(ip)}]"
-
-      host_header =
-        if URI.default_port(uri.scheme) == uri.port, do: uri.host, else: "#{uri.host}:#{uri.port}"
-
-      {URI.to_string(%{uri | host: host}), [{"host", host_header}], [hostname: uri.host]}
-    end
+    defp target(url, pin), do: AshA2A.Protocol.FetchPolicy.target(url, pin)
 
     # The spec requires the configured credentials to travel as an
     # Authorization header; `token` is the v0.3 spelling of the same thing.
@@ -187,14 +213,11 @@ if Code.ensure_loaded?(Req) do
     defp private_host?(nil), do: true
     defp private_host?("localhost"), do: true
 
+    # Literal addresses defer to the one blocklist (0.0.0.0, CGNAT, ULA,
+    # link-local, IPv4-mapped v6, ...); names are resolved and checked later.
     defp private_host?(host) do
       case :inet.parse_address(String.to_charlist(host)) do
-        {:ok, {127, _, _, _}} -> true
-        {:ok, {10, _, _, _}} -> true
-        {:ok, {192, 168, _, _}} -> true
-        {:ok, {169, 254, _, _}} -> true
-        {:ok, {172, second, _, _}} when second >= 16 and second <= 31 -> true
-        {:ok, {0, 0, 0, 0, 0, 0, 0, 1}} -> true
+        {:ok, ip} -> AshA2A.A2ATransport.WebhookPolicy.blocked_address?(ip)
         _ -> false
       end
     end

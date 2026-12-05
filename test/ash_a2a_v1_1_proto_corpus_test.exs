@@ -74,7 +74,7 @@ defmodule AshA2A.V1_1ProtoCorpusTest do
       {:implemented, "AshA2A.Protocol.JSON.encode/1 (Artifact)", @json, "endGeneration"},
     {:field, "Artifact", "role"} =>
       {:implemented, "AshA2A.Protocol.JSON.encode/1 (Artifact)", @json,
-       ~s|put_unless_nil("role", artifact.role|},
+       ~s|put_unless_nil("role", role)|},
     {:field, "TaskStatusUpdateEvent", "generation"} =>
       {:implemented, "AshA2A.Protocol.JSON.encode/1 (Event.StatusUpdate)", @json,
        "def encode(%AshA2A.Protocol.Event.StatusUpdate{}"},

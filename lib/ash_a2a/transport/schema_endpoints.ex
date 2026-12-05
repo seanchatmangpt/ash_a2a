@@ -384,7 +384,7 @@ defmodule AshA2A.Transport.SchemaEndpoints do
   defp project_skill(skill), do: Schema.for_skill(skill, skill.resource)
 
   defp omitted_entry(skill, {:unserializable_type, type}),
-    do: %{"skill" => skill.id, "reason" => "unserializable_type", "type" => inspect(type)}
+    do: %{"skill" => skill.id, "reason" => "unserializable_type", "type" => json_type_name(type)}
 
   defp omitted_entry(skill, {:no_resource, _id}),
     do: %{"skill" => skill.id, "reason" => "no_resource"}
@@ -392,12 +392,59 @@ defmodule AshA2A.Transport.SchemaEndpoints do
   defp skills(index) when is_function(index, 0), do: skills(index.())
   defp skills(index) when is_list(index), do: index
 
+  # A module index is filtered through the release closure, the same source
+  # the public agent card advertises (`AshA2A.Info.agent_card/2`); extended-
+  # card-only skills are provider-added and never in the compiled index.
   defp skills(index) when is_atom(index) do
-    case AshA2A.Info.capability_index_result(index) do
+    case AshA2A.Info.released_capability_index_result(index) do
       {:ok, skills} -> skills
-      {:error, :not_compiled} -> []
+      {:error, _reason} -> []
     end
   end
+
+  # Fixed table: the wire never carries an Elixir module name. Anything not in
+  # the table (including custom types) degrades to the generic "object".
+  @json_types %{
+    :string => "string",
+    :ci_string => "string",
+    :atom => "string",
+    :uuid => "string",
+    :date => "string",
+    :time => "string",
+    :datetime => "string",
+    :utc_datetime => "string",
+    :utc_datetime_usec => "string",
+    :naive_datetime => "string",
+    :integer => "integer",
+    :float => "number",
+    :decimal => "number",
+    :boolean => "boolean",
+    :map => "object",
+    :keyword => "object",
+    :struct => "object",
+    Ash.Type.String => "string",
+    Ash.Type.CiString => "string",
+    Ash.Type.Atom => "string",
+    Ash.Type.UUID => "string",
+    Ash.Type.Date => "string",
+    Ash.Type.Time => "string",
+    Ash.Type.DateTime => "string",
+    Ash.Type.UtcDatetime => "string",
+    Ash.Type.UtcDatetimeUsec => "string",
+    Ash.Type.NaiveDatetime => "string",
+    Ash.Type.Integer => "integer",
+    Ash.Type.Float => "number",
+    Ash.Type.Decimal => "number",
+    Ash.Type.Boolean => "boolean",
+    Ash.Type.Map => "object",
+    Ash.Type.Keyword => "object",
+    Ash.Type.Struct => "object"
+  }
+
+  @doc false
+  @spec json_type_name(term()) :: String.t()
+  def json_type_name({:array, _inner}), do: "array"
+  def json_type_name(type), do: Map.get(@json_types, type, "object")
 
   defp serve_schema(conn, schema) do
     body = Jason.encode!(schema, pretty: false)

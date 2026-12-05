@@ -526,7 +526,7 @@ defmodule AshA2A.TransportCourtTest do
 
   describe "SEC-05 unauthenticated callers fail closed" do
     test "no verified identity is refused :unauthenticated unless the skill is public" do
-      closed = start_http!(TransportCourt.Agent, auth?: false)
+      closed = start_http!(TransportCourt.Agent, auth?: false, allow_anonymous: true)
       body = send_msg(closed.url, "whoami", %{}, nil)
 
       assert %{
@@ -538,7 +538,7 @@ defmodule AshA2A.TransportCourtTest do
 
       assert msg |> Map.fetch!("parts") |> hd() |> Map.fetch!("text") =~ ":unauthenticated"
 
-      open = start_http!(TransportCourt.PublicAgent, auth?: false)
+      open = start_http!(TransportCourt.PublicAgent, auth?: false, allow_anonymous: true)
       assert %{"subject" => nil} = artifact_data(send_msg(open.url, "whoami", %{}, nil))
 
       body = send_msg(open.url, "ctx", %{}, nil)
@@ -675,7 +675,7 @@ defmodule AshA2A.TransportCourtTest do
     end
 
     test "an anonymous caller cannot enumerate other anonymous callers' tasks" do
-      ctx = start_http!(TransportCourt.CrashAgent, auth?: false)
+      ctx = start_http!(TransportCourt.CrashAgent, auth?: false, allow_anonymous: true)
       first = send_msg(ctx.url, "whoami", %{}, nil)
       assert %{"result" => %{"task" => %{"id" => task_id}}} = first
 

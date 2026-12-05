@@ -187,9 +187,16 @@ defmodule AshA2AV1OwnerScopeTest do
           agent: agent,
           base_url: "http://x/a2a",
           transport: transport,
+          authorize_task: :allow_all,
+          allow_anonymous: true,
           push_notifications: true
         ),
-      scoped_plug: AshA2A.Transport.Plug.init(agent: agent, base_url: "http://x/a2a")
+      scoped_plug:
+        AshA2A.Transport.Plug.init(
+          agent: agent,
+          base_url: "http://x/a2a",
+          allow_anonymous: true
+        )
     }
   end
 
@@ -201,11 +208,7 @@ defmodule AshA2AV1OwnerScopeTest do
   # middleware, or an exempt path), not a stub.
   defp call(ctx, :anonymous, method, params), do: plug_call(ctx, nil, method, params)
 
-  defp call(ctx, user, method, params) do
-    conn = plug_call(ctx, user, method, params)
-    refute conn.halted, "auth middleware halted for #{user}"
-    conn
-  end
+  defp call(ctx, user, method, params), do: plug_call(ctx, user, method, params)
 
   defp plug_call(ctx, user, method, params) do
     body =
@@ -226,6 +229,10 @@ defmodule AshA2AV1OwnerScopeTest do
         )
       )
       |> maybe_auth(ctx, user)
+
+    if is_binary(user) do
+      refute conn.halted, "auth middleware halted for #{user}"
+    end
 
     TransportPlug.call(conn, ctx.plug)
   end
@@ -394,6 +401,7 @@ defmodule AshA2AV1OwnerScopeTest do
           agent: ctx.agent,
           base_url: "http://x/a2a",
           transport: ctx.transport,
+          authorize_task: :allow_all,
           push_notifications: true,
           heartbeat_ms: 25,
           max_idle_ms: 300
@@ -846,7 +854,12 @@ defmodule AshA2AV1OwnerScopeTest do
       assert %{
                "error" => %{
                  "code" => -32_000,
-                 "data" => %{"code" => "stream_start_failed", "ref" => ref}
+                 "data" => [
+                   %{
+                     "reason" => "UNAVAILABLE",
+                     "metadata" => %{"detail" => "agent_unavailable ref=" <> ref}
+                   }
+                 ]
                }
              } = Jason.decode!(body)
 

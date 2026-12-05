@@ -76,7 +76,8 @@ defmodule AshA2A.V1BidiTest do
 
     http =
       EphemeralHttp.start!(
-        {AshA2A.Bidi.Plug, agent: agent, base_url: "http://x/a2a", transport: transport}
+        {AshA2A.Bidi.Plug,
+         agent: agent, base_url: "http://x/a2a", transport: transport, allow_anonymous: true}
       )
 
     %{url: http.base_url, agent: agent, transport: transport}

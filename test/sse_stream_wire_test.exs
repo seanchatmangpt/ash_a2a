@@ -39,7 +39,12 @@ defmodule AshA2A.SseStreamWireTest do
 
     http =
       EphemeralHttp.start!(
-        {AshA2A.A2ATransport.Plug, agent: agent, base_url: "http://x/a2a", transport: transport}
+        {AshA2A.A2ATransport.Plug,
+         agent: agent,
+         base_url: "http://x/a2a",
+         transport: transport,
+         authorize_task: :allow_all,
+         allow_anonymous: true}
       )
 
     http.base_url

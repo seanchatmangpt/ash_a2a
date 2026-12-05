@@ -36,11 +36,29 @@ defmodule AshA2A.V1CodecFidelityTest do
     AshA2A.Protocol.Plug.init(
       agent: name,
       base_url: "http://localhost:4000/a2a",
+      authorize_task: :allow_all,
       agent_card_opts: card_opts
     )
   end
 
-  defp rpc(plug_opts, method, params) do
+  @auth_schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+  @token "valid-token-codec-fidelity"
+
+  # Real verify callback: accepts exactly @token, rejects everything else.
+  defp verify_callback("bearer_auth", @token, _conn), do: {:ok, %{sub: "user-codec-fidelity"}}
+  defp verify_callback(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  # Explicit authentication through the real `AshA2A.Protocol.Plug.Auth`.
+  defp authenticate(conn) do
+    auth_opts =
+      AshA2A.Protocol.Plug.Auth.init(schemes: @auth_schemes, verify: &verify_callback/3)
+
+    conn
+    |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
+    |> AshA2A.Protocol.Plug.Auth.call(auth_opts)
+  end
+
+  defp rpc_conn(method, params) do
     body =
       Jason.encode!(%{
         "jsonrpc" => "2.0",
@@ -52,7 +70,26 @@ defmodule AshA2A.V1CodecFidelityTest do
     :post
     |> Plug.Test.conn("/", body)
     |> Plug.Conn.put_req_header("content-type", "application/json")
+  end
+
+  defp rpc(plug_opts, method, params) do
+    method
+    |> rpc_conn(params)
+    |> authenticate()
     |> AshA2A.Protocol.Plug.call(plug_opts)
+  end
+
+  test "falsifier: an anonymous JSON-RPC call is refused 401 before dispatch" do
+    opts = start_plug!(AshA2A.Test.PlugFixture.GreeterAgent)
+    strict = %{opts | allow_anonymous: false}
+
+    conn =
+      "message/send"
+      |> rpc_conn(%{"message" => wire_message()})
+      |> AshA2A.Protocol.Plug.call(strict)
+
+    assert conn.halted
+    assert conn.status == 401
   end
 
   defp rpc_body(plug_opts, method, params),
@@ -378,6 +415,7 @@ defmodule AshA2A.V1CodecFidelityTest do
     :post
     |> Plug.Test.conn(conn.request_path, body)
     |> Plug.Conn.put_req_header("content-type", "application/json")
+    |> authenticate()
     |> AshA2A.Protocol.Plug.call(plug_opts)
   end
 end

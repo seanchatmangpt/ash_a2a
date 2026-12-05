@@ -204,7 +204,7 @@ defmodule AshA2A.Protocol.Plug.SecurityValidatorsTest do
     end
 
     test "empty key set refuses everything (fail-closed)" do
-      assert {:error, %{code: :invalid_api_key}} =
+      assert {:error, %{code: :unconfigured_scheme}} =
                SecurityValidators.validate_api_key("anything", keys: [])
     end
   end

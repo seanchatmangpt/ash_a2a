@@ -60,7 +60,17 @@ defmodule AshA2A.PushProtocolVersion.GrpcHandler do
   alias AshA2A.Protocol.JSONRPC.Error
 
   @impl true
-  def handle_send(message, _params, %{agent: agent}), do: AshA2A.Protocol.call(agent, message)
+  def handle_send(message, _params, %{agent: agent} = ctx) do
+    # Bind the verified gRPC caller as the task owner (same path the real
+    # transport uses) so the owner-scoped push-config calls find the task.
+    metadata =
+      case Map.get(ctx, :auth) do
+        %{} = auth -> %{"a2a.auth" => auth}
+        _ -> %{}
+      end
+
+    AshA2A.Protocol.call(agent, message, metadata: metadata)
+  end
 
   @impl true
   def handle_get(id, _params, %{agent: agent}) do
@@ -175,8 +185,13 @@ defmodule AshA2A.PushProtocolVersionBindingsTest do
 
   @server AshA2A.Transport.GRPC.Server
   @hook "http://127.0.0.1:9/hook"
-  @v10 [metadata: %{"a2a-version" => "1.0"}]
-  @v11 [metadata: %{"a2a-version" => "1.1"}]
+  @token "y5-valid-token"
+  @v10 [metadata: %{"a2a-version" => "1.0", "authorization" => "Bearer " <> @token}]
+  @v11 [metadata: %{"a2a-version" => "1.1", "authorization" => "Bearer " <> @token}]
+
+  # Real verify callback for `AshA2A.Protocol.Plug.Auth`: accepts exactly @token.
+  def verify("bearer_auth", @token, _conn), do: {:ok, %{id: "y5-user"}}
+  def verify(_scheme, _credential, _conn), do: {:error, "invalid token"}
 
   setup do
     {_sup, _registry} =
@@ -203,6 +218,14 @@ defmodule AshA2A.PushProtocolVersionBindingsTest do
          port: 0,
          handler: GrpcHandler,
          ctx: %{agent: GrpcAgent, opts: %{}, transport: transport, principal: :anonymous},
+         auth:
+           {AshA2A.Transport.GRPC.Auth,
+            AshA2A.Protocol.Plug.Auth.init(
+              schemes: %{
+                "bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}
+              },
+              verify: &__MODULE__.verify/3
+            )},
          name: Module.concat(__MODULE__, GrpcSup)}
       )
 
@@ -266,6 +289,7 @@ defmodule AshA2A.PushProtocolVersionBindingsTest do
       if body, do: Plug.Conn.put_req_header(conn, "content-type", "application/json"), else: conn
 
     conn = Enum.reduce(headers, conn, fn {k, v}, c -> Plug.Conn.put_req_header(c, k, v) end)
+    conn = AshA2A.Protocol.Plug.Auth.put_identity(conn, %{identity: "alice"})
     HTTPJSON.call(conn, opts)
   end
 

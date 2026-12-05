@@ -19,6 +19,53 @@ defmodule AshA2A.A2ATransport.ResubscribeTest.SlowStreamAgent do
   end
 end
 
+defmodule AshA2A.A2ATransport.ResubscribeTest.AuthedTransportPlug do
+  @moduledoc """
+  Real explicit-authentication front for `AshA2A.A2ATransport.Plug`: the real
+  `AshA2A.Protocol.Plug.Auth` verifies a Bearer credential (real verify
+  callback) and only then hands the conn to the real transport plug.
+  Anonymous callers are refused 401 by `Auth`.
+  """
+
+  @behaviour Plug
+
+  @token "valid-token-resubscribe"
+  @schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+
+  @doc "The one credential the verify callback accepts."
+  def token, do: @token
+
+  @doc "The identity the verify callback yields for the credential."
+  def identity, do: %{sub: "user-resubscribe"}
+
+  @doc "The verified auth exactly as `Auth` stores it on the conn / task metadata."
+  def verified_auth, do: %{scheme: "bearer_auth", identity: identity()}
+
+  @doc false
+  def verify("bearer_auth", @token, _conn), do: {:ok, identity()}
+  def verify(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  @impl Plug
+  def init(opts) do
+    %{
+      auth:
+        AshA2A.Protocol.Plug.Auth.init(
+          schemes: @schemes,
+          verify: &__MODULE__.verify/3,
+          error_format: :jsonrpc
+        ),
+      transport: AshA2A.A2ATransport.Plug.init(opts)
+    }
+  end
+
+  @impl Plug
+  def call(conn, %{auth: auth, transport: transport}) do
+    conn = AshA2A.Protocol.Plug.Auth.call(conn, auth)
+
+    if conn.halted, do: conn, else: AshA2A.A2ATransport.Plug.call(conn, transport)
+  end
+end
+
 defmodule AshA2A.A2ATransport.ResubscribeTest do
   @moduledoc """
   `tasks/resubscribe` and multi-subscriber `message/stream` over a real
@@ -29,6 +76,7 @@ defmodule AshA2A.A2ATransport.ResubscribeTest do
   """
   use ExUnit.Case, async: true
 
+  alias AshA2A.A2ATransport.ResubscribeTest.AuthedTransportPlug
   alias AshA2A.A2ATransport.ResubscribeTest.SlowStreamAgent
   alias AshA2A.Test.EphemeralHttp
 
@@ -41,11 +89,14 @@ defmodule AshA2A.A2ATransport.ResubscribeTest do
 
     http =
       EphemeralHttp.start!(
-        {AshA2A.A2ATransport.Plug, agent: agent, base_url: "http://x/a2a", transport: transport}
+        {AuthedTransportPlug,
+         agent: agent, base_url: "http://x/a2a", transport: transport, authorize_task: :allow_all}
       )
 
     %{url: http.base_url, agent: agent, transport: transport}
   end
+
+  defp auth_headers, do: [{"authorization", "Bearer " <> AuthedTransportPlug.token()}]
 
   defp envelope(method, params),
     do: %{
@@ -68,6 +119,7 @@ defmodule AshA2A.A2ATransport.ResubscribeTest do
     spawn(fn ->
       Req.post!(url,
         json: envelope("message/stream", %{"message" => message()}),
+        headers: auth_headers(),
         retry: false,
         receive_timeout: 10_000,
         into: fn {:data, data}, acc ->
@@ -115,7 +167,7 @@ defmodule AshA2A.A2ATransport.ResubscribeTest do
   defp resubscribe(url, task_id, headers \\ []) do
     Req.post!(url,
       json: envelope("tasks/resubscribe", %{"id" => task_id}),
-      headers: headers,
+      headers: auth_headers() ++ headers,
       retry: false,
       receive_timeout: 10_000
     )
@@ -225,7 +277,14 @@ defmodule AshA2A.A2ATransport.ResubscribeTest do
     # Spec §3.1.6 STREAM-SUB-003 MUST: SubscribeToTask on a terminal task
     # returns UnsupportedOperationError. With no retained log there is
     # nothing to replay, so the refusal is the whole answer.
-    {:ok, task, enum} = AshA2A.Protocol.stream(agent, AshA2A.Protocol.Message.new_user("direct"))
+    # The task is created in-process under the same verified principal the
+    # wire caller authenticates as, so the resubscribe reaches the ownership
+    # check as the owner (not as a foreign caller, which would be -32001).
+    {:ok, task, enum} =
+      AshA2A.Protocol.stream(agent, AshA2A.Protocol.Message.new_user("direct"),
+        metadata: %{"a2a.auth" => AuthedTransportPlug.verified_auth()}
+      )
+
     Enum.to_list(enum)
 
     resp = resubscribe(url, task.id)
@@ -236,6 +295,19 @@ defmodule AshA2A.A2ATransport.ResubscribeTest do
                "data" => [%{"domain" => "a2a-protocol.org", "reason" => "UNSUPPORTED_OPERATION"}]
              }
            } = resp.body
+  end
+
+  test "falsifier: an anonymous resubscribe is refused 401 before the transport is reached", %{
+    url: url
+  } do
+    resp =
+      Req.post!(url,
+        json: envelope("tasks/resubscribe", %{"id" => "no-such-task"}),
+        retry: false
+      )
+
+    assert resp.status == 401
+    assert %{"error" => %{"code" => -32_600}} = resp.body
   end
 
   test "an unknown task id is -32001 with a TASK_NOT_FOUND ErrorInfo", %{url: url} do
@@ -257,7 +329,11 @@ defmodule AshA2A.A2ATransport.ResubscribeTest do
 
   test "the v0.3 SubscribeToTask alias routes to resubscribe", %{url: url} do
     resp =
-      Req.post!(url, json: envelope("SubscribeToTask", %{"id" => "no-such-task"}), retry: false)
+      Req.post!(url,
+        json: envelope("SubscribeToTask", %{"id" => "no-such-task"}),
+        headers: auth_headers(),
+        retry: false
+      )
 
     assert %{
              "error" => %{
@@ -271,13 +347,19 @@ defmodule AshA2A.A2ATransport.ResubscribeTest do
     agent: agent
   } do
     opts =
-      AshA2A.A2ATransport.Plug.init(agent: agent, base_url: "http://x", transport: :not_started)
+      AuthedTransportPlug.init(
+        agent: agent,
+        base_url: "http://x",
+        transport: :not_started,
+        authorize_task: :allow_all
+      )
 
     conn =
       :post
       |> Plug.Test.conn("/", Jason.encode!(envelope("tasks/resubscribe", %{"id" => "t"})))
       |> Plug.Conn.put_req_header("content-type", "application/json")
-      |> AshA2A.A2ATransport.Plug.call(opts)
+      |> Plug.Conn.put_req_header("authorization", "Bearer " <> AuthedTransportPlug.token())
+      |> AuthedTransportPlug.call(opts)
 
     assert %{
              "error" => %{

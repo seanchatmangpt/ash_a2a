@@ -131,6 +131,20 @@ defmodule AshA2A.Transport.GRPCAuthTest do
       on_exit(fn -> Application.delete_env(:ash_a2a, @endpoint) end)
     end
 
+    # `allow_anonymous` is false suite-wide (config/test.exs): the
+    # "unconfigured seam" case must opt in explicitly in the endpoint env.
+    if context[:auth_config] == :none do
+      prior = Application.fetch_env(:ash_a2a, @endpoint)
+      Application.put_env(:ash_a2a, @endpoint, allow_anonymous: true)
+
+      on_exit(fn ->
+        case prior do
+          {:ok, v} -> Application.put_env(:ash_a2a, @endpoint, v)
+          :error -> Application.delete_env(:ash_a2a, @endpoint)
+        end
+      end)
+    end
+
     {:ok, _client_sup} =
       DynamicSupervisor.start_link(
         strategy: :one_for_one,

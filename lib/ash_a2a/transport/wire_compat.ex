@@ -119,13 +119,21 @@ defmodule AshA2A.Transport.WireCompat do
     |> List.to_tuple()
   end
 
-  defp mirrored_name(<<"Elixir.A2A." <> rest::binary>>),
-    do: String.to_atom(@protocol_prefix <> rest)
+  defp mirrored_name(<<"Elixir.A2A." <> rest::binary>> = name),
+    do: existing_atom(@protocol_prefix <> rest, name)
 
-  defp mirrored_name(<<"Elixir.AshA2A.Protocol." <> rest::binary>>),
-    do: String.to_atom(@wire_prefix <> rest)
+  defp mirrored_name(<<"Elixir.AshA2A.Protocol." <> rest::binary>> = name),
+    do: existing_atom(@wire_prefix <> rest, name)
 
   defp mirrored_name(name), do: name
+
+  # Never mints atoms: a mirror that is not already loaded cannot be a struct
+  # module, so the original name is returned unchanged.
+  defp existing_atom(candidate, original) do
+    String.to_existing_atom(candidate)
+  rescue
+    ArgumentError -> original
+  end
 
   defp struct_available?(name) when is_atom(name) do
     Code.ensure_loaded?(name) and function_exported?(name, :__struct__, 0)

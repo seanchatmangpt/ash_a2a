@@ -105,6 +105,47 @@ defmodule AshA2A.V1ElicitationTest.ElicitAgent do
   end
 end
 
+defmodule AshA2A.V1ElicitationTest.AuthedHTTPJSON do
+  @moduledoc """
+  Real explicit-authentication front for the HTTP+JSON binding: the real
+  `AshA2A.Protocol.Plug.Auth` verifies a Bearer credential (real verify
+  callback) and only then hands the conn to the real
+  `AshA2A.Transport.HTTPJSON`. Anonymous callers are refused 401 by `Auth`.
+  """
+
+  @behaviour Plug
+
+  @token "valid-token-v1-elicitation"
+  @schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+
+  @doc "The one credential the verify callback accepts."
+  def token, do: @token
+
+  @doc false
+  def verify("bearer_auth", @token, _conn), do: {:ok, %{sub: "user-v1-elicitation"}}
+  def verify(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  @impl Plug
+  def init(opts) do
+    %{
+      auth:
+        AshA2A.Protocol.Plug.Auth.init(
+          schemes: @schemes,
+          verify: &__MODULE__.verify/3,
+          error_format: :http_json
+        ),
+      http_json: AshA2A.Transport.HTTPJSON.init(opts)
+    }
+  end
+
+  @impl Plug
+  def call(conn, %{auth: auth, http_json: http_json}) do
+    conn = AshA2A.Protocol.Plug.Auth.call(conn, auth)
+
+    if conn.halted, do: conn, else: AshA2A.Transport.HTTPJSON.call(conn, http_json)
+  end
+end
+
 defmodule AshA2A.V1ElicitationTest do
   @moduledoc """
   Court for the formal elicitation contract (ZACH lane ZD5): real agent, real
@@ -123,20 +164,34 @@ defmodule AshA2A.V1ElicitationTest do
 
   alias AshA2A.Test.{AgentSupervisorCase, EphemeralHttp}
 
+  alias AshA2A.V1ElicitationTest.AuthedHTTPJSON
+
   @agent AshA2A.V1ElicitationTest.ElicitAgent
 
   setup do
     {_sup, _registry} = AgentSupervisorCase.start_supervised_agents!(__MODULE__, [@agent])
 
-    plug_opts =
-      AshA2A.Transport.HTTPJSON.init(
-        agent: @agent,
-        base_url: "http://127.0.0.1/fixture"
-      )
-
-    server = EphemeralHttp.start!({AshA2A.Transport.HTTPJSON, plug_opts})
+    server =
+      EphemeralHttp.start!({AuthedHTTPJSON, agent: @agent, base_url: "http://127.0.0.1/fixture"})
 
     %{server: server}
+  end
+
+  test "falsifier: a request without a Bearer credential is refused 401 and parks no task", %{
+    server: server
+  } do
+    {:ok, %Req.Response{status: 401}} =
+      Req.post(
+        url: server.base_url <> "/message:send",
+        json: %{"message" => user_message(%{}, %{"skill" => "create"})}
+      )
+
+    {:ok, %Req.Response{status: 401}} =
+      Req.post(
+        url: server.base_url <> "/message:send",
+        json: %{"message" => user_message(%{}, %{"skill" => "create"})},
+        headers: [{"authorization", "Bearer wrong-token"}]
+      )
   end
 
   test "elicit -> wrong shape refused with the schema error, task stays parked -> correct shape resumes to COMPLETED",
@@ -188,7 +243,7 @@ defmodule AshA2A.V1ElicitationTest do
 
     # The task is still parked, not consumed: tasks/get says INPUT_REQUIRED.
     {:ok, %Req.Response{status: 200, body: fetched}} =
-      Req.get(url: task_url(server, parked["id"]))
+      get_task(server, parked["id"])
 
     assert fetched["status"]["state"] == "TASK_STATE_INPUT_REQUIRED"
 
@@ -214,7 +269,7 @@ defmodule AshA2A.V1ElicitationTest do
 
     # The resumed task is the persisted task, not a same-shaped new one.
     {:ok, %Req.Response{status: 200, body: fetched}} =
-      Req.get(url: task_url(server, parked["id"]))
+      get_task(server, parked["id"])
 
     assert fetched["status"]["state"] == "TASK_STATE_COMPLETED"
   end
@@ -303,7 +358,7 @@ defmodule AshA2A.V1ElicitationTest do
     # tasks/get still reports the terminal state -- the lifecycle never went
     # backwards.
     {:ok, %Req.Response{status: 200, body: fetched}} =
-      Req.get(url: task_url(server, parked["id"]))
+      get_task(server, parked["id"])
 
     assert fetched["status"]["state"] == "TASK_STATE_FAILED"
   end
@@ -469,11 +524,20 @@ defmodule AshA2A.V1ElicitationTest do
   # -- wire helpers -----------------------------------------------------------
 
   defp post_message(server, message_map) do
-    case Req.post(url: server.base_url <> "/message:send", json: %{"message" => message_map}) do
+    case Req.post(
+           url: server.base_url <> "/message:send",
+           json: %{"message" => message_map},
+           headers: auth_headers()
+         ) do
       {:ok, response} -> {:ok, response}
       {:error, reason} -> flunk("HTTP POST failed: #{inspect(reason)}")
     end
   end
+
+  defp get_task(server, task_id),
+    do: Req.get(url: task_url(server, task_id), headers: auth_headers())
+
+  defp auth_headers, do: [{"authorization", "Bearer " <> AuthedHTTPJSON.token()}]
 
   defp user_message(data, metadata, task_id \\ nil) do
     base = %{

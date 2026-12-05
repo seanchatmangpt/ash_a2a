@@ -48,7 +48,11 @@ defmodule AshA2A.WoCheckinSimWorkerTest do
 
     server =
       EphemeralHttp.start!(
-        {AshA2A.Protocol.Plug, agent: name, base_url: "http://127.0.0.1:4000/a2a"}
+        {AshA2A.Protocol.Plug,
+         agent: name,
+         base_url: "http://127.0.0.1:4000/a2a",
+         authorize_task: :allow_all,
+         allow_anonymous: true}
       )
 
     %{server: server, agent_pid: pid}

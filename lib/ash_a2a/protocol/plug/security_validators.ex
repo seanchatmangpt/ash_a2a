@@ -43,6 +43,17 @@ if Code.ensure_loaded?(Plug) do
     `:oauth2`, `:oidc`) to select the validator. A scheme name with no config
     entry is refused fail-closed with
     `{:error, %{code: :unconfigured_scheme}}`.
+
+    ## Egress policy
+
+    The OIDC discovery URL, the document-derived `jwks_uri`, configured JWKS
+    URIs and the introspection URL are admitted by
+    `AshA2A.Protocol.FetchPolicy` (https required; private, loopback,
+    link-local and metadata ranges refused) before fetching, and redirects are
+    never followed (so `Authorization` cannot follow one). Refusals surface as
+    the call's usual error code (`:discovery_error`, `:jwks_error`,
+    `:introspection_error`). Opt out with `config :ash_a2a, :fetch_policy,
+    security_validators: [require_https: false, block_private_ips: false]`.
     """
 
     @jwks_cache_table :a2a_jwks_cache
@@ -74,18 +85,27 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
-    # Scopes declared in the card's security requirement (set by
-    # `Auth` as `conn.assigns[:a2a_required_scopes]`) apply when the config
-    # carries no explicit `:required_scopes`.
+    # Scopes declared in the card's security requirement (set by `Auth` in
+    # `conn.private[:a2a][:required_scopes]`, with a fallback to the legacy
+    # `conn.assigns[:a2a_required_scopes]`) apply when the config carries no
+    # explicit `:required_scopes`.
+    defp with_declared_scopes(config, %{private: %{a2a: %{required_scopes: [_ | _] = scopes}}}) do
+      put_default_required_scopes(config, scopes)
+    end
+
     defp with_declared_scopes(config, %{assigns: %{a2a_required_scopes: [_ | _] = scopes}}) do
+      put_default_required_scopes(config, scopes)
+    end
+
+    defp with_declared_scopes(config, _conn), do: config
+
+    defp put_default_required_scopes(config, scopes) do
       if Keyword.has_key?(config, :required_scopes) do
         config
       else
         Keyword.put(config, :required_scopes, scopes)
       end
     end
-
-    defp with_declared_scopes(config, _conn), do: config
 
     @doc """
     Validates `credential` against `config` for the given scheme kind
@@ -95,7 +115,7 @@ if Code.ensure_loaded?(Plug) do
     def validate(kind, credential, config) when kind in [:bearer, :key, :oauth2, :oidc, :mtls] do
       dispatch_validate(kind, credential, config)
     rescue
-      e -> {:error, %{code: :validator_crashed, detail: Exception.message(e)}}
+      e -> {:error, %{code: :validator_crashed, detail: redact(e, "validator crashed")}}
     end
 
     defp dispatch_validate(:bearer, credential, config), do: validate_bearer(credential, config)
@@ -184,12 +204,21 @@ if Code.ensure_loaded?(Plug) do
     """
     @spec validate_api_key(term(), keyword()) :: {:ok, map()} | {:error, map()}
     def validate_api_key(credential, config) when is_binary(credential) do
-      allowed = Keyword.get(config, :keys, [])
+      case Keyword.get(config, :keys, []) do
+        [] ->
+          {:error, %{code: :unconfigured_scheme, detail: "api key allowlist empty"}}
 
-      if constant_time_member?(allowed, credential) do
-        {:ok, %{scheme_kind: :key, authenticated: true}}
-      else
-        {:error, %{code: :invalid_api_key, detail: "api key rejected"}}
+        allowed when is_list(allowed) ->
+          # Empty / non-binary entries are never valid keys: drop them so an
+          # empty credential can never match an empty configured entry.
+          valid = Enum.filter(allowed, &(is_binary(&1) and &1 != ""))
+
+          if credential != "" and constant_time_member?(valid, credential) do
+            digest = api_key_identity(credential)
+            {:ok, %{scheme_kind: :key, authenticated: true, id: digest, sub: digest}}
+          else
+            {:error, %{code: :invalid_api_key, detail: "api key rejected"}}
+          end
       end
     end
 
@@ -197,14 +226,108 @@ if Code.ensure_loaded?(Plug) do
       {:error, %{code: :invalid_api_key, detail: "credential must be a binary"}}
     end
 
+    # Opaque per-key owner identity: truncated keyed HMAC of the presented key.
+    # The secret is `config :ash_a2a, :api_key_identity_secret` (>= 16 bytes,
+    # stable across restarts) or a per-VM random secret. The raw key is never
+    # included.
+    defp api_key_identity(credential) do
+      mac = :crypto.mac(:hmac, :sha256, api_key_identity_secret(), credential)
+      Base.encode16(binary_part(mac, 0, 16), case: :lower)
+    end
+
+    defp api_key_identity_secret do
+      case Application.get_env(:ash_a2a, :api_key_identity_secret) do
+        secret when is_binary(secret) and byte_size(secret) >= 16 ->
+          secret
+
+        other ->
+          warn_short_identity_secret(other)
+
+          case Application.get_env(:ash_a2a, :standing_ledger_key) do
+            ledger when is_binary(ledger) and byte_size(ledger) >= 16 ->
+              :crypto.mac(:hmac, :sha256, ledger, "ash_a2a/api_key_identity/v1")
+
+            _ ->
+              vm_random_identity_secret()
+          end
+      end
+    end
+
+    # A configured-but-unusable secret (binary < 16 bytes, or wrong type) is
+    # logged once per VM, naming the config key only, never the value.
+    defp warn_short_identity_secret(nil), do: :ok
+
+    defp warn_short_identity_secret(_configured) do
+      flag = {__MODULE__, :short_identity_secret_warned}
+
+      if :persistent_term.get(flag, false) do
+        :ok
+      else
+        :persistent_term.put(flag, true)
+        require Logger
+
+        Logger.warning(
+          "ash_a2a: config :ash_a2a, :api_key_identity_secret is set but is not a " <>
+            "binary of at least 16 bytes; ignoring it and falling back to a derived or " <>
+            "per-VM random secret"
+        )
+      end
+    end
+
+    # Last resort: per-VM random secret, generated under a global lock with a
+    # re-check inside so concurrent first callers converge on one secret.
+    defp vm_random_identity_secret do
+      key = {__MODULE__, :api_key_identity_secret}
+
+      case :persistent_term.get(key, nil) do
+        nil ->
+          result =
+            :global.trans(
+              {:ash_a2a_api_key_secret, self()},
+              fn ->
+                case :persistent_term.get(key, nil) do
+                  nil ->
+                    require Logger
+
+                    Logger.warning(
+                      "ash_a2a: no :api_key_identity_secret (or :standing_ledger_key) " <>
+                        "configured; API-key identities are not stable across restarts or nodes"
+                    )
+
+                    secret = :crypto.strong_rand_bytes(32)
+                    :persistent_term.put(key, secret)
+                    secret
+
+                  secret ->
+                    secret
+                end
+              end,
+              [node()]
+            )
+
+          case result do
+            secret when is_binary(secret) -> secret
+            _ -> :persistent_term.get(key, nil) || vm_random_identity_secret()
+          end
+
+        secret ->
+          secret
+      end
+    end
+
     defp constant_time_member?(allowed, credential) do
-      # Compare against every configured key in constant time per comparison;
-      # membership is decided on keyed HMAC digests of the credential and each
-      # configured key, so raw values are never compared directly.
+      # Compare against every configured key in constant time without
+      # short-circuiting; membership is decided on keyed HMAC digests of the
+      # credential and each configured key, so raw values are never compared
+      # directly and key position is not leaked via timing.
       expected = :crypto.mac(:hmac, :sha256, <<0>>, credential)
 
-      Enum.any?(allowed, fn key ->
-        :crypto.hash_equals(expected, :crypto.mac(:hmac, :sha256, <<0>>, key))
+      Enum.reduce(allowed, false, fn key, matched ->
+        eq =
+          is_binary(key) and
+            :crypto.hash_equals(expected, :crypto.mac(:hmac, :sha256, <<0>>, key))
+
+        matched or eq
       end)
     end
 
@@ -282,7 +405,33 @@ if Code.ensure_loaded?(Plug) do
 
       body = URI.encode_query(%{"token" => token, "token_type_hint" => "access_token"})
 
-      case Req.post(url, headers: headers, body: body, retry: false) do
+      with {:ok, pin} <- admit_fetch(url, :introspection_error) do
+        post_introspection(url, pin, headers, body, config)
+      end
+    end
+
+    # Egress caps: JWKS / discovery / introspection bodies are limited to
+    # 1 MB; the connect target is the admitted IP (FetchPolicy.fetch/5).
+    @max_fetch_bytes 1_048_576
+
+    defp admit_fetch(url, code) do
+      case AshA2A.Protocol.FetchPolicy.admit_pinned(url, :security_validators) do
+        {:ok, pin} -> {:ok, pin}
+        err -> {:error, AshA2A.Protocol.FetchPolicy.error_map(err, code)}
+      end
+    end
+
+    defp too_large(code, max),
+      do: {:error, %{code: code, detail: "response body exceeds #{max} bytes"}}
+
+    defp post_introspection(url, pin, headers, body, config) do
+      case AshA2A.Protocol.FetchPolicy.fetch(:post, url, pin, @max_fetch_bytes,
+             headers: headers,
+             body: body
+           ) do
+        {:error, {:refused_fetch_too_large, max}} ->
+          too_large(:introspection_error, max)
+
         {:ok, %Req.Response{status: 200, body: result}} ->
           introspection_verdict(result, config)
 
@@ -291,24 +440,33 @@ if Code.ensure_loaded?(Plug) do
            %{code: :introspection_error, detail: "introspection endpoint returned #{status}"}}
 
         {:error, err} ->
-          {:error, %{code: :introspection_error, detail: Exception.message(err)}}
+          {:error, %{code: :introspection_error, detail: redact(err, "introspection failed")}}
       end
     end
 
-    defp introspection_verdict(result, config) do
+    @doc false
+    def introspection_verdict(result, _config) when not is_map(result) do
+      {:error,
+       %{code: :introspection_error, detail: "introspection endpoint returned a non-object body"}}
+    end
+
+    def introspection_verdict(result, config) do
       if result["active"] == true do
         claims = %{
           "iss" => result["iss"],
           "aud" => result["aud"],
           "exp" => result["exp"],
+          "nbf" => result["nbf"],
           "scope" => result["scope"] || result["scp"],
           "sub" => result["sub"]
         }
 
-        with :ok <- check_introspection_expiry(claims, config) do
-          with :ok <- check_scopes(claims, config) do
-            {:ok, Map.put(claims, :scheme_kind, :oauth2)}
-          end
+        with :ok <- check_introspection_expiry(claims, config),
+             :ok <- check_not_before(claims, config),
+             :ok <- check_issuer(claims, config),
+             :ok <- check_audience(claims, config),
+             :ok <- check_scopes(claims, config) do
+          {:ok, Map.put(claims, :scheme_kind, :oauth2)}
         end
       else
         {:error, %{code: :token_inactive, detail: "token not active per introspection"}}
@@ -321,9 +479,17 @@ if Code.ensure_loaded?(Plug) do
       now = now_seconds()
 
       cond do
-        is_nil(exp) -> :ok
-        is_number(exp) and exp + skew >= now -> :ok
-        true -> {:error, %{code: :token_expired, detail: "introspected token expired"}}
+        is_nil(exp) and Keyword.get(config, :require_exp, true) ->
+          {:error, %{code: :missing_claim, detail: ["exp"]}}
+
+        is_nil(exp) ->
+          :ok
+
+        is_number(exp) and exp + skew >= now ->
+          :ok
+
+        true ->
+          {:error, %{code: :token_expired, detail: "introspected token expired"}}
       end
     end
 
@@ -352,20 +518,32 @@ if Code.ensure_loaded?(Plug) do
       {:error, %{code: :invalid_token, detail: "token must be a binary"}}
     end
 
+    # Binds the discovery document's `issuer` to the token when no explicit
+    # `:issuer` is configured (explicit config always wins).
+    defp put_discovery(config, jwks_uri, issuer) do
+      config = Keyword.put(config, :jwks_uri, jwks_uri)
+
+      if is_binary(issuer) and not Keyword.has_key?(config, :issuer) do
+        Keyword.put(config, :issuer, issuer)
+      else
+        config
+      end
+    end
+
     defp resolve_oidc_config(config) do
       case {Keyword.get(config, :jwks), Keyword.get(config, :jwks_uri),
             Keyword.get(config, :discovery)} do
         {nil, nil, discovery} when is_binary(discovery) ->
-          with {:ok, jwks_uri} <- fetch_jwks_uri(discovery) do
-            {:ok, Keyword.put(config, :jwks_uri, jwks_uri)}
+          with {:ok, jwks_uri, issuer} <- fetch_jwks_uri(discovery) do
+            {:ok, put_discovery(config, jwks_uri, issuer)}
           end
 
         {nil, nil, nil} ->
           # RFC 8414 discovery via the scheme's `:oauth2_metadata_url`.
           case Keyword.get(config, :oauth2_metadata_url) do
             url when is_binary(url) ->
-              with {:ok, jwks_uri} <- fetch_jwks_uri(url) do
-                {:ok, Keyword.put(config, :jwks_uri, jwks_uri)}
+              with {:ok, jwks_uri, issuer} <- fetch_jwks_uri(url) do
+                {:ok, put_discovery(config, jwks_uri, issuer)}
               end
 
             _ ->
@@ -579,16 +757,40 @@ if Code.ensure_loaded?(Plug) do
 
     # -- JWKS fetch + cache ----------------------------------------------------------
 
+    defp discovery_issuer(%{"issuer" => iss}) when is_binary(iss) and iss != "", do: iss
+    defp discovery_issuer(_doc), do: nil
+
+    # Logs the real error at debug and returns a fixed, caller-safe reason.
+    defp redact(err, reason) do
+      require Logger
+
+      Logger.debug(fn ->
+        "SecurityValidators #{reason}: " <>
+          if(is_exception(err), do: Exception.message(err), else: inspect(err))
+      end)
+
+      reason
+    end
+
     defp fetch_jwks_uri(discovery_url) do
-      case Req.get(discovery_url, retry: false) do
-        {:ok, %Req.Response{status: 200, body: %{"jwks_uri" => jwks_uri}}} ->
-          {:ok, jwks_uri}
+      with {:ok, pin} <- admit_fetch(discovery_url, :discovery_error) do
+        do_fetch_jwks_uri(discovery_url, pin)
+      end
+    end
+
+    defp do_fetch_jwks_uri(discovery_url, pin) do
+      case AshA2A.Protocol.FetchPolicy.fetch(:get, discovery_url, pin, @max_fetch_bytes) do
+        {:error, {:refused_fetch_too_large, max}} ->
+          too_large(:discovery_error, max)
+
+        {:ok, %Req.Response{status: 200, body: %{"jwks_uri" => jwks_uri} = doc}} ->
+          {:ok, jwks_uri, discovery_issuer(doc)}
 
         {:ok, %Req.Response{status: status}} ->
           {:error, %{code: :discovery_error, detail: "discovery endpoint returned #{status}"}}
 
         {:error, err} ->
-          {:error, %{code: :discovery_error, detail: Exception.message(err)}}
+          {:error, %{code: :discovery_error, detail: redact(err, "discovery fetch failed")}}
       end
     end
 
@@ -602,39 +804,87 @@ if Code.ensure_loaded?(Plug) do
           if now_seconds() - fetched_at < ttl do
             {:ok, jwks}
           else
-            fetch_jwks_fresh(uri)
+            fetch_jwks_fresh(uri, config)
           end
 
         [] ->
-          fetch_jwks_fresh(uri)
+          fetch_jwks_fresh(uri, config)
       end
     end
 
-    defp fetch_jwks_fresh(uri) do
-      case Req.get(uri, retry: false) do
+    defp fetch_jwks_fresh(uri, config) do
+      with {:ok, pin} <- admit_fetch(uri, :jwks_error) do
+        do_fetch_jwks_fresh(uri, pin, config)
+      end
+    end
+
+    defp do_fetch_jwks_fresh(uri, pin, config) do
+      case AshA2A.Protocol.FetchPolicy.fetch(:get, uri, pin, @max_fetch_bytes) do
+        {:error, {:refused_fetch_too_large, max}} ->
+          too_large(:jwks_error, max)
+
         {:ok, %Req.Response{status: 200, body: jwks}} when is_map(jwks) ->
-          :ets.insert(@jwks_cache_table, {uri, jwks, now_seconds()})
+          cache_jwks(uri, jwks, ttl: Keyword.get(config, :jwks_cache_ttl, 300))
           {:ok, jwks}
 
         {:ok, %Req.Response{status: status}} ->
           {:error, %{code: :jwks_error, detail: "JWKS endpoint returned #{status}"}}
 
         {:error, err} ->
-          {:error, %{code: :jwks_error, detail: Exception.message(err)}}
+          {:error, %{code: :jwks_error, detail: redact(err, "jwks fetch failed")}}
       end
     end
 
+    @jwks_cache_max_default 64
+    @jwks_cache_ttl_default 300
+
+    # Inserts, then bounds the table: expired entries go first, then oldest
+    # (smallest fetched_at) until at most the cap remain. Options: `:ttl`
+    # (seconds, default 300), `:now` (epoch seconds, injectable for tests),
+    # `:max` (default `config :ash_a2a, :jwks_cache_max_entries`, else 64).
+    @doc false
+    def cache_jwks(uri, jwks, opts \\ []) do
+      ensure_cache_table()
+      now = Keyword.get_lazy(opts, :now, &now_seconds/0)
+      ttl = Keyword.get(opts, :ttl, @jwks_cache_ttl_default)
+
+      max =
+        Keyword.get_lazy(opts, :max, fn ->
+          Application.get_env(:ash_a2a, :jwks_cache_max_entries, @jwks_cache_max_default)
+        end)
+
+      :ets.insert(@jwks_cache_table, {uri, jwks, now})
+
+      :ets.select_delete(@jwks_cache_table, [
+        {{:"$1", :_, :"$2"}, [{:andalso, {:"=/=", :"$1", uri}, {:<, :"$2", now - ttl}}], [true]}
+      ])
+
+      over = :ets.info(@jwks_cache_table, :size) - max
+
+      if over > 0 do
+        @jwks_cache_table
+        |> :ets.tab2list()
+        |> Enum.reject(fn {u, _, _} -> u == uri end)
+        |> Enum.sort_by(fn {_, _, at} -> at end)
+        |> Enum.take(over)
+        |> Enum.each(fn {u, _, _} -> :ets.delete(@jwks_cache_table, u) end)
+      end
+
+      :ok
+    end
+
+    # The table is owned by `JwksCacheOwner` (a supervised child when listed in
+    # a supervision tree via its `child_spec/1`; otherwise started once,
+    # unlinked from the request process, so request exit never drops the table).
     defp ensure_cache_table do
-      if :ets.whereis(@jwks_cache_table) not in [nil, :undefined] do
-        :ok
-      else
-        try do
-          :ets.new(@jwks_cache_table, [:named_table, :public, read_concurrency: true])
-          :ok
-        rescue
-          _ -> :ok
+      if :ets.whereis(@jwks_cache_table) in [nil, :undefined] do
+        case AshA2A.Protocol.Plug.SecurityValidators.JwksCacheOwner.ensure_started() do
+          :ok -> :ok
+          {:error, _} -> :ok
         end
       end
+
+      :ok
     end
 
     # -- Claims ------------------------------------------------------------------------
@@ -684,7 +934,11 @@ if Code.ensure_loaded?(Plug) do
 
       case Map.get(payload, "exp") do
         nil ->
-          :ok
+          if Keyword.get(config, :require_exp, true) do
+            {:error, %{code: :missing_claim, detail: ["exp"]}}
+          else
+            :ok
+          end
 
         exp ->
           if is_number(exp) and exp + skew >= now_seconds() do
@@ -775,6 +1029,39 @@ if Code.ensure_loaded?(Plug) do
         insufficient_scope: :refused_bounds,
         invalid_client_cert: :refused_identity
       }
+    end
+  end
+
+  defmodule AshA2A.Protocol.Plug.SecurityValidators.JwksCacheOwner do
+    @moduledoc """
+    Long-lived owner of the `:a2a_jwks_cache` ETS table.
+
+    Add `AshA2A.Protocol.Plug.SecurityValidators.JwksCacheOwner` to a supervision
+    tree to have the table supervised; without that, `ensure_started/0` starts
+    one unlinked instance on first use. Either way the table is never owned by a
+    request process.
+    """
+    use GenServer
+
+    @table :a2a_jwks_cache
+
+    @spec start_link(keyword()) :: GenServer.on_start()
+    def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+
+    @doc "Starts the owner unlinked if it is not already running."
+    @spec ensure_started() :: :ok | {:error, term()}
+    def ensure_started do
+      case GenServer.start(__MODULE__, :ok, name: __MODULE__) do
+        {:ok, _pid} -> :ok
+        {:error, {:already_started, _pid}} -> :ok
+        {:error, reason} -> {:error, reason}
+      end
+    end
+
+    @impl GenServer
+    def init(:ok) do
+      :ets.new(@table, [:named_table, :public, read_concurrency: true])
+      {:ok, :ok}
     end
   end
 end

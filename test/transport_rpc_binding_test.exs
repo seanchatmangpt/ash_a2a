@@ -37,6 +37,7 @@ defmodule AshA2A.TransportRpcBindingTest do
         agent: agent,
         base_url: "http://x/a2a",
         transport: transport,
+        authorize_task: :allow_all,
         push_notifications: true,
         max_body_bytes: 4_096,
         max_idle_ms: 200,
@@ -57,6 +58,7 @@ defmodule AshA2A.TransportRpcBindingTest do
     conn =
       Enum.reduce(headers, conn(:post, "/", body), fn {k, v}, c -> put_req_header(c, k, v) end)
       |> put_req_header("content-type", "application/json")
+      |> AshA2A.Protocol.Plug.Auth.put_identity(%{identity: "alice"})
 
     AshA2A.A2ATransport.Plug.call(conn, plug)
   end
@@ -140,6 +142,7 @@ defmodule AshA2A.TransportRpcBindingTest do
       conn =
         conn(:post, "/", big)
         |> put_req_header("content-type", "application/json")
+        |> AshA2A.Protocol.Plug.Auth.put_identity(%{identity: "alice"})
         |> then(&AshA2A.A2ATransport.Plug.call(&1, plug))
 
       assert %{"error" => %{"code" => -32_600}} = decode(conn)
@@ -271,8 +274,10 @@ defmodule AshA2A.TransportRpcBindingTest do
 
       TaskEvents.publish(transport, task_id, "status-update", final, true)
 
-      deadline = System.monotonic_time(:millisecond) + 5_000
-      assert eventually(deadline, fn -> PushConfigStore.list(store, task_id) == [] end)
+      AshA2A.TestSupport.Eventually.eventually(
+        fn -> PushConfigStore.list(store, task_id) == [] end,
+        message: "terminal final event must sweep the push configs"
+      )
     end
 
     test "an input-required final event does NOT sweep configs (task can resume)", _ctx do
@@ -308,8 +313,11 @@ defmodule AshA2A.TransportRpcBindingTest do
       TaskEvents.publish(transport, task_id, "status-update", paused, true)
 
       # The log sweep is observable (backlog empties); the configs must remain.
-      deadline = System.monotonic_time(:millisecond) + 5_000
-      assert eventually(deadline, fn -> TaskEvents.backlog(transport, task_id) == [] end)
+      AshA2A.TestSupport.Eventually.eventually(
+        fn -> TaskEvents.backlog(transport, task_id) == [] end,
+        message: "the log sweep must empty the backlog"
+      )
+
       assert [%{id: "c"}] = PushConfigStore.list(store, task_id)
     end
   end
@@ -324,21 +332,6 @@ defmodule AshA2A.TransportRpcBindingTest do
 
       assert %{"ref" => _} = data
       refute inspect(data) =~ "max_children"
-    end
-  end
-
-  # Bounded poll on a real observable: deadline-checked, no fixed sleeps.
-  defp eventually(deadline, fun) do
-    cond do
-      fun.() ->
-        true
-
-      System.monotonic_time(:millisecond) > deadline ->
-        false
-
-      true ->
-        :erlang.yield()
-        eventually(deadline, fun)
     end
   end
 end

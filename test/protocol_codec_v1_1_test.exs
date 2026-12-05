@@ -294,6 +294,18 @@ defmodule AshA2A.ProtocolCodecV11Test do
 
       assert {:error, {:unknown_payload, ["futureOp"]}} =
                JSON.decode_stream_request(%{"tenant" => "x", "futureOp" => %{}})
+
+      assert {:error, {:unknown_payload, ["sendMessage", "subscribe"]}} =
+               JSON.decode_stream_request(%{
+                 "sendMessage" => %{"message" => @msg},
+                 "subscribe" => %{"id" => "t"}
+               })
+
+      assert {:error, {:unknown_payload, ["futureOp", "sendMessage"]}} =
+               JSON.decode_stream_request(%{
+                 "sendMessage" => %{"message" => @msg},
+                 "futureOp" => %{}
+               })
     end
   end
 end

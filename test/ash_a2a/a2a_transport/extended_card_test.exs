@@ -22,43 +22,59 @@ defmodule AshA2A.A2ATransport.ExtendedCardTest do
     %{agent: name}
   end
 
-  def add_admin_skill(identity, card) do
+  # The provider receives the verified auth the real `AshA2A.Protocol.Plug.Auth`
+  # stored: `%{scheme: name, identity: <verify callback's identity>}`.
+  def add_admin_skill(%{identity: %{sub: sub}}, card) do
     skill = %{
       "id" => "admin",
       "name" => "Admin",
-      "description" => "for #{identity.sub}",
+      "description" => "for #{sub}",
       "tags" => []
     }
 
     {:ok, Map.update!(card, "skills", &(&1 ++ [skill]))}
   end
 
+  @auth_schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+
+  # Real verify callback: the token "tok-<sub>" authenticates subject <sub>;
+  # anything else is rejected.
+  defp verify_callback("bearer_auth", "tok-" <> sub, _conn) when sub != "",
+    do: {:ok, %{sub: sub}}
+
+  defp verify_callback(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  # Explicit authentication through the real `AshA2A.Protocol.Plug.Auth`.
+  defp authenticate(conn, nil), do: conn
+
+  defp authenticate(conn, %{sub: sub}) do
+    auth_opts =
+      AshA2A.Protocol.Plug.Auth.init(schemes: @auth_schemes, verify: &verify_callback/3)
+
+    conn
+    |> Plug.Conn.put_req_header("authorization", "Bearer tok-" <> sub)
+    |> AshA2A.Protocol.Plug.Auth.call(auth_opts)
+  end
+
   defp rpc(opts, method, identity \\ nil) do
-    body = Jason.encode!(%{"jsonrpc" => "2.0", "id" => 7, "method" => method, "params" => %{}})
-
-    conn =
-      :post
-      |> Plug.Test.conn("/", body)
-      |> Plug.Conn.put_req_header("content-type", "application/json")
-
-    conn = if identity, do: AshA2A.Protocol.Plug.Auth.put_identity(conn, identity), else: conn
-    conn = TransportPlug.call(conn, opts)
+    conn = rpc_conn(opts, method, identity)
     {conn.status, Jason.decode!(conn.resp_body)}
   end
 
   defp opts(agent, extra),
-    do: TransportPlug.init([agent: agent, base_url: "http://x/a2a"] ++ extra)
+    do:
+      TransportPlug.init(
+        [agent: agent, base_url: "http://x/a2a", authorize_task: :allow_all] ++ extra
+      )
 
   defp rpc_conn(opts, method, identity) do
     body = Jason.encode!(%{"jsonrpc" => "2.0", "id" => 7, "method" => method, "params" => %{}})
 
-    conn =
-      :post
-      |> Plug.Test.conn("/", body)
-      |> Plug.Conn.put_req_header("content-type", "application/json")
-
-    conn = if identity, do: AshA2A.Protocol.Plug.Auth.put_identity(conn, identity), else: conn
-    TransportPlug.call(conn, opts)
+    :post
+    |> Plug.Test.conn("/", body)
+    |> Plug.Conn.put_req_header("content-type", "application/json")
+    |> authenticate(identity)
+    |> TransportPlug.call(opts)
   end
 
   # -- Cache semantics: the public card is shareable, the extended card is not -
@@ -96,10 +112,14 @@ defmodule AshA2A.A2ATransport.ExtendedCardTest do
   end
 
   test "unauthenticated caller is HTTP 401", %{agent: agent} do
-    o = opts(agent, extended_card: &__MODULE__.add_admin_skill/2)
+    o = opts(agent, extended_card: &__MODULE__.add_admin_skill/2, allow_anonymous: false)
 
     assert {401, %{"error" => %{"code" => -32_600}}} =
              rpc(o, "agent/getAuthenticatedExtendedCard")
+
+    # Falsifier pairing: the same request with a verified Bearer identity is served.
+    assert {200, %{"result" => _card}} =
+             rpc(o, "agent/getAuthenticatedExtendedCard", %{sub: "u1"})
   end
 
   test "authenticated caller receives the provider's extended card", %{agent: agent} do

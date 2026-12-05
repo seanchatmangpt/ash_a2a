@@ -9,10 +9,16 @@ defmodule AshA2A.ProtocolAgentInflightCancelTest.SlowAgent do
   @impl AshA2A.Protocol.Agent
   def handle_message(message, _context) do
     probe = message.metadata && message.metadata["probe"]
-    # SLEEP-CLASS: SIMULATED-SLOW-HANDLER (handler must still be in flight when cancelled)
-    Process.sleep(600)
+    probe_pid = if probe, do: :erlang.binary_to_term(probe)
+    # Receive-gated: the handler is in flight until released (never, in these courts).
+    if probe_pid, do: send(probe_pid, {:handler_started, self()})
+
+    receive do
+      :release -> :ok
+    end
+
     # An interrupted worker never reaches this effect.
-    if probe, do: send(:erlang.binary_to_term(probe), :handler_finished)
+    if probe_pid, do: send(probe_pid, :handler_finished)
     {:reply, [AshA2A.Protocol.Part.Text.new("done")]}
   end
 end
@@ -39,9 +45,14 @@ defmodule AshA2A.ProtocolAgentInflightCancelTest do
 
     assert {:ok, %{id: task_id}} = SlowAgent.call(name, message, return_immediately: true)
 
+    assert_receive {:handler_started, worker}, 2_000
+    ref = Process.monitor(worker)
+
     assert :ok = SlowAgent.cancel(name, task_id)
 
-    refute_receive :handler_finished, 900
+    # The worker is killed; a dead worker can never commit its effect.
+    assert_receive {:DOWN, ^ref, :process, ^worker, _}, 2_000
+    refute_received :handler_finished
 
     assert {:ok, %{status: %{state: :canceled}}} = SlowAgent.get_task(name, task_id)
 
@@ -70,11 +81,15 @@ defmodule AshA2A.ProtocolAgentInflightCancelTest do
       assert {:ok, %{status: %{state: state}}} = SlowAgent.get_task(name, task_id)
       assert state in [:submitted, :working]
 
+      assert_receive {:handler_started, worker}, 2_000
+      ref = Process.monitor(worker)
+
       assert :ok = SlowAgent.cancel(name, task_id)
 
       # The blocked send is answered with the canceled task; the effect never runs.
       assert {:ok, %{id: ^task_id, status: %{state: :canceled}}} = Task.await(sender, 2_000)
-      refute_receive :handler_finished, 900
+      assert_receive {:DOWN, ^ref, :process, ^worker, _}, 2_000
+      refute_received :handler_finished
       assert {:ok, %{status: %{state: :canceled}}} = SlowAgent.get_task(name, task_id)
     end
 
@@ -100,6 +115,8 @@ defmodule AshA2A.ProtocolAgentInflightCancelTest do
         end)
 
       assert_receive {:ash_a2a_task_admitted, task_id}, 1_000
+      assert_receive {:handler_started, worker}, 2_000
+      ref = Process.monitor(worker)
 
       ctx = fn principal -> %{agent: name, principal: principal} end
 
@@ -118,7 +135,8 @@ defmodule AshA2A.ProtocolAgentInflightCancelTest do
                AshA2A.Transport.Plug.handle_cancel(task_id, %{}, ctx.("alice"))
 
       assert {:ok, %{status: %{state: :canceled}}} = Task.await(sender, 2_000)
-      refute_receive :handler_finished, 900
+      assert_receive {:DOWN, ^ref, :process, ^worker, _}, 2_000
+      refute_received :handler_finished
     end
   end
 end

@@ -48,5 +48,10 @@ defmodule AshA2A.Transport.GRPC.Downgrade do
 
   defp do_strip(%V1.TimelineEntry{} = entry), do: %{entry | generation: 0}
 
+  defp do_strip(%V1.TaskPushNotificationConfig{} = cfg), do: %{cfg | protocol_version: ""}
+
+  defp do_strip(%V1.ListTaskPushNotificationConfigsResponse{configs: configs} = resp),
+    do: %{resp | configs: Enum.map(configs, &do_strip/1)}
+
   defp do_strip(other), do: other
 end

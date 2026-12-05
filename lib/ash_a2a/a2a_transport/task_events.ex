@@ -31,7 +31,8 @@ defmodule AshA2A.A2ATransport.TaskEvents do
 
   Memory is bounded: a finalized task's log is swept `retention_ms` after its
   final event, and each task keeps at most `max_events` events (oldest
-  dropped).
+  dropped). At most `max_tracked_tasks` (default 10_000) tasks are tracked; past
+  that the least-recently-updated task's log and bookkeeping are evicted.
   """
 
   use GenServer
@@ -66,12 +67,35 @@ defmodule AshA2A.A2ATransport.TaskEvents do
   exactly that generation. `push: false` logs the event without a webhook
   delivery.
   """
-  @spec publish(atom(), String.t(), kind(), map(), boolean(), keyword()) :: non_neg_integer()
+  @spec publish(atom(), String.t(), kind(), map(), boolean(), keyword()) ::
+          non_neg_integer() | {:error, :unavailable}
   def publish(transport, task_id, kind, payload, final? \\ false, opts \\ []) do
-    GenServer.call(
-      A2ATransport.events_name(transport),
-      {:publish, task_id, kind, payload, final?, opts}
-    )
+    case call(transport, {:publish, task_id, kind, payload, final?, opts}) do
+      {:error, :unavailable} = err ->
+        require Logger
+
+        Logger.error(
+          "ash_a2a task events: publish #{inspect(kind)} (final: #{inspect(final?)}) " <>
+            "dropped for task #{inspect(task_id)}: events server unavailable " <>
+            "(#{inspect(err)})"
+        )
+
+        err
+
+      seq ->
+        seq
+    end
+  end
+
+  @default_call_ms 15_000
+
+  # Bounded call to the events server: a busy or dead server yields the typed
+  # `{:error, :unavailable}` instead of exiting the caller.
+  defp call(transport, msg) do
+    timeout = Application.get_env(:ash_a2a, :task_events_call_ms, @default_call_ms)
+    GenServer.call(A2ATransport.events_name(transport), msg, timeout)
+  catch
+    :exit, _ -> {:error, :unavailable}
   end
 
   @doc """
@@ -91,6 +115,8 @@ defmodule AshA2A.A2ATransport.TaskEvents do
   @spec unsubscribe(atom(), String.t()) :: :ok
   def unsubscribe(transport, task_id) do
     Registry.unregister(A2ATransport.registry_name(transport), task_id)
+    # A leaving subscriber can make a task evictable again: end the scan backoff.
+    GenServer.cast(A2ATransport.events_name(transport), :reset_scan_skip)
     drain(task_id)
   end
 
@@ -234,14 +260,30 @@ defmodule AshA2A.A2ATransport.TaskEvents do
   end
 
   @doc "Webhook delivery attempts recorded for `task_id` (newest last)."
-  @spec attempts(atom(), String.t()) :: [map()]
-  def attempts(transport, task_id),
-    do: GenServer.call(A2ATransport.events_name(transport), {:attempts, task_id})
+  @spec attempts(atom(), String.t()) :: [map()] | {:error, :unavailable}
+  def attempts(transport, task_id), do: call(transport, {:attempts, task_id})
 
   @doc "The `push:` delivery/policy options this transport instance was started with."
   @spec push_opts(atom()) :: keyword()
-  def push_opts(transport),
-    do: GenServer.call(A2ATransport.events_name(transport), :push_opts)
+  def push_opts(transport) do
+    case call(transport, :push_opts) do
+      opts when is_list(opts) ->
+        opts
+
+      {:error, :unavailable} = err ->
+        require Logger
+
+        Logger.error(
+          "ash_a2a task events: push_opts unavailable for #{inspect(transport)} " <>
+            "(#{inspect(err)}); using the restrictive WebhookPolicy defaults " <>
+            "(https only, no private/internal targets)"
+        )
+
+        # An empty keyword list is the strictest WebhookPolicy.admit input:
+        # allow_http false, allow_cidrs [], no resolver override.
+        []
+    end
+  end
 
   @doc false
   def record_attempt(transport, task_id, attempt),
@@ -263,7 +305,7 @@ defmodule AshA2A.A2ATransport.TaskEvents do
     name = Keyword.fetch!(opts, :name)
     :ets.new(name, [:ordered_set, :protected, :named_table, read_concurrency: true])
     {log_mod, log_opts} = EventLog.normalize(Keyword.get(opts, :event_log))
-    {:ok, log_handle} = log_mod.open(log_opts)
+    {log_mod, log_handle} = open_log(log_mod, log_opts)
 
     state = %{
       table: name,
@@ -273,6 +315,9 @@ defmodule AshA2A.A2ATransport.TaskEvents do
       push: Keyword.fetch!(opts, :push),
       log: {log_mod, log_handle},
       seqs: %{},
+      touched: %{},
+      tick: 0,
+      max_tracked_tasks: Keyword.get(opts, :max_tracked_tasks, 10_000),
       gens: %{},
       counts: %{},
       attempts: %{},
@@ -285,29 +330,79 @@ defmodule AshA2A.A2ATransport.TaskEvents do
   @impl true
   def terminate(_reason, %{log: {mod, handle}}), do: mod.close(handle)
 
+  # A backend that cannot open must not crash start: fall back to the Ets backend.
+  defp open_log(log_mod, log_opts) do
+    result =
+      try do
+        log_mod.open(log_opts)
+      rescue
+        e -> {:error, e}
+      catch
+        kind, reason -> {:error, {kind, reason}}
+      end
+
+    case result do
+      {:ok, handle} ->
+        {log_mod, handle}
+
+      other ->
+        require Logger
+
+        Logger.warning(
+          "ash_a2a task events: #{inspect(log_mod)}.open failed (#{inspect(other)}); " <>
+            "falling back to the Ets (non-durable) backend"
+        )
+
+        {EventLog.Ets, nil}
+    end
+  end
+
   # Replays the backend journal into the ETS log and rebuilds seq/generation/count
   # bookkeeping; finalized or interrupted tasks get their retention sweep re-armed.
   defp restore(%{log: {mod, handle}} = state) do
-    rows = mod.load_all(handle)
+    rows =
+      case mod.load_all(handle) do
+        rows when is_list(rows) ->
+          rows
+
+        other ->
+          require Logger
+
+          Logger.error(
+            "ash_a2a task events: journal load failed (#{inspect(other)}); starting empty"
+          )
+
+          []
+      end
+
+    state = Map.put(state, :event_gens, %{})
 
     state =
       Enum.reduce(rows, state, fn {task_id, seq, kind, payload, final?}, st ->
         true = :ets.insert(st.table, {{task_id, seq}, kind, payload, final?})
         gen = generation_of(payload)
 
+        event_gens =
+          if kind != "task" and is_integer(gen),
+            do: Map.update(st.event_gens, task_id, gen, &max(&1, gen)),
+            else: st.event_gens
+
         %{
           st
-          | seqs: Map.update(st.seqs, task_id, seq, &max(&1, seq)),
+          | event_gens: event_gens,
+            seqs: Map.update(st.seqs, task_id, seq, &max(&1, seq)),
             gens: if(gen, do: Map.update(st.gens, task_id, gen, &max(&1, gen)), else: st.gens),
             counts: Map.put(st.counts, task_id, Map.get(st.counts, task_id, 0) + 1)
         }
       end)
 
+    state = Enum.reduce(Map.keys(state.seqs), state, &ensure_epoch(&2, &1))
+
     for {task_id, seq} <- state.seqs do
       case :ets.lookup(state.table, {task_id, seq}) do
         [{_, kind, payload, final?}] ->
           if final? or (kind == "status-update" and closing_payload?(payload)),
-            do: Process.send_after(self(), {:sweep, task_id, seq}, state.retention_ms)
+            do: schedule_sweep(state, task_id, seq)
 
         _ ->
           :ok
@@ -339,7 +434,10 @@ defmodule AshA2A.A2ATransport.TaskEvents do
   defp already_logged?(_gens, _task_id, _kind, _opts), do: false
 
   defp do_publish(task_id, kind, payload, final?, opts, _from, state) do
-    seq = Map.get(state.seqs, task_id, 0) + 1
+    seq =
+      max(Map.get(state.seqs, task_id, 0), Map.get(state, :seq_floor, %{}) |> Map.get(task_id, 0)) +
+        1
+
     {payload, gens} = assign_generation(state.gens, task_id, kind, payload, opts)
     true = :ets.insert(state.table, {{task_id, seq}, kind, payload, final?})
     {log_mod, log_handle} = state.log
@@ -378,8 +476,10 @@ defmodule AshA2A.A2ATransport.TaskEvents do
 
     state =
       %{state | seqs: Map.put(state.seqs, task_id, seq), gens: gens}
+      |> ensure_epoch(task_id)
       |> Map.put(:event_gens, event_gens)
       |> trim(task_id, seq)
+      |> touch_and_evict(task_id)
 
     Registry.dispatch(A2ATransport.registry_name(state.transport), task_id, fn entries ->
       for {pid, version} <- entries,
@@ -399,7 +499,7 @@ defmodule AshA2A.A2ATransport.TaskEvents do
     # its log must still age out if the task never moves again; the sweep is
     # cancelled implicitly by any later publish (seq check).
     if final? or (kind == "status-update" and closing_payload?(payload)),
-      do: Process.send_after(self(), {:sweep, task_id, seq}, state.retention_ms)
+      do: schedule_sweep(state, task_id, seq)
 
     {:reply, seq, state}
   end
@@ -416,34 +516,188 @@ defmodule AshA2A.A2ATransport.TaskEvents do
     {:noreply, %{state | attempts: attempts}}
   end
 
+  def handle_cast(:reset_scan_skip, state),
+    do: {:noreply, Map.put(state, :scan_skip, 0)}
+
   @impl true
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state),
     do: {:noreply, %{state | pq: PushQueue.down(state.pq, ref, start_fun(state))}}
 
+  # Timers carry the task's purge epoch: after an eviction the task's seq
+  # restarts at 1, so a stale timer must not match the reused seq.
+  # Epochs come from one monotonic counter and live in `state.epochs` only while
+  # the task is tracked (purge deletes the entry), so the map is bounded by the
+  # tracked-task cap and a re-created task_id always gets a strictly larger epoch.
+  def handle_info({:sweep, task_id, seq, epoch}, state) do
+    if epoch == Map.get(Map.get(state, :epochs, %{}), task_id),
+      do: handle_info({:sweep, task_id, seq}, state),
+      else: {:noreply, state}
+  end
+
   def handle_info({:sweep, task_id, seq}, state) do
     # Only sweep when nothing was published after the final event we scheduled for.
-    if Map.get(state.seqs, task_id) == seq do
-      # Push configs die with their task, but only a TERMINAL task: an
-      # input-required/auth-required event is also "final" for a stream yet
-      # the task can still continue and must keep its webhooks.
-      if terminal_event?(state.table, task_id, seq) do
-        PushConfigStore.delete_task(A2ATransport.push_store_name(state.transport), task_id)
-      end
+    cond do
+      Map.get(state.seqs, task_id) != seq ->
+        {:noreply, state}
 
-      :ets.match_delete(state.table, {{task_id, :_}, :_, :_, :_})
-      {log_mod, log_handle} = state.log
-      :ok = log_mod.delete_task(log_handle, task_id)
+      # A live subscriber still needs the log (mirrors evict_over_cap): re-arm.
+      Registry.lookup(A2ATransport.registry_name(state.transport), task_id) != [] ->
+        schedule_sweep(state, task_id, seq)
+        {:noreply, state}
 
-      {:noreply,
-       %{
-         state
-         | seqs: Map.delete(state.seqs, task_id),
-           gens: Map.delete(state.gens, task_id),
-           counts: Map.delete(state.counts, task_id),
-           attempts: Map.delete(state.attempts, task_id)
-       }}
+      true ->
+        {:noreply, sweep_task(state, task_id, seq)}
+    end
+  end
+
+  def handle_info(_msg, state), do: {:noreply, state}
+
+  defp sweep_task(state, task_id, seq) do
+    # Push configs die with their task, but only a TERMINAL task: an
+    # input-required/auth-required event is also "final" for a stream yet
+    # the task can still continue and must keep its webhooks.
+    if terminal_event?(state.table, task_id, seq) do
+      PushConfigStore.delete_task(A2ATransport.push_store_name(state.transport), task_id)
+    end
+
+    purge_task(state, task_id)
+  end
+
+  # Drops every per-task record (ETS log, journal, bookkeeping maps).
+  defp schedule_sweep(state, task_id, seq) do
+    epoch = Map.get(Map.get(state, :epochs, %{}), task_id)
+    Process.send_after(self(), {:sweep, task_id, seq, epoch}, state.retention_ms)
+  end
+
+  defp purge_task(state, task_id) do
+    :ets.match_delete(state.table, {{task_id, :_}, :_, :_, :_})
+    {log_mod, log_handle} = state.log
+    last_seq = Map.get(state.seqs, task_id, 0)
+    result = log_mod.delete_task(log_handle, task_id)
+    journal_result(result, task_id)
+
+    # Stale journal rows may remain after a failed delete: keep the task's seq
+    # monotonic (floor) so new appends never collide with them. The floor is
+    # only held for failed purges, so it stays small.
+    floors = Map.get(state, :seq_floor, %{})
+
+    floors =
+      if result == :ok,
+        do: Map.delete(floors, task_id),
+        else: Map.put(floors, task_id, max(last_seq, Map.get(floors, task_id, 0)))
+
+    state
+    |> Map.put(:seq_floor, floors)
+    |> Map.merge(%{
+      seqs: Map.delete(state.seqs, task_id),
+      gens: Map.delete(state.gens, task_id),
+      counts: Map.delete(state.counts, task_id),
+      attempts: Map.delete(state.attempts, task_id)
+    })
+    |> Map.put(:event_gens, Map.delete(Map.get(state, :event_gens, %{}), task_id))
+    |> Map.put(:touched, Map.delete(Map.get(state, :touched, %{}), task_id))
+    |> Map.put(:epochs, Map.delete(Map.get(state, :epochs, %{}), task_id))
+    |> Map.put(:scan_skip, 0)
+  end
+
+  # A failed journal delete degrades durability only; it must not crash the server.
+  @spec journal_result(:ok | {:error, term()}, String.t()) :: :ok
+  defp journal_result(:ok, _task_id), do: :ok
+
+  defp journal_result(other, task_id) do
+    require Logger
+
+    Logger.error(
+      "ash_a2a task events: journal delete failed for #{inspect(task_id)}: #{inspect(other)}"
+    )
+
+    :ok
+  end
+
+  # Gives a task without an epoch the next value of the global monotonic counter.
+  defp ensure_epoch(state, task_id) do
+    epochs = Map.get(state, :epochs, %{})
+
+    if Map.has_key?(epochs, task_id) do
+      state
     else
-      {:noreply, state}
+      next = Map.get(state, :epoch_counter, 0) + 1
+
+      state
+      |> Map.put(:epoch_counter, next)
+      |> Map.put(:epochs, Map.put(epochs, task_id, next))
+    end
+  end
+
+  # Bounded LRU over tracked tasks: records recency of `task_id`, then evicts the
+  # least-recently-updated tasks until at most `max_tracked_tasks` remain.
+  defp touch_and_evict(state, task_id) do
+    tick = Map.get(state, :tick, 0) + 1
+    touched = Map.put(Map.get(state, :touched, %{}), task_id, tick)
+    state = state |> Map.put(:tick, tick) |> Map.put(:touched, touched)
+
+    # After a scan found every candidate subscribed, skip the O(n) registry scan
+    # for the next @scan_backoff publishes (the cap is soft meanwhile).
+    case Map.get(state, :scan_skip, 0) do
+      skip when skip > 0 ->
+        Map.put(state, :scan_skip, skip - 1)
+
+      _ ->
+        evict_over_cap(state, Map.get(state, :max_tracked_tasks, 10_000), task_id)
+    end
+  end
+
+  @warn_every 100
+  @scan_backoff 1000
+
+  # Tasks with a live subscriber (and the task being published) are never
+  # victims: purging resets seq/gen and would silently drop their later events.
+  # Terminal/idle tasks go first, then least-recently-updated. When every
+  # candidate is subscribed the cap is soft and eviction stops.
+  defp evict_over_cap(state, cap, current) do
+    if map_size(state.seqs) > cap do
+      registry = A2ATransport.registry_name(state.transport)
+
+      candidates =
+        for {tid, seq} <- state.seqs,
+            tid != current,
+            Registry.lookup(registry, tid) == [],
+            do: {tid, seq}
+
+      case Enum.min_by(
+             candidates,
+             fn {tid, seq} ->
+               idle? = terminal_or_interrupted?(state.table, tid, seq)
+               {not idle?, Map.get(state.touched, tid, 0)}
+             end,
+             fn -> nil end
+           ) do
+        nil ->
+          blocked = Map.get(state, :evict_blocked, 0) + 1
+
+          if rem(blocked, @warn_every) == 1 do
+            require Logger
+
+            Logger.warning(
+              "ash_a2a task events: #{map_size(state.seqs)} tracked tasks exceed cap #{cap} " <>
+                "but all have live subscribers; cap is soft (blocked #{blocked}x)"
+            )
+          end
+
+          state |> Map.put(:evict_blocked, blocked) |> Map.put(:scan_skip, @scan_backoff)
+
+        {victim, _} ->
+          state |> purge_task(victim) |> evict_over_cap(cap, current)
+      end
+    else
+      state
+    end
+  end
+
+  defp terminal_or_interrupted?(table, task_id, seq) do
+    case :ets.lookup(table, {task_id, seq}) do
+      [{_, _kind, payload, _final?}] -> closing_payload?(payload)
+      _ -> false
     end
   end
 
@@ -497,7 +751,7 @@ defmodule AshA2A.A2ATransport.TaskEvents do
     if count > state.max_events do
       :ets.delete(state.table, {task_id, seq - state.max_events})
       {log_mod, log_handle} = state.log
-      :ok = log_mod.delete(log_handle, task_id, seq - state.max_events)
+      journal_result(log_mod.delete(log_handle, task_id, seq - state.max_events), task_id)
       state
     else
       %{state | counts: Map.put(state.counts, task_id, count)}
@@ -532,7 +786,7 @@ defmodule AshA2A.A2ATransport.TaskEvents do
 
               st = %{st | pq: pq}
 
-              if res == :dropped do
+              if res == :dropped or res == {:error, :queue_full} do
                 {:noreply, st} = handle_cast({:attempt, task_id, drop_attempt(config)}, st)
                 st
               else

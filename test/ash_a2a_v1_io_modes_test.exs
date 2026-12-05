@@ -358,7 +358,8 @@ defmodule AshA2A.V1IOModesTest do
     test "(e) real Plug.Test GET serves camelCase mode members and no snake_case leakage", %{
       agent: agent
     } do
-      plug_opts = AshA2A.Protocol.Plug.init(agent: agent, base_url: @base_url)
+      plug_opts =
+        AshA2A.Protocol.Plug.init(agent: agent, base_url: @base_url, authorize_task: :allow_all)
 
       conn =
         Plug.Test.conn(:get, "/.well-known/agent-card.json")
@@ -398,7 +399,12 @@ defmodule AshA2A.V1IOModesTest do
         AshA2A.TestSupport.SafeStop.stop(pid)
       end)
 
-      plug_opts = AshA2A.Protocol.Plug.init(agent: agent_name, base_url: @base_url)
+      plug_opts =
+        AshA2A.Protocol.Plug.init(
+          agent: agent_name,
+          base_url: @base_url,
+          authorize_task: :allow_all
+        )
 
       conn =
         Plug.Test.conn(:get, "/.well-known/agent-card.json")

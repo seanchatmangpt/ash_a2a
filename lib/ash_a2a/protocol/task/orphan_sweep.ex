@@ -52,14 +52,20 @@ defmodule AshA2A.Protocol.Task.OrphanSweep do
   end
 
   defp fail_orphans(tasks, store_mod, store_ref, now, lease_ms, live?) do
-    for task <- tasks, orphaned?(task, now, lease_ms, live?) do
-      error = AshA2A.Protocol.Message.new_agent("Error: orphaned (worker lost, lease expired)")
-      failed = AshA2A.Protocol.Agent.State.transition(task, :failed, error)
-      :ok = store_mod.put(store_ref, failed)
-
-      :telemetry.execute([:ash_a2a, :task, :orphan_failed], %{count: 1}, %{task_id: task.id})
-      task.id
-    end
+    Enum.flat_map(tasks, fn task ->
+      with true <- orphaned?(task, now, lease_ms, live?),
+           error =
+             AshA2A.Protocol.Message.new_agent("Error: orphaned (worker lost, lease expired)"),
+           failed = AshA2A.Protocol.Agent.State.transition(task, :failed, error),
+           :ok <- store_mod.put(store_ref, failed) do
+        :telemetry.execute([:ash_a2a, :task, :orphan_failed], %{count: 1}, %{task_id: task.id})
+        [task.id]
+      else
+        # Not orphaned, or the store refused the write: skip this task so one
+        # failing put cannot abort the whole sweep (it is retried next sweep).
+        _ -> []
+      end
+    end)
   end
 
   defp orphaned?(%Task{status: %{timestamp: %DateTime{} = ts}} = task, now, lease_ms, live?) do

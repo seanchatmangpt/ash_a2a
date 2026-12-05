@@ -112,7 +112,9 @@ defmodule AshA2AV1ListDecodeTest do
       |> AshA2A.Protocol.Plug.Auth.call(ctx.auth)
       |> TransportPlug.call(ctx.plug)
 
-    refute conn.halted
+    # A served response is sent (and the conn halted by `send_json`); the
+    # refusal shape is a non-200 status.
+    assert conn.status == 200
     Jason.decode!(conn.resp_body)
   end
 

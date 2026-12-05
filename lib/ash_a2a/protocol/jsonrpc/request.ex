@@ -246,7 +246,12 @@ defmodule AshA2A.Protocol.JSONRPC.Request do
   end
 
   defp validate_params_field(%{"params" => params}) when is_map(params), do: {:ok, params}
-  defp validate_params_field(%{"params" => _}), do: {:ok, %{}}
+  defp validate_params_field(%{"params" => nil}), do: {:ok, %{}}
+
+  defp validate_params_field(%{"params" => _}) do
+    {:error, Error.invalid_params("\"params\" must be a JSON object")}
+  end
+
   defp validate_params_field(_), do: {:ok, %{}}
 
   defp bad_history_length?(params) do

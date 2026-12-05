@@ -41,11 +41,11 @@ end
 
 defmodule AshA2A.V1Cancellation.Slow do
   @moduledoc """
-  Real ETS fixture resource whose one generic action `:slow` genuinely
-  sleeps for 1000ms in the real worker process — a real in-flight handler,
-  not a stub. The 1000ms window is what makes the court's cancel-while-
-  in-flight race deterministically observable: the cancel RPC is issued
-  from the test process while the send is still blocked on the worker.
+  Real ETS fixture resource whose one generic action `:slow` blocks in the
+  real worker process on a `receive` gate (until the test sends `:release`)
+  — a real in-flight handler, not a stub. The gate makes the court's
+  cancel-while-in-flight race deterministic: the cancel RPC is issued from
+  the test process while the send is still blocked on the worker.
   """
 
   use Ash.Resource,
@@ -58,12 +58,17 @@ defmodule AshA2A.V1Cancellation.Slow do
       argument(:probe, :string)
 
       run(fn input, _context ->
-        # SLEEP-CLASS: SIMULATED-SLOW-HANDLER (handler is cancelled mid-flight; models real work)
-        Process.sleep(1000)
-        # Post-sleep effect marker: an interrupted worker never reaches it.
-        # The probe name is per-test (async-safe); absent => no marker.
+        # Receive-gated in-flight handler: announces itself to the per-test probe
+        # (async-safe registered name), then blocks until the test sends
+        # :release. An interrupted worker never reaches the post-gate effect.
         with name when is_binary(name) <- input.arguments[:probe],
              pid when is_pid(pid) <- Process.whereis(String.to_existing_atom(name)) do
+          send(pid, {:handler_started, self()})
+
+          receive do
+            :release -> :ok
+          end
+
           send(pid, :handler_finished)
         end
 
@@ -182,11 +187,34 @@ defmodule AshA2A.Protocol.V1CancellationConformanceTest do
 
     %{
       agent: name,
-      plug_opts: AshA2A.Protocol.Plug.init(agent: name, base_url: "http://localhost:4104/a2a")
+      plug_opts:
+        AshA2A.Protocol.Plug.init(
+          agent: name,
+          base_url: "http://localhost:4104/a2a",
+          authorize_task: :allow_all
+        )
     }
   end
 
-  defp rpc(plug_opts, method, params) do
+  @schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+  @token "valid-token-cancellation"
+
+  # Real verify callback: accepts exactly @token and maps it to a real
+  # identity; any other credential is rejected.
+  defp verify_callback("bearer_auth", @token, _conn), do: {:ok, %{sub: "user-cancellation"}}
+  defp verify_callback(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  # Explicit authentication through the real `AshA2A.Protocol.Plug.Auth`.
+  defp authenticate(conn) do
+    auth_opts =
+      AshA2A.Protocol.Plug.Auth.init(schemes: @schemes, verify: &verify_callback/3)
+
+    conn
+    |> Plug.Conn.put_req_header("authorization", "Bearer " <> @token)
+    |> AshA2A.Protocol.Plug.Auth.call(auth_opts)
+  end
+
+  defp rpc_conn(method, params) do
     body =
       Jason.encode!(%{
         "jsonrpc" => "2.0",
@@ -199,7 +227,28 @@ defmodule AshA2A.Protocol.V1CancellationConformanceTest do
     |> Plug.Test.conn("/", body)
     |> Plug.Conn.put_req_header("content-type", "application/json")
     |> Plug.Conn.put_req_header("a2a-version", "1.0")
+  end
+
+  defp rpc(plug_opts, method, params) do
+    method
+    |> rpc_conn(params)
+    |> authenticate()
     |> AshA2A.Protocol.Plug.call(plug_opts)
+  end
+
+  describe "authentication" do
+    test "falsifier: an anonymous tasks/cancel is refused 401 and never reaches the agent" do
+      %{plug_opts: plug_opts} = start_agent(AshA2A.V1Cancellation.CompletableAgent)
+      strict = %{plug_opts | allow_anonymous: false}
+
+      conn =
+        "tasks/cancel"
+        |> rpc_conn(%{"id" => "tsk-never"})
+        |> AshA2A.Protocol.Plug.call(strict)
+
+      assert conn.halted
+      assert conn.status == 401
+    end
   end
 
   defp decode_response(conn) do
@@ -318,8 +367,10 @@ defmodule AshA2A.Protocol.V1CancellationConformanceTest do
         end)
 
       assert {:ok, task_id} = poll_working_task_id(plug_opts)
+      assert_receive {:handler_started, worker}, 2_000
+      worker_ref = Process.monitor(worker)
 
-      # The cancel, during the handler's 1000ms sleep, returns the canceled task.
+      # The cancel, while the handler is gated in flight, returns the canceled task.
       canceled = plug_opts |> rpc("tasks/cancel", %{"id" => task_id}) |> decode_response()
 
       assert %{"result" => %{"id" => ^task_id, "status" => %{"state" => "TASK_STATE_CANCELED"}}} =
@@ -349,10 +400,11 @@ defmodule AshA2A.Protocol.V1CancellationConformanceTest do
 
       assert :ok = AshA2A.V1Cancellation.SlowAgent.cancel(agent, task_id)
 
-      # Negative control that the effect did not commit: the handler's
-      # post-sleep marker never arrives (observed over a window longer than
-      # the 1000ms handler), and tasks/get still reads CANCELED afterwards.
-      refute_receive :handler_finished, 1_300
+      # Negative control that the effect did not commit: the worker is dead
+      # (it can never pass its gate), the marker never arrived, and tasks/get
+      # still reads CANCELED afterwards.
+      assert_receive {:DOWN, ^worker_ref, :process, ^worker, _}, 2_000
+      refute_received :handler_finished
 
       fetched = plug_opts |> rpc("tasks/get", %{"id" => task_id}) |> decode_response()
 
@@ -363,15 +415,21 @@ defmodule AshA2A.Protocol.V1CancellationConformanceTest do
   describe "court (b'): opt-in cancel_in_flight: :refuse" do
     test "tasks/cancel while the real worker sleeps is refused -32002 (race-safety refusal)",
          %{} do
+      probe = :"v1_refuse_probe_#{System.unique_integer([:positive])}"
+      Process.register(self(), probe)
       %{agent: agent, plug_opts: plug_opts} = start_agent(AshA2A.V1Cancellation.RefuseAgent)
 
       # Fire the send from another process: the plug call blocks until the
-      # real 1000ms handler finishes (off-mailbox async execution replies
+      # gated handler is released (off-mailbox async execution replies
       # at `finish`), leaving this process free to drive the wire.
       send_task =
         Task.async(fn ->
-          rpc(plug_opts, "message/send", %{"message" => data_message(%{})})
+          rpc(plug_opts, "message/send", %{
+            "message" => data_message(%{"probe" => Atom.to_string(probe)})
+          })
         end)
+
+      assert_receive {:handler_started, worker}, 2_000
 
       # The task transitions to :working synchronously before the worker is
       # spawned, and `tasks/list` is served from the agent's free mailbox,
@@ -411,7 +469,8 @@ defmodule AshA2A.Protocol.V1CancellationConformanceTest do
       assert {:error, :not_cancelable} = AshA2A.V1Cancellation.RefuseAgent.cancel(agent, task_id)
 
       # Positive control: the refusal was race-safety, not cancellation.
-      # The un-canceled send runs to real completion.
+      # The un-canceled send runs to real completion once released.
+      send(worker, :release)
       send_conn = Task.await(send_task, 10_000)
 
       assert %{

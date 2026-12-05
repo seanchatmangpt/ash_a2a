@@ -200,8 +200,15 @@ defmodule AshA2A.Transport.Live do
   @doc "Encodes a downlink event as its v1.1 `StreamResponse` wrapper map."
   @spec encode(struct()) :: map()
   def encode(event) do
-    {:ok, wrapped} = AshA2A.Protocol.JSON.encode_stream_response(event)
-    wrapped
+    case AshA2A.Protocol.JSON.encode_stream_response(event) do
+      {:ok, wrapped} ->
+        wrapped
+
+      {:error, _reason} ->
+        # Never raise inside a downlink: an unencodable event becomes an opaque
+        # INTERNAL StreamError frame (detail is not leaked to the peer).
+        %{"error" => %{"code" => "INTERNAL", "message" => "internal error"}}
+    end
   end
 
   @doc "Whether the card declares the capability (`:streaming` or `:user_artifacts`)."

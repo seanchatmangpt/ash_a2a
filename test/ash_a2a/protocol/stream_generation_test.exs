@@ -13,6 +13,7 @@ defmodule AshA2A.Protocol.StreamGenerationTest do
   use ExUnit.Case, async: true
 
   alias AshA2A.Protocol.Agent.Runtime
+  alias AshA2A.TestSupport.Eventually
   alias AshA2A.Protocol.Part.Text
   alias AshA2A.Protocol.Task.{Delta, Generation}
   alias AshA2A.Protocol.Event.{ArtifactUpdate, MessageUpdate, StatusUpdate}
@@ -65,14 +66,16 @@ defmodule AshA2A.Protocol.StreamGenerationTest do
     task
   end
 
-  defp await_terminal(agent, id, tries \\ 100) do
-    task = stored(agent, id)
-
-    cond do
-      AshA2A.Protocol.Task.terminal?(task) -> task
-      tries == 0 -> flunk("task #{id} never finished")
-      true -> Process.sleep(10) && await_terminal(agent, id, tries - 1)
-    end
+  defp await_terminal(agent, id) do
+    Eventually.eventually(
+      fn ->
+        task = stored(agent, id)
+        AshA2A.Protocol.Task.terminal?(task) && task
+      end,
+      timeout: 2_000,
+      interval: 10,
+      message: "task #{id} never finished"
+    )
   end
 
   defp frames(conn) do
@@ -246,14 +249,18 @@ defmodule AshA2A.Protocol.StreamGenerationTest do
     end
   end
 
-  defp wait_for_subscriber(agent, task_id, tries \\ 200) do
-    state = :sys.get_state(agent)
+  defp wait_for_subscriber(agent, task_id) do
+    Eventually.eventually(
+      fn ->
+        state = :sys.get_state(agent)
+        AshA2A.Protocol.Agent.State.subscribers_for(state, task_id) != []
+      end,
+      timeout: 1_000,
+      interval: 5,
+      message: "the stream never subscribed"
+    )
 
-    cond do
-      AshA2A.Protocol.Agent.State.subscribers_for(state, task_id) != [] -> :ok
-      tries == 0 -> flunk("the stream never subscribed")
-      true -> Process.sleep(5) && wait_for_subscriber(agent, task_id, tries - 1)
-    end
+    :ok
   end
 
   describe "Task.Delta.events/2" do

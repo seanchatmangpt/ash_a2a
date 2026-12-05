@@ -35,11 +35,12 @@ if Code.ensure_loaded?(Plug) do
         |> put_resp_header("cache-control", cache_control)
 
       if not_modified?(conn, etag, last_modified) do
-        send_resp(conn, 304, "")
+        conn |> send_resp(304, "") |> halt()
       else
         conn
         |> put_resp_content_type("application/json")
         |> send_resp(200, body)
+        |> halt()
       end
     end
 

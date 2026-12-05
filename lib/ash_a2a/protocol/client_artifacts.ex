@@ -9,6 +9,8 @@ defmodule AshA2A.Protocol.ClientArtifacts do
     * `{:error, {:unsupported_operation, :user_artifacts}}` -> `-32004`
   """
 
+  require Logger
+
   alias AshA2A.Protocol.{Artifact, Task}
   alias AshA2A.Protocol.JSONRPC.Error
 
@@ -58,13 +60,33 @@ defmodule AshA2A.Protocol.ClientArtifacts do
   Decodes wire `artifactUpdates` into `[{artifact, append?, last_chunk?}]`.
   Any client-supplied `generation` is dropped by construction.
   """
-  @spec decode_updates([map()]) ::
+  @spec decode_updates(term()) ::
           {:ok, [{Artifact.t(), boolean(), boolean() | nil}]} | {:error, term()}
-  def decode_updates(updates) when is_list(updates) do
+  def decode_updates(updates) when not is_list(updates),
+    do: {:error, :invalid_artifact_update}
+
+  def decode_updates(updates) do
+    if length(updates) > max_artifact_updates() do
+      {:error, :too_many_artifact_updates}
+    else
+      do_decode(updates)
+    end
+  end
+
+  defp max_artifact_updates do
+    case Application.get_env(:ash_a2a, :max_artifact_updates, 1000) do
+      n when is_integer(n) and n >= 0 -> n
+      _ -> 1000
+    end
+  end
+
+  defp do_decode(updates) do
     Enum.reduce_while(updates, {:ok, []}, fn update, {:ok, acc} ->
-      with %{} = artifact_map <- update["artifact"],
+      with %{} <- update,
+           %{} = artifact_map <- update["artifact"],
+           last_chunk when last_chunk in [true, false, nil] <- update["lastChunk"],
            {:ok, artifact} <- AshA2A.Protocol.JSON.decode(artifact_map, :artifact) do
-        {:cont, {:ok, [{artifact, update["append"] == true, update["lastChunk"]} | acc]}}
+        {:cont, {:ok, [{artifact, update["append"] == true, last_chunk} | acc]}}
       else
         {:error, _} = error -> {:halt, error}
         _ -> {:halt, {:error, :invalid_artifact_update}}
@@ -98,8 +120,21 @@ defmodule AshA2A.Protocol.ClientArtifacts do
   @spec long_poll_timeout_ms() :: non_neg_integer()
   def long_poll_timeout_ms do
     case Application.get_env(:ash_a2a, :long_poll_timeout_ms, 30_000) do
-      ms when is_integer(ms) and ms >= 0 -> ms
-      _ -> 30_000
+      ms when is_integer(ms) and ms >= 0 ->
+        ms
+
+      bad ->
+        key = {__MODULE__, :invalid_long_poll_warned}
+
+        if :persistent_term.get(key, false) == false do
+          :persistent_term.put(key, true)
+
+          Logger.warning(
+            "ash_a2a :long_poll_timeout_ms #{inspect(bad)} is not a non-negative integer; using 30000"
+          )
+        end
+
+        30_000
     end
   end
 

@@ -153,7 +153,11 @@ defmodule AshA2A.StreamGenerationFramesTest do
   defp boot(ctx) do
     EphemeralHttp.start!(
       {AshA2A.A2ATransport.Plug,
-       agent: ctx.agent, base_url: "http://x/a2a", transport: ctx.transport}
+       agent: ctx.agent,
+       base_url: "http://x/a2a",
+       transport: ctx.transport,
+       authorize_task: :allow_all,
+       allow_anonymous: true}
     ).base_url
   end
 

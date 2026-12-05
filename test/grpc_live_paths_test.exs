@@ -91,12 +91,21 @@ defmodule AshA2A.GRPCLivePathsTest do
   # -- helpers ---------------------------------------------------------------
 
   defp connect(agent, transport, name) do
+    # Anonymous callers are opted in per server, except where the test has
+    # installed an auth interceptor (those tests witness refusal).
+    anon? =
+      case Application.get_env(:ash_a2a, @endpoint, []) do
+        kw when is_list(kw) -> not Keyword.has_key?(kw, :auth)
+        _ -> true
+      end
+
     sup =
       start_supervised!(
         {AshA2A.Transport.GRPC.Supervisor,
          port: 0,
          handler: Handler,
          ctx: %{agent: agent, opts: %{}, transport: transport, principal: :anonymous},
+         allow_anonymous: anon?,
          name: name}
       )
 

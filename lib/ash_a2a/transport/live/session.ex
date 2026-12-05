@@ -26,6 +26,7 @@ defmodule AshA2A.Transport.Live.Session do
   alias AshA2A.Transport.{Live, Principal}
 
   @busy [:task_in_progress, :server_busy, :rate_limited]
+  @max_downlink_queue_len 1_000
 
   def start_link(args), do: GenServer.start_link(__MODULE__, args)
 
@@ -53,6 +54,7 @@ defmodule AshA2A.Transport.Live.Session do
        last: nil,
        started?: false,
        call: nil,
+       drainers: %{},
        uplink_done?: false,
        closed?: false
      }}
@@ -97,6 +99,10 @@ defmodule AshA2A.Transport.Live.Session do
   def handle_info({:DOWN, mref, :process, _pid, _reason}, %{dl_mon: mref} = st),
     do: {:stop, :normal, %{st | closed?: true}}
 
+  def handle_info({:DOWN, mref, :process, _pid, _reason}, %{drainers: drainers} = st)
+      when is_map_key(drainers, mref),
+      do: {:noreply, %{st | drainers: Map.delete(drainers, mref)}}
+
   def handle_info({:a2a_task_event, id, %T{} = task}, %{task_id: id, closed?: false} = st)
       when is_binary(id),
       do: st |> observe(task) |> finish()
@@ -104,8 +110,17 @@ defmodule AshA2A.Transport.Live.Session do
   def handle_info(_other, st), do: {:noreply, st}
 
   @impl true
-  def terminate(_reason, %{call: %{pid: pid}}), do: Process.exit(pid, :kill)
-  def terminate(_reason, _st), do: :ok
+  def terminate(_reason, st) do
+    if match?(%{pid: pid} when is_pid(pid), st[:call]) do
+      Process.exit(st.call.pid, :kill)
+    end
+
+    for pid <- Map.values(Map.get(st, :drainers, %{})), is_pid(pid) do
+      Process.exit(pid, :kill)
+    end
+
+    :ok
+  end
 
   defp finish(%{closed?: true} = st), do: {:stop, :normal, st}
 
@@ -148,6 +163,9 @@ defmodule AshA2A.Transport.Live.Session do
 
       {:error, {:invalid, detail, ref}} ->
         reject(st, mode, "INVALID_ARGUMENT", detail, ref)
+
+      {:error, _other} ->
+        reject(st, mode, "INVALID_ARGUMENT", "malformed request", nil)
     end
   end
 
@@ -387,7 +405,7 @@ defmodule AshA2A.Transport.Live.Session do
       if message do
         AshA2A.Protocol.call(agent, message, opts)
       else
-        case GenServer.call(agent, {:get_task, task_id}) do
+        case agent_call(agent, {:get_task, task_id}, opts) do
           {:ok, task} ->
             case ClientArtifacts.check_generation(task, Keyword.get(opts, :if_generation_match)) do
               :ok -> {:ok, task}
@@ -400,17 +418,28 @@ defmodule AshA2A.Transport.Live.Session do
       end
 
     case result do
-      {:ok, %T{} = task} when updates != [] -> apply_updates(agent, task.id, updates)
+      {:ok, %T{} = task} when updates != [] -> apply_updates(agent, task.id, updates, opts)
       other -> other
     end
   catch
     :exit, reason -> {:error, {:worker_exit, reason}}
   end
 
-  defp apply_updates(agent, task_id, updates) do
+  # Bounded agent call: a busy or dead agent yields the typed
+  # `{:error, :agent_unavailable}` instead of crashing the session.
+  defp agent_call(agent, request, opts) do
+    GenServer.call(agent, request, Keyword.get(opts, :timeout, 60_000))
+  catch
+    :exit, _reason -> {:error, :agent_unavailable}
+  end
+
+  defp apply_updates(agent, task_id, updates, opts) do
     case ClientArtifacts.decode_updates(updates) do
-      {:ok, decoded} -> GenServer.call(agent, {:apply_artifact_updates, task_id, decoded})
-      {:error, reason} -> {:error, {:invalid_params, inspect(reason)}}
+      {:ok, decoded} ->
+        agent_call(agent, {:apply_artifact_updates, task_id, decoded}, opts)
+
+      {:error, reason} ->
+        {:error, {:invalid_params, inspect(AshA2A.Transport.SafeError.redact(reason))}}
     end
   end
 
@@ -418,7 +447,7 @@ defmodule AshA2A.Transport.Live.Session do
 
   defp apply_result(st, call, {:ok, %T{} = task}) do
     {st, task} = if st.task_id, do: {st, task}, else: bind(st, task)
-    drain_stream(task)
+    st = drain_stream(st, task)
     st = observe(st, task)
     ack_reply(call, {:ack, Live.wire(task)})
     st
@@ -447,6 +476,20 @@ defmodule AshA2A.Transport.Live.Session do
   # consumed; nobody on a live downlink consumes it, so drain it (as the
   # protocol agent does for detached calls). Its `:stream_done` cast folds the
   # artifact and notifies this session through the subscriber fan-out.
+  defp drain_stream(st, %T{metadata: %{stream: stream}}) do
+    callers = [self() | Process.get(:"$callers", [])]
+
+    {pid, mref} =
+      spawn_monitor(fn ->
+        Process.put(:"$callers", callers)
+        Stream.run(stream)
+      end)
+
+    %{st | drainers: Map.put(st.drainers, mref, pid)}
+  end
+
+  defp drain_stream(st, _task), do: st
+
   defp drain_stream(%T{metadata: %{stream: stream}}) do
     callers = [self() | Process.get(:"$callers", [])]
 
@@ -469,6 +512,8 @@ defmodule AshA2A.Transport.Live.Session do
 
   def error_code(:generation_mismatch),
     do: {"ABORTED", "ifGenerationMatch does not match the task generation"}
+
+  def error_code(:agent_unavailable), do: {"UNAVAILABLE", "agent is unavailable"}
 
   def error_code(:task_in_progress), do: {"UNAVAILABLE", "agent is not accepting input right now"}
 
@@ -682,8 +727,27 @@ defmodule AshA2A.Transport.Live.Session do
     %{st | closed?: true}
   end
 
-  defp deliver(%{downlink: pid}, msg) when is_pid(pid), do: send(pid, msg)
+  defp deliver(%{downlink: pid}, msg) when is_pid(pid) do
+    case Process.info(pid, :message_queue_len) do
+      {:message_queue_len, len} when len >= @max_downlink_queue_len ->
+        if critical_downlink_msg?(msg), do: send(pid, msg), else: :ok
+
+      {:message_queue_len, _len} ->
+        send(pid, msg)
+
+      nil ->
+        :ok
+    end
+  end
+
   defp deliver(%{downlink: fun}, msg) when is_function(fun, 1), do: fun.(msg)
+
+  defp critical_downlink_msg?({:a2a_live_closed, _id, _reason}), do: true
+  defp critical_downlink_msg?({:a2a_live, _id, %T{}}), do: true
+  defp critical_downlink_msg?({:a2a_live, _id, %StatusUpdate{final: true}}), do: true
+  defp critical_downlink_msg?({:a2a_live, _id, %Message{}}), do: true
+  defp critical_downlink_msg?({:a2a_live, _id, %{"error" => _}}), do: true
+  defp critical_downlink_msg?(_msg), do: false
 
   # -- session-less uplink call ---------------------------------------------------
 
@@ -710,6 +774,9 @@ defmodule AshA2A.Transport.Live.Session do
 
       {:error, {:invalid, detail, ref}} ->
         {:error, Live.stream_error("INVALID_ARGUMENT", detail, nil, ref)}
+
+      {:error, _other} ->
+        {:error, Live.stream_error("INVALID_ARGUMENT", "malformed request", nil, nil)}
     end
   end
 
@@ -755,7 +822,7 @@ defmodule AshA2A.Transport.Live.Session do
       {:error, :not_found} ->
         {:error, :not_found}
 
-      {:error, :unavailable} ->
+      {:error, _unavailable} ->
         {:error, :unavailable}
     end
   end

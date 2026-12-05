@@ -1,4 +1,4 @@
-if Code.ensure_loaded?(Req) do
+if Code.ensure_loaded?(GRPC) do
   defmodule AshA2A.Protocol.Client.GRPC do
     @moduledoc """
     gRPC binding of the A2A client (`lf.a2a.v1.A2AService`).
@@ -499,16 +499,15 @@ if Code.ensure_loaded?(Req) do
       end
     end
 
-    @doc "Half-closes the uplink and releases the channel when the session owns it. Always `:ok`."
+    @doc "Half-closes the uplink. The channel is released when the downlink event stream terminates or halts. Always `:ok`."
     @spec live_close(session()) :: :ok
-    def live_close(%Session{stream: stream, channel: channel, owned?: owned?}) do
+    def live_close(%Session{stream: stream}) do
       try do
         GRPC.Stub.end_stream(stream)
+        :ok
       catch
         _, _ -> :ok
       end
-
-      release(channel, owned?)
     end
 
     defp push(%Session{stream: stream}, request) do
@@ -615,12 +614,29 @@ if Code.ensure_loaded?(Req) do
     defp to_pb(%{__struct__: _} = struct, _mod), do: {:ok, struct}
 
     defp to_pb(map, mod) do
-      {:ok, map |> Jason.encode!() |> Protobuf.JSON.decode!(mod)}
+      case Protobuf.JSON.from_decoded(map, mod) do
+        {:ok, pb} -> {:ok, pb}
+        {:error, error} -> {:error, {:invalid_request, Exception.message(error)}}
+      end
     rescue
       e -> {:error, {:invalid_request, Exception.message(e)}}
     end
 
-    defp to_map(pb), do: pb |> Protobuf.JSON.encode!() |> Jason.decode!()
+    defp to_map(pb) do
+      case Protobuf.JSON.to_encodable(pb) do
+        {:ok, map} -> stringify_enums(map)
+        {:error, error} -> raise error
+      end
+    end
+
+    defp stringify_enums(map) when is_map(map) and not is_struct(map) do
+      Map.new(map, fn {k, v} -> {k, stringify_enums(v)} end)
+    end
+
+    defp stringify_enums(list) when is_list(list), do: Enum.map(list, &stringify_enums/1)
+    defp stringify_enums(val) when is_boolean(val) or is_nil(val), do: val
+    defp stringify_enums(val) when is_atom(val), do: Atom.to_string(val)
+    defp stringify_enums(val), do: val
 
     defp put(map, _key, nil), do: map
     defp put(map, key, value), do: Map.put(map, key, value)
@@ -653,15 +669,25 @@ if Code.ensure_loaded?(Req) do
 
     # Long-poll: the deadline must outlast the server's hold.
     defp unary_timeout(client, opts) do
-      base = Map.get(client.req.options, :receive_timeout) || @default_timeout
+      base =
+        client.timeout ||
+          (client.req && Map.get(client.req.options, :receive_timeout)) ||
+          @default_timeout
 
       if opts[:current_generation] != nil, do: base + @long_poll_margin, else: base
     end
 
-    defp metadata(%Client{req: req, version: version}, opts) do
+    defp metadata(%Client{headers: headers, req: req, version: version}, opts) do
+      raw_headers =
+        cond do
+          is_list(headers) and headers != [] -> headers
+          req != nil -> req.headers
+          true -> []
+        end
+
       base =
-        for {name, values} <- req.headers,
-            name not in ["content-type", "accept"],
+        for {name, values} <- raw_headers,
+            String.downcase(to_string(name)) not in ["content-type", "accept"],
             into: %{},
             do:
               {String.downcase(to_string(name)),

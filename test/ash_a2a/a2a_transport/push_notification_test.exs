@@ -74,21 +74,74 @@ defmodule AshA2A.A2ATransport.PushNotificationTest do
           agent: agent,
           base_url: "http://x/a2a",
           transport: transport,
-          push_notifications: true
+          push_notifications: true,
+          authorize_task: :allow_all
         ),
-      off: TransportPlug.init(agent: agent, base_url: "http://x/a2a", transport: transport)
+      off:
+        TransportPlug.init(
+          agent: agent,
+          base_url: "http://x/a2a",
+          transport: transport,
+          authorize_task: :allow_all
+        )
     }
   end
 
-  defp rpc(opts, method, params) do
+  @auth_schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+  @auth_token "valid-token-push-notification"
+
+  # Real verify callback: accepts exactly @auth_token, rejects everything else.
+  defp verify_callback("bearer_auth", @auth_token, _conn),
+    do: {:ok, %{sub: "user-push-notification"}}
+
+  defp verify_callback(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  # Explicit authentication through the real `AshA2A.Protocol.Plug.Auth`.
+  defp authenticate(conn) do
+    auth_opts =
+      AshA2A.Protocol.Plug.Auth.init(schemes: @auth_schemes, verify: &verify_callback/3)
+
+    conn
+    |> Plug.Conn.put_req_header("authorization", "Bearer " <> @auth_token)
+    |> AshA2A.Protocol.Plug.Auth.call(auth_opts)
+  end
+
+  defp rpc_conn(method, params) do
     body = Jason.encode!(%{"jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params})
 
     :post
     |> Plug.Test.conn("/", body)
     |> Plug.Conn.put_req_header("content-type", "application/json")
+  end
+
+  defp rpc(opts, method, params) do
+    method
+    |> rpc_conn(params)
+    |> authenticate()
     |> TransportPlug.call(opts)
     |> Map.fetch!(:resp_body)
     |> Jason.decode!()
+  end
+
+  test "falsifier: an anonymous push-config set is refused 401 and stores nothing", %{
+    on: on,
+    hook: hook
+  } do
+    task_id = new_task(on)
+    strict = %{on | allow_anonymous: false}
+
+    conn =
+      "tasks/pushNotificationConfig/set"
+      |> rpc_conn(%{
+        "taskId" => task_id,
+        "pushNotificationConfig" => %{"id" => "cfg-anon", "url" => hook}
+      })
+      |> TransportPlug.call(strict)
+
+    assert conn.halted
+    assert conn.status == 401
+
+    assert rpc(on, "tasks/pushNotificationConfig/list", %{"id" => task_id})["result"] == []
   end
 
   defp message do
@@ -230,7 +283,8 @@ defmodule AshA2A.A2ATransport.PushNotificationTest do
         agent: agent,
         base_url: "http://x/a2a",
         transport: transport,
-        push_notifications: true
+        push_notifications: true,
+        authorize_task: :allow_all
       )
 
     task_id = new_task(on)
@@ -392,20 +446,15 @@ defmodule AshA2A.A2ATransport.PushNotificationTest do
     refute card.(off)["capabilities"]["pushNotifications"]
   end
 
-  defp wait_attempts(transport, task_id, n, tries \\ 100) do
-    attempts = TaskEvents.attempts(transport, task_id)
-
-    cond do
-      length(attempts) >= n ->
-        attempts
-
-      tries == 0 ->
-        flunk("expected #{n} attempts, got #{inspect(attempts)}")
-
-      true ->
-        # SLEEP-CLASS: POLL-STEP (bounded poll on delivery attempts)
-        Process.sleep(20)
-        wait_attempts(transport, task_id, n, tries - 1)
-    end
+  defp wait_attempts(transport, task_id, n) do
+    AshA2A.TestSupport.Eventually.eventually(
+      fn ->
+        attempts = TaskEvents.attempts(transport, task_id)
+        if length(attempts) >= n, do: attempts, else: nil
+      end,
+      timeout: 2_000,
+      interval: 10,
+      message: "expected #{n} delivery attempts for #{inspect(task_id)}"
+    )
   end
 end

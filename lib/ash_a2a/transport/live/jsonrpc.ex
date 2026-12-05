@@ -41,22 +41,32 @@ defmodule AshA2A.Transport.Live.JSONRPC do
   """
   @spec serve(Plug.Conn.t(), term(), term(), GenServer.server(), map()) :: Plug.Conn.t()
   def serve(conn, id, request, agent, ctx) when is_map(request) do
-    card = GenServer.call(agent, :get_agent_card)
+    case fetch_card(agent) do
+      {:error, :unavailable} ->
+        reply(conn, id, {:error, Error.internal_error("agent unavailable")})
 
-    cond do
-      not Live.capability?(card, :streaming) ->
-        reply(conn, id, {:error, unsupported()})
+      {:ok, card} ->
+        cond do
+          not Live.capability?(card, :streaming) ->
+            reply(conn, id, {:error, unsupported()})
 
-      uplink?(agent, ctx, request) ->
-        uplink(conn, id, request, agent, ctx)
+          uplink?(agent, ctx, request) ->
+            uplink(conn, id, request, agent, ctx)
 
-      true ->
-        downlink(conn, id, request, agent, ctx)
+          true ->
+            downlink(conn, id, request, agent, ctx)
+        end
     end
   end
 
   def serve(conn, id, _request, _agent, _ctx),
     do: reply(conn, id, {:error, Error.invalid_params("params must be a StreamRequest object")})
+
+  defp fetch_card(agent) do
+    {:ok, GenServer.call(agent, :get_agent_card, 5_000)}
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
 
   defp unsupported,
     do: Error.unsupported_operation("SendLiveMessage requires capabilities.streaming")
@@ -160,13 +170,13 @@ defmodule AshA2A.Transport.Live.JSONRPC do
   # stream starts.
   defp known_task(agent, ctx, %{"subscribe" => %{}}, payload) do
     with id when is_binary(id) <- Map.get(payload, :task_id) || Map.get(payload, :id),
-         {:ok, _task} <- GenServer.call(agent, {:ash_a2a_get_task, ctx.principal, id}) do
+         {:ok, _task} <- GenServer.call(agent, {:ash_a2a_get_task, ctx.principal, id}, 5_000) do
       :ok
     else
       _ -> {:error, Error.task_not_found()}
     end
   catch
-    :exit, _ -> {:error, Error.task_not_found()}
+    :exit, _ -> {:error, Error.internal_error("agent unavailable")}
   end
 
   defp known_task(_agent, _ctx, _request, _payload), do: :ok
@@ -182,7 +192,10 @@ defmodule AshA2A.Transport.Live.JSONRPC do
         loop(conn, id, v11?, 0)
 
       {:a2a_live, _sid, event} ->
-        conn |> raw_frame(id, Live.encode(event)) |> loop(id, v11?, 0)
+        case raw_frame(conn, id, Live.encode(event)) do
+          {:ok, conn} -> loop(conn, id, v11?, 0)
+          {:error, conn} -> conn
+        end
 
       {:a2a_live_closed, _sid, _reason} ->
         conn
@@ -201,20 +214,24 @@ defmodule AshA2A.Transport.Live.JSONRPC do
 
   defp frame(conn, id, struct) do
     {:ok, encoded} = AshA2A.Protocol.JSON.encode_stream_response(struct)
-    raw_frame(conn, id, encoded)
+
+    case raw_frame(conn, id, encoded) do
+      {:ok, conn} -> conn
+      {:error, conn} -> conn
+    end
   end
 
   defp raw_frame(conn, id, encoded) do
     case AshA2A.Protocol.DowngradeWire.frame(conn, encoded) do
       :drop ->
-        conn
+        {:ok, conn}
 
       {:ok, encoded} ->
         data = "data: " <> Jason.encode!(Response.success(id, encoded)) <> "\n\n"
 
         case chunk(conn, data) do
-          {:ok, conn} -> conn
-          {:error, _closed} -> conn
+          {:ok, conn} -> {:ok, conn}
+          {:error, _closed} -> {:error, conn}
         end
     end
   end

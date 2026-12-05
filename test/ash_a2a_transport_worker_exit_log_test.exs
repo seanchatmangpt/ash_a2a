@@ -73,7 +73,15 @@ defmodule AshA2A.Transport.WorkerExitLogTest do
       end
     end)
 
-    %{plug_opts: AshA2A.Protocol.Plug.init(agent: name, base_url: "http://localhost:4104/a2a")}
+    %{
+      agent_name: name,
+      plug_opts:
+        AshA2A.Protocol.Plug.init(
+          agent: name,
+          base_url: "http://localhost:4104/a2a",
+          authorize_task: :allow_all
+        )
+    }
   end
 
   defp rpc(plug_opts, method, params) do
@@ -90,10 +98,65 @@ defmodule AshA2A.Transport.WorkerExitLogTest do
       |> Plug.Test.conn("/", body)
       |> Plug.Conn.put_req_header("content-type", "application/json")
       |> Plug.Conn.put_req_header("a2a-version", "1.0")
+      |> authenticate()
       |> AshA2A.Protocol.Plug.call(plug_opts)
 
     assert conn.status == 200
     Jason.decode!(conn.resp_body)
+  end
+
+  # Explicit transport authentication (`allow_anonymous` is false suite-wide): a
+  # real Bearer credential verified by a real AshA2A.Protocol.Plug.Auth pass.
+  defp authenticate(conn) do
+    opts =
+      AshA2A.Protocol.Plug.Auth.init(
+        schemes: %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}},
+        verify: fn
+          "bearer_auth", "w06-valid-token", _conn -> {:ok, %{id: "w06-user"}}
+          _scheme, _credential, _conn -> {:error, "invalid token"}
+        end
+      )
+
+    conn
+    |> Plug.Conn.put_req_header("authorization", "Bearer w06-valid-token")
+    |> AshA2A.Protocol.Plug.Auth.call(opts)
+  end
+
+  # Observable quiescence: the agent's linked Task.Supervisor (held in the agent
+  # process dictionary) has no live worker or watcher child left, so every
+  # worker_exit report that was going to be logged has been emitted. Then the
+  # logger is flushed. Deadline-bounded; flunks if workers never drain.
+  defp await_workers_drained(agent_name) do
+    deadline = System.monotonic_time(:millisecond) + 5_000
+    do_await_drained(Process.whereis(agent_name), deadline)
+    Logger.flush()
+  end
+
+  defp do_await_drained(agent, deadline) do
+    {:dictionary, dict} = Process.info(agent, :dictionary)
+
+    live =
+      for {_k, sup} <- dict, is_pid(sup), Process.alive?(sup), reduce: 0 do
+        acc ->
+          try do
+            acc + length(Task.Supervisor.children(sup))
+          catch
+            :exit, _ -> acc
+          end
+      end
+
+    cond do
+      live == 0 ->
+        :ok
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        flunk("agent worker supervisor still has #{live} live children at the deadline")
+
+      true ->
+        # SLEEP-CLASS: POLL-STEP (deadline-bounded poll on supervisor children)
+        Process.sleep(5)
+        do_await_drained(agent, deadline)
+    end
   end
 
   defp send_params(skill, extra \\ %{}) do
@@ -109,7 +172,8 @@ defmodule AshA2A.Transport.WorkerExitLogTest do
   defp task_of(%{"result" => %{"task" => task}}), do: task
   defp task_of(%{"result" => %{"id" => _} = task}), do: task
 
-  test "sends that complete normally log no worker_exit error", %{plug_opts: plug_opts} do
+  test "sends that complete normally log no worker_exit error",
+       %{plug_opts: plug_opts, agent_name: agent_name} do
     log =
       capture_log(fn ->
         for _ <- 1..300 do
@@ -117,8 +181,8 @@ defmodule AshA2A.Transport.WorkerExitLogTest do
           assert task["status"]["state"] == "TASK_STATE_COMPLETED"
         end
 
-        # The worker watchers report asynchronously; let any report land.
-        Process.sleep(100)
+        # The worker watchers report asynchronously; wait for them to drain.
+        await_workers_drained(agent_name)
       end)
 
     refute log =~ "worker_exit"
@@ -126,7 +190,7 @@ defmodule AshA2A.Transport.WorkerExitLogTest do
   end
 
   test "canceling a task while its handler runs logs no worker_exit error",
-       %{plug_opts: plug_opts} do
+       %{plug_opts: plug_opts, agent_name: agent_name} do
     log =
       capture_log(fn ->
         task =
@@ -139,7 +203,7 @@ defmodule AshA2A.Transport.WorkerExitLogTest do
 
         canceled = plug_opts |> rpc("tasks/cancel", %{"id" => task["id"]}) |> task_of()
         assert canceled["status"]["state"] == "TASK_STATE_CANCELED"
-        Process.sleep(100)
+        await_workers_drained(agent_name)
       end)
 
     refute log =~ "worker_exit"

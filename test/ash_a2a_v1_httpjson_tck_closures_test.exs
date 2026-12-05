@@ -41,6 +41,47 @@ defmodule AshA2A.Transport.HTTPJSON.TCKClosuresTest.EchoAgent do
     name: "httpjson_tck_closures_agent"
 end
 
+defmodule AshA2A.Transport.HTTPJSON.TCKClosuresTest.AuthedBinding do
+  @moduledoc """
+  Real explicit-authentication front for the HTTP+JSON binding: the real
+  `AshA2A.Protocol.Plug.Auth` verifies a Bearer credential (real verify
+  callback) and only then hands the conn to the real
+  `AshA2A.Transport.HTTPJSON`. Anonymous callers are refused 401 by `Auth`.
+  """
+
+  @behaviour Plug
+
+  @token "valid-token-httpjson-tck-closures"
+  @schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+
+  @doc "The one credential the verify callback accepts."
+  def token, do: @token
+
+  @doc false
+  def verify("bearer_auth", @token, _conn), do: {:ok, %{sub: "user-httpjson-tck-closures"}}
+  def verify(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  @impl Plug
+  def init(opts) do
+    %{
+      auth:
+        AshA2A.Protocol.Plug.Auth.init(
+          schemes: @schemes,
+          verify: &__MODULE__.verify/3,
+          error_format: :http_json
+        ),
+      http_json: AshA2A.Transport.HTTPJSON.init(opts)
+    }
+  end
+
+  @impl Plug
+  def call(conn, %{auth: auth, http_json: http_json}) do
+    conn = AshA2A.Protocol.Plug.Auth.call(conn, auth)
+
+    if conn.halted, do: conn, else: AshA2A.Transport.HTTPJSON.call(conn, http_json)
+  end
+end
+
 defmodule AshA2A.Transport.HTTPJSON.TCKClosuresTest do
   @moduledoc """
   Lane G-P court: the A2A v1.0 HTTP+JSON/REST binding's TCK-closure surface
@@ -82,7 +123,7 @@ defmodule AshA2A.Transport.HTTPJSON.TCKClosuresTest do
 
   alias AshA2A.Test.EphemeralHttp
 
-  alias AshA2A.Transport.HTTPJSON, as: Binding
+  alias AshA2A.Transport.HTTPJSON.TCKClosuresTest.AuthedBinding
 
   @error_info "type.googleapis.com/google.rpc.ErrorInfo"
 
@@ -92,23 +133,40 @@ defmodule AshA2A.Transport.HTTPJSON.TCKClosuresTest do
     {_sup, _registry} =
       AshA2A.Test.AgentSupervisorCase.start_supervised_agents!(__MODULE__, [agent])
 
-    plug_opts = Binding.init(agent: agent, base_url: "http://127.0.0.1/fixture")
-
-    %{server: EphemeralHttp.start!({Binding, plug_opts})}
+    %{
+      server:
+        EphemeralHttp.start!({AuthedBinding, agent: agent, base_url: "http://127.0.0.1/fixture"})
+    }
   end
 
   # -- helpers ----------------------------------------------------------------
+
+  defp auth_headers, do: [{"authorization", "Bearer " <> AuthedBinding.token()}]
 
   defp message_map(text) do
     AshA2A.Protocol.JSON.encode!(AshA2A.Protocol.Message.new_user(text))
   end
 
   defp post_json!(server, path, body, headers \\ []) do
-    Req.post!(url: server.base_url <> path, json: body, headers: headers)
+    Req.post!(url: server.base_url <> path, json: body, headers: auth_headers() ++ headers)
   end
 
   defp get!(server, path) do
-    Req.get!(url: server.base_url <> path)
+    Req.get!(url: server.base_url <> path, headers: auth_headers())
+  end
+
+  test "falsifier: an anonymous caller is refused 401 UNAUTHENTICATED before any route", %{
+    server: server
+  } do
+    resp =
+      Req.post!(
+        url: server.base_url <> "/message:send",
+        json: %{"message" => message_map("anonymous")}
+      )
+
+    assert resp.status == 401
+
+    assert %{"error" => %{"code" => 401, "status" => "UNAUTHENTICATED"}} = resp.body
   end
 
   defp send_message!(server, text) do
@@ -245,7 +303,7 @@ defmodule AshA2A.Transport.HTTPJSON.TCKClosuresTest do
       Req.post!(
         url: server.base_url <> "/message:stream",
         json: %{"message" => message_map("stream me")},
-        headers: [{"accept", "text/event-stream"}],
+        headers: auth_headers() ++ [{"accept", "text/event-stream"}],
         decode_body: false
       )
 
@@ -299,7 +357,7 @@ defmodule AshA2A.Transport.HTTPJSON.TCKClosuresTest do
         case method do
           :post -> post_json!(server, path, %{"url" => "https://example.com"})
           :get -> get!(server, path)
-          :delete -> Req.delete!(url: server.base_url <> path)
+          :delete -> Req.delete!(url: server.base_url <> path, headers: auth_headers())
         end
 
       assert resp.status == 400, "#{method} #{path}"

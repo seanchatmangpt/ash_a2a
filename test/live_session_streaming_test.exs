@@ -146,9 +146,24 @@ defmodule AshA2A.LiveSessionStreamingTest do
     agent = start_agent(LiveAgent)
     {session, sid, task} = open_bound_on_ask(agent)
 
-    assert :ok = Live.uplink(session, %{"subscribe" => %{"taskId" => task.id}})
+    assert :ok = Live.uplink(session, %{"subscribe" => %{"id" => task.id}})
     assert_receive {:a2a_live, ^sid, %StreamError{code: "FAILED_PRECONDITION"}}, 2_000
     assert Process.alive?(session)
+  end
+
+  test "JSON-RPC SendLiveMessage returns internal error when agent is unreachable" do
+    dead_agent = spawn(fn -> :ok end)
+    ref = Process.monitor(dead_agent)
+    assert_receive {:DOWN, ^ref, :process, ^dead_agent, _}
+
+    conn =
+      :post
+      |> Plug.Test.conn("/", "")
+      |> AshA2A.Transport.Live.JSONRPC.serve(1, %{}, dead_agent, %{})
+
+    assert conn.status == 200
+    body = Jason.decode!(conn.resp_body)
+    assert body["error"]["code"] == -32603
   end
 
   test "unknown payload kind and malformed requests are StreamErrors" do

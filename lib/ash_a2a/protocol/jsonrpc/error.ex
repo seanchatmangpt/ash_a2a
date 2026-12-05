@@ -2,10 +2,10 @@ defmodule AshA2A.Protocol.JSONRPC.Error do
   @moduledoc """
   JSON-RPC 2.0 error with A2A-specific error codes.
 
-  Provides a struct and named constructors for the 14 error codes defined by
-  the A2A protocol (5 standard JSON-RPC + 9 A2A-specific).
+  Provides a struct and named constructors for the 15 error codes defined by
+  the A2A v1.1 protocol (5 standard JSON-RPC + 10 A2A-specific).
 
-  A2A-specific errors (-32001..-32009) serialize with a `google.rpc.ErrorInfo`
+  A2A-specific errors (-32001..-32010) serialize with a `google.rpc.ErrorInfo`
   object inside a `"data"` array, as the spec requires. Invalid params
   (-32602) also carries an `ErrorInfo` (reason `INVALID_PARAMS`); the other 4
   standard JSON-RPC codes have no defined `reason` and keep free-form `data`

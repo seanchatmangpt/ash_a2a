@@ -71,14 +71,13 @@ defmodule AshA2A.Transport.Runtime do
   @tenant_key "ash_a2a.tenant"
   @in_flight_key :ash_a2a_in_flight
   @workers_key :ash_a2a_in_flight_workers
-  @buckets_key :ash_a2a_rate_buckets
   @max_buckets 10_000
   @sweep_key :ash_a2a_orphan_sweep
   @sweep_msg :ash_a2a_orphan_sweep
   @default_sweep_interval_ms 10_000
   @default_lease_ms 60_000
 
-  @defaults [mode: :async, max_in_flight: 256, rate_limit: nil]
+  @defaults [mode: :async, max_in_flight: 256, rate_limit: nil, max_tasks: 10_000]
 
   @doc "Typed refusal codes returned by this runtime, classified for S42 totality."
   @spec __sa2a_refusal_codes__() :: %{atom() => atom()}
@@ -187,7 +186,9 @@ defmodule AshA2A.Transport.Runtime do
     immediate? = Keyword.get(opts, :return_immediately, false) == true
     continuing? = Keyword.get(opts, :task_id) != nil
 
-    with :ok <- check_rate(caller, config),
+    {rate_result, state} = check_rate(caller, config, state)
+
+    with :ok <- rate_result,
          :ok <- check_capacity(config),
          :ok <- validate_input_modes(module, message, opts, config),
          {:ok, updates} <- admit_artifact_updates(module, opts),
@@ -216,7 +217,7 @@ defmodule AshA2A.Transport.Runtime do
         # whatever `return_immediately` says: there is no task to return
         # first. Should the handler answer otherwise after all (a refusal, a
         # request for input), `finish/6` stores the task then.
-        put_ephemeral(task)
+        state = put_ephemeral(state, task)
         spawn_worker(fn -> run_handler(module, message, context(task)) end, task, from, wire?)
         {:noreply, state}
       else
@@ -233,21 +234,45 @@ defmodule AshA2A.Transport.Runtime do
 
   defp message_only?(_module, _message, _continuing?, _updates), do: false
 
-  @ephemeral_key :ash_a2a_message_only_tasks
+  # Runtime bookkeeping lives in `state.runtime` (threaded through the GenServer
+  # callbacks), never the process dictionary: keys `:ephemeral` (message-only
+  # tasks by id), `:modes` (accepted output modes by task id), `:limit`
+  # (effective retention limit), `:buckets` (rate-limit token buckets).
+  defp rt_get(state, key, default), do: Map.get(state.runtime, key, default)
+  defp rt_put(state, key, value), do: %{state | runtime: Map.put(state.runtime, key, value)}
 
-  defp put_ephemeral(task),
-    do: Process.put(@ephemeral_key, Map.put(Process.get(@ephemeral_key, %{}), task.id, task))
+  defp put_ephemeral(state, task),
+    do: rt_put(state, :ephemeral, Map.put(rt_get(state, :ephemeral, %{}), task.id, task))
 
-  defp pop_ephemeral(task_id) do
-    {task, rest} = Map.pop(Process.get(@ephemeral_key, %{}), task_id)
-    if task, do: Process.put(@ephemeral_key, rest)
-    task
+  defp pop_ephemeral(state, task_id) do
+    {task, rest} = Map.pop(rt_get(state, :ephemeral, %{}), task_id)
+    {task, rt_put(state, :ephemeral, rest)}
   end
 
   defp admit_task(module, config, message, task, opts, from, state, wire?, immediate?) do
-    remember_output_modes(task, opts)
-    state = state |> State.put_task(task) |> State.track_context(task)
+    limit = retention_limit(config)
 
+    # An unpersisted task is never admitted: the caller gets a typed internal
+    # error (no store term leaked) and no worker/notification runs.
+    case State.put_task_checked(state, task) do
+      {:ok, stored} ->
+        stored = remember_output_modes(stored, task, opts)
+        stored = rt_put(stored, :limit, limit)
+
+        stored =
+          stored
+          |> State.track_context(task)
+          |> enforce_retention(limit)
+
+        admit_stored_task(module, config, message, task, opts, from, stored, wire?, immediate?)
+
+      {:error, reason} ->
+        error = SafeError.internal(:internal_error, {:task_store_write_failed, reason})
+        {:reply, wire_reply({:error, error}, wire?), state}
+    end
+  end
+
+  defp admit_stored_task(module, config, message, task, opts, from, state, wire?, immediate?) do
     # `subscribe: pid` (with `return_immediately`): the pid joins the task's
     # subscriber fan-out in the step that stores the task, so it is shown
     # every later mutation (admit-first streaming).
@@ -344,9 +369,13 @@ defmodule AshA2A.Transport.Runtime do
 
     :ok
   rescue
-    _ -> :ok
+    e ->
+      Logger.warning("A2A message-update publish failed: #{inspect(e.__struct__)}")
+      :ok
   catch
-    _, _ -> :ok
+    kind, _ ->
+      Logger.warning("A2A message-update publish failed: #{inspect(kind)}")
+      :ok
   end
 
   @doc "The `Event.MessageUpdate` for a client message, stamped with the task's generation."
@@ -407,22 +436,27 @@ defmodule AshA2A.Transport.Runtime do
     AshA2A.Protocol.InputModeValidator.validate_input(message, card, vopts)
   end
 
-  @modes_key :ash_a2a_accepted_output_modes
-
-  defp remember_output_modes(task, opts) do
+  defp remember_output_modes(state, task, opts) do
     case Keyword.get(opts, :accepted_output_modes) do
       [_ | _] = modes ->
-        Process.put(@modes_key, Map.put(Process.get(@modes_key, %{}), task.id, modes))
+        rt_put(state, :modes, Map.put(rt_get(state, :modes, %{}), task.id, modes))
 
       _ ->
-        :ok
+        state
     end
   end
 
-  defp apply_output_modes(task) do
-    {modes, rest} = Map.pop(Process.get(@modes_key, %{}), task.id)
-    Process.put(@modes_key, rest)
+  # Removes and returns the modes remembered for `task_id` (cleanup on every
+  # completion path, so an unconsumed entry cannot outlive its task).
+  defp pop_output_modes(state, task_id) do
+    {modes, rest} = Map.pop(rt_get(state, :modes, %{}), task_id)
+    {modes, rt_put(state, :modes, rest)}
+  end
 
+  defp drop_output_modes(state, ids),
+    do: rt_put(state, :modes, Map.drop(rt_get(state, :modes, %{}), ids))
+
+  defp apply_output_modes(task, modes) do
     case AshA2A.Protocol.InputModeValidator.apply_output_modes(task, modes) do
       {:ok, %AshA2A.Protocol.Task{} = filtered} -> filtered
       _ -> task
@@ -574,19 +608,19 @@ defmodule AshA2A.Transport.Runtime do
       else: :ok
   end
 
-  defp check_rate(caller, config) do
+  defp check_rate(caller, config, state) do
     case Keyword.get(config, :rate_limit) do
       {capacity, per_ms} when is_integer(capacity) and capacity > 0 and per_ms > 0 ->
-        take_token(caller, capacity, per_ms)
+        take_token(caller, capacity, per_ms, state)
 
       _off ->
-        :ok
+        {:ok, state}
     end
   end
 
-  defp take_token(caller, capacity, per_ms) do
+  defp take_token(caller, capacity, per_ms, state) do
     now = System.monotonic_time(:millisecond)
-    buckets = Process.get(@buckets_key, %{})
+    buckets = rt_get(state, :buckets, %{})
     {tokens, last} = Map.get(buckets, caller, {capacity * 1.0, now})
     tokens = min(capacity * 1.0, tokens + (now - last) * capacity / per_ms)
 
@@ -600,8 +634,7 @@ defmodule AshA2A.Transport.Runtime do
         do: prune(buckets, capacity, per_ms, now),
         else: buckets
 
-    Process.put(@buckets_key, buckets)
-    result
+    {result, rt_put(state, :buckets, buckets)}
   end
 
   defp prune(buckets, capacity, per_ms, now) do
@@ -614,6 +647,8 @@ defmodule AshA2A.Transport.Runtime do
 
   defp in_flight, do: Process.get(@in_flight_key, %{})
 
+  @worker_go_deadline_ms 5_000
+
   defp spawn_worker(handler, task, from, wire?) when is_function(handler, 0) do
     parent = self()
     callers = [parent | Process.get(:"$callers", [])]
@@ -623,15 +658,29 @@ defmodule AshA2A.Transport.Runtime do
     # it runs the handler, so the watcher's monitor is always in place first.
     # (A handler that answered before the watcher monitored it used to yield a
     # `:noproc` DOWN, logged as a spurious `{:worker_exit, :noproc}` error.)
-    pid =
-      spawn(fn ->
-        receive do
-          {:ash_a2a_worker_go, ^token} -> :ok
-        end
+    # J2-08: workers and watchers run under the agent's own linked
+    # `Task.Supervisor` (`worker_supervisor/0`): crashes are reported by the
+    # supervisor, and agent shutdown takes the supervisor and every child
+    # down with it.
+    sup = worker_supervisor()
 
-        Process.put(:"$callers", callers)
-        send(parent, {:ash_a2a_task_done, token, handler.()})
-      end)
+    {:ok, pid} =
+      Task.Supervisor.start_child(
+        sup,
+        fn ->
+          # Bounded wait: if no watcher ever releases this worker (watcher
+          # start failed, supervisor died) it exits instead of blocking.
+          receive do
+            {:ash_a2a_worker_go, ^token} -> :ok
+          after
+            @worker_go_deadline_ms -> exit(:watcher_unavailable)
+          end
+
+          Process.put(:"$callers", callers)
+          send(parent, {:ash_a2a_task_done, token, handler.()})
+        end,
+        restart: :temporary
+      )
 
     mref = Process.monitor(pid)
 
@@ -657,25 +706,162 @@ defmodule AshA2A.Transport.Runtime do
     # The watcher also monitors the agent itself: if the agent dies the
     # worker is killed, so no handler keeps running (and acting) with no one
     # left to receive its result.
-    spawn(fn ->
-      wref = Process.monitor(pid)
-      pref = Process.monitor(parent)
-      send(pid, {:ash_a2a_worker_go, token})
+    watcher =
+      Task.Supervisor.start_child(
+        sup,
+        fn ->
+          wref = Process.monitor(pid)
+          pref = Process.monitor(parent)
+          send(pid, {:ash_a2a_worker_go, token})
 
-      receive do
-        {:DOWN, ^wref, _, _, :normal} ->
-          :ok
+          receive do
+            {:DOWN, ^wref, _, _, :normal} ->
+              :ok
 
-        {:DOWN, ^wref, _, _, reason} ->
-          send(parent, {:ash_a2a_worker_down, token, reason})
+            {:DOWN, ^wref, _, _, reason} ->
+              send(parent, {:ash_a2a_worker_down, token, reason})
 
-        {:DOWN, ^pref, _, _, _} ->
-          Process.exit(pid, :kill)
-      end
-    end)
+            {:DOWN, ^pref, _, _, _} ->
+              Process.exit(pid, :kill)
+          end
+        end,
+        restart: :temporary
+      )
 
     Process.put(@in_flight_key, Map.put(in_flight(), token, {mref, from, task.id, wire?}))
     Process.put(@workers_key, Map.put(Process.get(@workers_key, %{}), token, pid))
+
+    # No watcher: nothing would report this worker's death, so kill it and
+    # deliver the typed failure through the same message the watcher uses.
+    case watcher do
+      {:ok, _pid} ->
+        :ok
+
+      _failed ->
+        Process.exit(pid, :kill)
+        send(parent, {:ash_a2a_worker_down, token, :watcher_unavailable})
+    end
+  end
+
+  @sup_key :ash_a2a_worker_supervisor
+
+  @doc """
+  The calling agent's worker `Task.Supervisor` (J2-08), started on demand and
+  linked to the agent: when the agent stops, the supervisor and every handler
+  worker/watcher under it stop too. Must be called from the agent process.
+  """
+  @spec worker_supervisor() :: pid()
+  def worker_supervisor do
+    case Process.get(@sup_key) do
+      pid when is_pid(pid) ->
+        if Process.alive?(pid), do: pid, else: start_worker_supervisor()
+
+      _ ->
+        start_worker_supervisor()
+    end
+  end
+
+  defp start_worker_supervisor do
+    {:ok, pid} = Task.Supervisor.start_link()
+    Process.put(@sup_key, pid)
+    pid
+  end
+
+  @default_max_tasks 10_000
+
+  @doc """
+  Bounded in-memory task retention (J2-07). The limit is `:max_tasks` in the
+  execution config (`config :ash_a2a, :execution, max_tasks: n`, or per agent
+  `execution: [max_tasks: n]`); default #{@default_max_tasks}; `nil`/`:infinity`
+  disables. When the agent holds more tasks than the limit, the oldest
+  terminal tasks (by status timestamp) are evicted first; non-terminal tasks
+  are never evicted. With an external `task_store` an evicted task is still
+  readable from the store; without one it is gone.
+  """
+  @spec retention_limit(keyword()) :: pos_integer() | nil
+  def retention_limit(config) do
+    case Keyword.get(config, :max_tasks, @default_max_tasks) do
+      n when is_integer(n) and n > 0 -> n
+      _ -> nil
+    end
+  end
+
+  @doc false
+  @spec enforce_retention(State.t(), pos_integer() | nil) :: State.t()
+  def enforce_retention(state, limit) when is_integer(limit) do
+    excess = map_size(state.tasks) - limit
+
+    if excess > 0 do
+      evict =
+        state.tasks
+        |> Enum.filter(fn {_id, task} -> AshA2A.Protocol.Task.terminal?(task) end)
+        |> Enum.sort_by(fn {_id, task} -> status_micros(task) end)
+        |> Enum.take(excess)
+        |> Enum.map(&elem(&1, 0))
+
+      drop_tasks(state, evict)
+    else
+      state
+    end
+  end
+
+  def enforce_retention(state, _no_limit), do: state
+
+  defp status_micros(%{status: %{timestamp: %DateTime{} = ts}}),
+    do: DateTime.to_unix(ts, :microsecond)
+
+  # An unparseable/missing timestamp sorts as NEWEST so such a task is kept,
+  # never silently evicted first.
+  defp status_micros(_task), do: :infinity_newest
+
+  defp drop_tasks(state, []), do: state
+
+  defp drop_tasks(state, ids) do
+    gone = MapSet.new(ids)
+
+    push_configs =
+      Map.reject(state.push_configs, fn {{task_id, _config_id}, _cfg} ->
+        MapSet.member?(gone, task_id)
+      end)
+
+    state = drop_output_modes(state, ids)
+
+    contexts =
+      state.contexts
+      |> Map.new(fn {ctx, task_ids} ->
+        {ctx, Enum.reject(task_ids, &MapSet.member?(gone, &1))}
+      end)
+      |> Map.reject(fn {_ctx, task_ids} -> task_ids == [] end)
+
+    state = Enum.reduce(ids, state, &State.drop_subscribers(&2, &1))
+
+    state = %{
+      state
+      | tasks: Map.drop(state.tasks, ids),
+        contexts: contexts,
+        push_configs: push_configs
+    }
+
+    # Parked long-polls for evicted ids are answered now (their task lookup
+    # yields the typed not-found error, as for any missing task).
+    wake_waiters(state)
+  end
+
+  @doc false
+  # The agent's effective retention limit: the per-agent value recorded at
+  # admission, else the application-env limit.
+  @spec current_retention_limit(State.t()) :: pos_integer() | nil
+  def current_retention_limit(state) do
+    case rt_get(state, :limit, :unset) do
+      :unset -> retention_limit(config([]))
+      limit -> limit
+    end
+  end
+
+  # After a task settles: wake parked waiters, then apply the retention cap
+  # using the limit recorded at admission (per-agent, else app-env).
+  defp settle(state) do
+    state |> wake_waiters() |> enforce_retention(current_retention_limit(state))
   end
 
   @doc """
@@ -717,6 +903,7 @@ defmodule AshA2A.Transport.Runtime do
 
           case State.put_task_checked(state, canceled) do
             {:ok, state} ->
+              state = drop_output_modes(state, [task_id])
               kill_worker(token)
               _ = pop_in_flight(token)
               Process.demonitor(mref, [:flush])
@@ -726,11 +913,7 @@ defmodule AshA2A.Transport.Runtime do
 
               AshA2A.Protocol.PushNotification.deliver(state, canceled)
 
-              snapshot = AshA2A.Protocol.Task.strip_stream_metadata(canceled)
-
-              for pid <- State.subscribers_for(state, canceled.id) do
-                send(pid, {:a2a_task_event, canceled.id, snapshot})
-              end
+              state = AshA2A.Protocol.Agent.notify_subscribers(state, canceled)
 
               {:reply, :ok, state |> State.drop_subscribers(canceled.id) |> wake_waiters()}
 
@@ -1044,7 +1227,9 @@ defmodule AshA2A.Transport.Runtime do
   end
 
   defp finish(task_id, from, reply, state, mode, wire?) do
-    case pop_ephemeral(task_id) do
+    {ephemeral, state} = pop_ephemeral(state, task_id)
+
+    case ephemeral do
       nil ->
         finish_stored(task_id, from, reply, state, mode, wire?)
 
@@ -1058,13 +1243,23 @@ defmodule AshA2A.Transport.Runtime do
           _not_a_message ->
             # The handler did not answer with a Message after all: the task
             # exists from here on and carries that answer.
-            state = state |> State.put_task(task) |> State.track_context(task)
-            finish_stored(task_id, from, reply, state, mode, wire?)
+            case State.put_task_checked(state, task) do
+              {:ok, state} ->
+                state = State.track_context(state, task)
+                finish_stored(task_id, from, reply, state, mode, wire?)
+
+              {:error, reason} ->
+                store_write_failed(mode, from, reason, state, wire?)
+            end
         end
     end
   end
 
   defp finish_stored(task_id, from, reply, state, mode, wire?) do
+    # Consumed on every path (completion, already-terminal, not-found, message
+    # reply) so remembered output modes never outlive the task's worker.
+    {modes, state} = pop_output_modes(state, task_id)
+
     case State.get_task(state, task_id) do
       {:ok, task} ->
         if AshA2A.Protocol.Task.terminal?(task) do
@@ -1090,9 +1285,18 @@ defmodule AshA2A.Transport.Runtime do
                 |> maybe_wrap_stream()
                 |> drop_terminal_auth()
 
-              state = State.put_task(state, task)
-              message = %{AshA2A.Protocol.Message.new_agent(parts) | context_id: task.context_id}
-              respond(mode, from, {:ok, message}, state, wire?)
+              case State.put_task_checked(state, task) do
+                {:ok, state} ->
+                  message = %{
+                    AshA2A.Protocol.Message.new_agent(parts)
+                    | context_id: task.context_id
+                  }
+
+                  respond(mode, from, {:ok, message}, state, wire?)
+
+                {:error, reason} ->
+                  store_write_failed(mode, from, reason, state, wire?)
+              end
 
             _ ->
               task =
@@ -1100,46 +1304,14 @@ defmodule AshA2A.Transport.Runtime do
                 |> apply_reply(reply)
                 |> maybe_wrap_stream()
                 |> drop_terminal_auth()
-                |> apply_output_modes()
+                |> apply_output_modes(modes)
 
-              state = State.put_task(state, task)
-              drain_detached_stream(task, from)
+              case State.put_task_checked(state, task) do
+                {:ok, state} ->
+                  finish_persisted(task, reply, from, state, mode, wire?)
 
-              # STREAM-SUB-002: a transition persisted here is wire-observable
-              # (SSE resubscribe subscribers and registered push webhooks must
-              # see it) — mirror the ported protocol agent's completion fold
-              # (`apply_default_result`) exactly; finish/5 previously
-              # persisted the task silently.
-              AshA2A.Protocol.PushNotification.deliver(state, task)
-
-              state =
-                case AshA2A.Protocol.Agent.State.subscribers_for(state, task.id) do
-                  [] ->
-                    state
-
-                  pids ->
-                    snapshot = AshA2A.Protocol.Task.strip_stream_metadata(task)
-
-                    for pid <- pids do
-                      send(pid, {:a2a_task_event, task.id, snapshot})
-                    end
-
-                    state
-                end
-
-              # InvalidAgentResponseError (-32006): the task is stored failed,
-              # and the caller is answered with the error, not the task.
-              result =
-                case reply do
-                  {:invalid_agent_response, detail} -> {:error, {:invalid_agent_response, detail}}
-                  _ -> {:ok, task}
-                end
-
-              if AshA2A.Protocol.Task.terminal?(task) do
-                state = AshA2A.Protocol.Agent.State.drop_subscribers(state, task.id)
-                respond(mode, from, result, state, wire?)
-              else
-                respond(mode, from, result, state, wire?)
+                {:error, reason} ->
+                  store_write_failed(mode, from, reason, state, wire?)
               end
           end
         end
@@ -1147,6 +1319,42 @@ defmodule AshA2A.Transport.Runtime do
       {:error, :not_found} ->
         respond(mode, from, {:error, :not_found}, state, wire?)
     end
+  end
+
+  # The task write failed: nothing is delivered or notified (the task was
+  # never stored, so `tasks/get` cannot show it) and the caller is answered
+  # with the typed internal error, never the raw store term.
+  defp store_write_failed(mode, from, reason, state, wire?) do
+    error = SafeError.internal(:internal_error, {:task_store_write_failed, reason})
+    respond(mode, from, {:error, error}, state, wire?)
+  end
+
+  defp finish_persisted(task, reply, from, state, mode, wire?) do
+    drain_detached_stream(task, from)
+
+    # STREAM-SUB-002: a transition persisted here is wire-observable
+    # (SSE resubscribe subscribers and registered push webhooks must
+    # see it) — mirror the ported protocol agent's completion fold
+    # (`apply_default_result`) exactly. Only reached once the store
+    # accepted the write.
+    AshA2A.Protocol.PushNotification.deliver(state, task)
+
+    state = AshA2A.Protocol.Agent.notify_subscribers(state, task)
+
+    # InvalidAgentResponseError (-32006): the task is stored failed,
+    # and the caller is answered with the error, not the task.
+    result =
+      case reply do
+        {:invalid_agent_response, detail} -> {:error, {:invalid_agent_response, detail}}
+        _ -> {:ok, task}
+      end
+
+    state =
+      if AshA2A.Protocol.Task.terminal?(task),
+        do: AshA2A.Protocol.Agent.State.drop_subscribers(state, task.id),
+        else: state
+
+    respond(mode, from, result, state, wire?)
   end
 
   # returnImmediately: the caller was already answered with the stored task.
@@ -1316,13 +1524,46 @@ defmodule AshA2A.Transport.Runtime do
 
     spawn(fn ->
       Process.put(:"$callers", callers)
-      Stream.run(stream)
+      run_drainer(stream)
     end)
 
     :ok
   end
 
   defp drain_detached_stream(_task, _from), do: :ok
+
+  @doc """
+  Body of the detached stream drainer: runs `stream` to completion.
+
+  A `store_chunk` call exit (agent gone, or a call timeout while the agent is
+  busy) is caught, logged as a bounded string under a fresh ref, and ends the
+  drainer cleanly. The wrapped stream's `after_fun` has already run on the way
+  out and cast `{:stream_done, ..., :incomplete}`, so a live agent folds the
+  task as `:failed` (typed, never stuck `:working`); a dead agent has nothing
+  left to fold. No retry: a timed-out call may still be queued in the agent,
+  and re-sending would duplicate the chunk mutation.
+  """
+  @spec run_drainer(Enumerable.t()) :: :ok
+  def run_drainer(stream) do
+    Stream.run(stream)
+    :ok
+  catch
+    :exit, reason ->
+      ref = AshA2A.Protocol.ID.generate("drn")
+
+      Logger.warning(
+        "A2A detached stream drainer ended by exit ref=#{ref} kind=#{drainer_exit_kind(reason)}"
+      )
+
+      :ok
+  end
+
+  defp drainer_exit_kind({:timeout, _}), do: "call_timeout"
+  defp drainer_exit_kind({:noproc, _}), do: "agent_noproc"
+  defp drainer_exit_kind({:shutdown, _}), do: "agent_shutdown"
+  defp drainer_exit_kind({{:shutdown, _}, _}), do: "agent_shutdown"
+  defp drainer_exit_kind({_, {GenServer, :call, _}}), do: "agent_exit"
+  defp drainer_exit_kind(_), do: "other"
 
   # A terminal task never runs again, so it no longer needs the verified
   # credential; keeping it would only widen what a task store persists.
@@ -1443,10 +1684,10 @@ defmodule AshA2A.Transport.Runtime do
 
   @doc false
   @spec wake_reply(term()) :: term()
-  def wake_reply({:reply, reply, state}), do: {:reply, reply, wake_waiters(state)}
-  def wake_reply({:noreply, state}), do: {:noreply, wake_waiters(state)}
-  def wake_reply({:noreply, state, extra}), do: {:noreply, wake_waiters(state), extra}
-  def wake_reply({:reply, reply, state, extra}), do: {:reply, reply, wake_waiters(state), extra}
+  def wake_reply({:reply, reply, state}), do: {:reply, reply, state |> settle()}
+  def wake_reply({:noreply, state}), do: {:noreply, state |> settle()}
+  def wake_reply({:noreply, state, extra}), do: {:noreply, settle(state), extra}
+  def wake_reply({:reply, reply, state, extra}), do: {:reply, reply, settle(state), extra}
   def wake_reply(other), do: other
 
   @doc false
@@ -1490,7 +1731,7 @@ defmodule AshA2A.Transport.Runtime do
         # owner-scoping is enforced on the merged set, not assumed from the
         # store. In-memory wins on id collision (it is the fresher write; the
         # store copy is the same task one transition behind).
-        with {:ok, %{tasks: stored}} <- store_tasks(state) do
+        with {:ok, %{tasks: stored}} <- store_tasks(state, principal) do
           stored
           |> Enum.filter(&owned_by?(&1, principal))
           |> Map.new(&{&1.id, &1})
@@ -1522,17 +1763,22 @@ defmodule AshA2A.Transport.Runtime do
   # store whose `list_all/2` fails; a store without the optional callback
   # contributes nothing (the in-memory map is then the whole listing, exactly
   # the pre-F16 shape).
-  @spec store_tasks(State.t()) ::
+  @spec store_tasks(State.t(), term()) ::
           {:ok, %{tasks: [AshA2A.Protocol.Task.t()]}} | {:error, term()}
-  defp store_tasks(%{task_store: {mod, ref}}) do
+  defp store_tasks(%{task_store: {mod, ref}}, principal) do
     if store_exports?(mod, :list_all, 2) do
-      mod.list_all(ref, scan_page_size())
+      # `owner:` lets stores that understand it scope at the query; stores that
+      # ignore it are still gated by `owned_by?/2` at the caller.
+      # A `{key, tenant}` principal stores the bare `key` as owner (the tenant
+      # is a separate metadata field, checked by `owned_by?/2`).
+      owner = with {key, _tenant} <- principal, do: key
+      mod.list_all(ref, scan_page_size() ++ [owner: owner])
     else
       {:ok, %{tasks: []}}
     end
   end
 
-  defp store_tasks(_state), do: {:ok, %{tasks: []}}
+  defp store_tasks(_state, _principal), do: {:ok, %{tasks: []}}
 
   # A page size no single store scan can hit, so `Filter.apply/2` returns
   # every task with the `""` terminator (no next-page token) and the merged

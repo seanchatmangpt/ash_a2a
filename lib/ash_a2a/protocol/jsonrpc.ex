@@ -118,11 +118,34 @@ defmodule AshA2A.Protocol.JSONRPC do
               context :: map()
             ) :: :ok | {:error, Error.t()}
 
+  @doc "Called to look up the agent card for capability checks. Optional."
+  @callback handle_get_agent_card(context :: map()) ::
+              {:ok, AshA2A.Protocol.AgentCard.t()} | {:error, term()}
+
+  @doc "Called to apply client artifact updates to a task. Optional."
+  @callback handle_apply_artifact_updates(
+              task_id :: String.t(),
+              updates :: list(),
+              expected_generation :: non_neg_integer() | nil,
+              context :: map()
+            ) :: {:ok, AshA2A.Protocol.Task.t()} | {:error, Error.t() | term()}
+
+  @doc "Called to subscribe the calling process to task events for long-polling. Optional."
+  @callback handle_subscribe_task(task_id :: String.t(), context :: map()) ::
+              {:ok, AshA2A.Protocol.Task.t()} | {:error, term()}
+
+  @doc "Called to unsubscribe the calling process from task events after long-polling. Optional."
+  @callback handle_unsubscribe_task(task_id :: String.t(), context :: map()) :: :ok
+
   @optional_callbacks handle_list: 2,
                       handle_set_push_config: 3,
                       handle_get_push_config: 4,
                       handle_list_push_configs: 3,
-                      handle_delete_push_config: 4
+                      handle_delete_push_config: 4,
+                      handle_get_agent_card: 1,
+                      handle_apply_artifact_updates: 4,
+                      handle_subscribe_task: 2,
+                      handle_unsubscribe_task: 2
 
   @doc """
   Parses a JSON-RPC 2.0 request map and dispatches to the handler.
@@ -167,11 +190,11 @@ defmodule AshA2A.Protocol.JSONRPC do
       |> Map.put(:if_generation_match, Request.if_generation_match(configuration))
 
     with {:ok, decoded} <- decode_updates(req.params),
-         :ok <- lift(ClientArtifacts.check_user_artifacts(card_of(ctx), decoded)),
+         :ok <- lift(ClientArtifacts.check_user_artifacts(card_of(handler, ctx), decoded)),
          {:ok, message} <- decode_optional_message(req.params),
          :ok <- check_if_generation_match(ctx, message, configuration, req.params),
          {:ok, result} <- send_or_update(handler, message, decoded, req.params, ctx),
-         {:ok, result} <- apply_artifact_updates(ctx, result, message, decoded),
+         {:ok, result} <- apply_artifact_updates(handler, ctx, result, message, decoded),
          {:ok, encoded} <- encode_send_result(result, history_length, timeline_length) do
       {:reply, Response.success(req.id, encoded)}
     else
@@ -412,9 +435,9 @@ defmodule AshA2A.Protocol.JSONRPC do
   # -- v1.1.0 helpers --------------------------------------------------------
 
   # Tagged errors (`:generation_mismatch`, `{:unsupported_operation, _}`) ->
-  # `Error` structs; `Error` structs and `:ok` pass through.
+  # `Error` structs; `:ok` passes through. Callers never pass `Error` structs
+  # (line-606 clause of the artifact-update case handles those first).
   defp lift(:ok), do: :ok
-  defp lift({:error, %Error{}} = error), do: error
 
   defp lift({:error, reason}) do
     case ClientArtifacts.to_error(reason) do
@@ -443,15 +466,27 @@ defmodule AshA2A.Protocol.JSONRPC do
 
   defp decode_optional_message(_params), do: {:ok, nil}
 
-  defp card_of(%{agent_card: card}) when not is_nil(card), do: card
+  defp card_of(_handler, %{agent_card: card}) when not is_nil(card), do: card
 
-  defp card_of(%{agent: agent}) when not is_nil(agent) do
-    GenServer.call(agent, :get_agent_card)
-  catch
-    :exit, _ -> nil
+  defp card_of(handler, ctx) do
+    cond do
+      exports?(handler, :handle_get_agent_card, 1) ->
+        case handler.handle_get_agent_card(ctx) do
+          {:ok, card} -> card
+          _ -> nil
+        end
+
+      not is_nil(Map.get(ctx, :agent)) ->
+        try do
+          GenServer.call(ctx.agent, :get_agent_card)
+        catch
+          :exit, _ -> nil
+        end
+
+      true ->
+        nil
+    end
   end
-
-  defp card_of(_), do: nil
 
   defp fetch_task(%{agent: agent}, task_id) when not is_nil(agent) and is_binary(task_id) do
     GenServer.call(agent, {:get_task, task_id})
@@ -527,67 +562,117 @@ defmodule AshA2A.Protocol.JSONRPC do
     safe_call(fn -> handler.handle_send(message, params, ctx) end)
   end
 
-  defp apply_artifact_updates(_ctx, result, _message, []) when not is_tuple(result),
+  defp apply_artifact_updates(_handler, _ctx, result, _message, []) when not is_tuple(result),
     do: {:ok, result}
 
-  defp apply_artifact_updates(ctx, {:artifact_only, task_id}, _message, decoded) do
-    apply_to_agent(ctx, task_id, decoded, true)
+  defp apply_artifact_updates(handler, ctx, {:artifact_only, task_id}, _message, decoded) do
+    apply_to_agent(handler, ctx, task_id, decoded, true)
   end
 
   # A direct Message reply creates no task: updates are not persisted.
-  defp apply_artifact_updates(_ctx, %AshA2A.Protocol.Message{} = result, _message, _decoded),
-    do: {:ok, result}
+  defp apply_artifact_updates(
+         _handler,
+         _ctx,
+         %AshA2A.Protocol.Message{} = result,
+         _message,
+         _decoded
+       ),
+       do: {:ok, result}
 
-  defp apply_artifact_updates(ctx, %AshA2A.Protocol.Task{id: id}, _message, decoded),
-    do: apply_to_agent(ctx, id, decoded, false)
+  defp apply_artifact_updates(handler, ctx, %AshA2A.Protocol.Task{id: id}, _message, decoded),
+    do: apply_to_agent(handler, ctx, id, decoded, false)
 
   # The artifact-only path rechecks ifGenerationMatch inside the serialized
   # agent (4-tuple call); a message+artifact send already passed the
   # pre-check against the pre-message generation, so it applies unguarded.
-  defp apply_to_agent(%{agent: agent} = ctx, task_id, decoded, guard?) when not is_nil(agent) do
+  defp apply_to_agent(handler, ctx, task_id, decoded, guard?) do
     expected = if guard?, do: Map.get(ctx, :if_generation_match)
 
-    case GenServer.call(agent, {:apply_artifact_updates, task_id, decoded, expected}) do
+    result =
+      cond do
+        exports?(handler, :handle_apply_artifact_updates, 4) ->
+          handler.handle_apply_artifact_updates(task_id, decoded, expected, ctx)
+
+        not is_nil(Map.get(ctx, :agent)) ->
+          GenServer.call(ctx.agent, {:apply_artifact_updates, task_id, decoded, expected})
+
+        true ->
+          {:error, Error.unsupported_operation("artifactUpdates need an agent in context")}
+      end
+
+    case result do
       {:ok, _task} = ok -> ok
       {:error, :not_found} -> {:error, Error.task_not_found()}
+      {:error, %Error{}} = error -> error
       {:error, _} = error -> lift(error)
     end
   end
 
-  defp apply_to_agent(_ctx, _task_id, _decoded, _guard?),
-    do: {:error, Error.unsupported_operation("artifactUpdates need an agent in context")}
-
   # GetTask `currentGeneration` long-poll: answer now when the task is already
-  # past the value (or terminal); otherwise hold on the agent's task-update
-  # notifications (`{:a2a_task_event, id, snapshot}`) until the generation
-  # advances or the monotonic deadline passes, then answer the current state.
+  # past the value (or terminal); otherwise hold on task-update notifications
+  # (`{:a2a_task_event, id, snapshot}`) until the generation advances or the
+  # monotonic deadline passes, then answer the current state.
   defp long_poll(task, handler, params, ctx) do
     value = Request.current_generation(params)
     gen = AshA2A.Protocol.Task.Generation.generation_of(task)
 
-    if is_nil(value) or gen > value or AshA2A.Protocol.Task.terminal?(task) or
-         is_nil(Map.get(ctx, :agent)) do
+    can_subscribe? =
+      exports?(handler, :handle_subscribe_task, 2) or not is_nil(Map.get(ctx, :agent))
+
+    if is_nil(value) or gen > value or AshA2A.Protocol.Task.terminal?(task) or not can_subscribe? do
       {:ok, task}
     else
       timeout = ClientArtifacts.long_poll_timeout_ms(Map.get(ctx, :long_poll_timeout_ms))
       deadline = System.monotonic_time(:millisecond) + timeout
-      await_generation(ctx.agent, task.id, value, deadline)
+      await_generation(handler, ctx, task.id, value, deadline)
       safe_call(fn -> handler.handle_get(task.id, params, ctx) end)
     end
   end
 
-  defp await_generation(agent, task_id, value, deadline) do
-    case GenServer.call(agent, {:subscribe, task_id}) do
+  defp await_generation(handler, ctx, task_id, value, deadline) do
+    sub_result =
+      if exports?(handler, :handle_subscribe_task, 2) do
+        handler.handle_subscribe_task(task_id, ctx)
+      else
+        GenServer.call(ctx.agent, {:subscribe, task_id})
+      end
+
+    case sub_result do
       {:ok, snapshot} ->
-        if AshA2A.Protocol.Task.Generation.generation_of(snapshot) > value,
-          do: :advanced,
-          else: receive_generation(task_id, value, deadline)
+        try do
+          if AshA2A.Protocol.Task.Generation.generation_of(snapshot) > value,
+            do: :advanced,
+            else: receive_generation(task_id, value, deadline)
+        after
+          unsubscribe_task(handler, ctx, task_id)
+          flush_task_events(task_id)
+        end
 
       _terminal_or_missing ->
         :done
     end
   catch
     :exit, _ -> :done
+  end
+
+  defp unsubscribe_task(handler, ctx, task_id) do
+    if exports?(handler, :handle_unsubscribe_task, 2) do
+      try do
+        handler.handle_unsubscribe_task(task_id, ctx)
+      catch
+        _, _ -> :ok
+      end
+    end
+
+    :ok
+  end
+
+  defp flush_task_events(task_id) do
+    receive do
+      {:a2a_task_event, ^task_id, _} -> flush_task_events(task_id)
+    after
+      0 -> :ok
+    end
   end
 
   defp receive_generation(task_id, value, deadline) do

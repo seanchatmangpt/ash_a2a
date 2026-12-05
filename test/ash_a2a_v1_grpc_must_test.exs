@@ -149,6 +149,18 @@ defmodule AshA2A.V1.GrpcMustCourt do
 
     ErrorProbeHandler.clear_error()
 
+    # Secure-by-default suite config refuses anonymous callers; this suite
+    # drives anonymous wire calls, so opt the endpoint in explicitly.
+    prior_endpoint_env = Application.fetch_env(:ash_a2a, @endpoint)
+    Application.put_env(:ash_a2a, @endpoint, allow_anonymous: true)
+
+    on_exit(fn ->
+      case prior_endpoint_env do
+        {:ok, v} -> Application.put_env(:ash_a2a, @endpoint, v)
+        :error -> Application.delete_env(:ash_a2a, @endpoint)
+      end
+    end)
+
     on_exit(fn ->
       Application.delete_env(:ash_a2a, AshA2A.Transport.GRPC.Server)
       :persistent_term.put(ErrorProbeHandler.error_key(), nil)

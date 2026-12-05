@@ -582,7 +582,9 @@ defmodule AshA2A.Protocol.V1AuthChallengeConformanceTest do
 
     conn = bearer_post("v28-bearer-token", create_note_request_body("v28 note"))
 
-    refute conn.halted
+    # The answered 200 conn is halted by design (send_json/2); success is the
+    # sent 200, not `halted`.
+    assert conn.state == :sent
     assert conn.status == 200
 
     # The conn.private[:a2a][:auth] contract holds after the FULL pipeline.

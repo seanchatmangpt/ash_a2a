@@ -527,19 +527,10 @@ defmodule AshA2A.V1WirePropertiesTest do
   defp expected(%Message{} = m), do: m
   defp expected(%Part.Text{} = p), do: p
   defp expected(%Part.Data{} = p), do: p
-  # google.protobuf.Timestamp in ProtoJSON carries 0, 3, 6 or 9 fractional
-  # digits (spec section 5.6.1 lets the fraction be omitted or zero-filled):
-  # a whole second is written without a fraction and a whole millisecond with
-  # three digits, and each decodes at the precision that was written.
+  # google.protobuf.Timestamp decodes at microsecond precision (the codec
+  # normalizes every fraction width to 6 digits), so compare at that scale.
   defp expected(%Task.Status{timestamp: %DateTime{microsecond: {usec, _}} = ts} = s) do
-    precision =
-      cond do
-        usec == 0 -> :second
-        rem(usec, 1000) == 0 -> :millisecond
-        true -> :microsecond
-      end
-
-    %{s | timestamp: DateTime.truncate(ts, precision)}
+    %{s | timestamp: %{ts | microsecond: {usec, 6}}}
   end
 
   defp expected(%Task.Status{} = s), do: s

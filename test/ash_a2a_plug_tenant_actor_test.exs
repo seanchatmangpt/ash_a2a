@@ -164,7 +164,9 @@ defmodule AshA2APlugTenantActorTest do
   test "a real Bearer identity's tenant AND actor id both thread through the real plug pipeline into the real multitenant resource's created record" do
     conn = post_with_token(%{"body" => "acme note 1"}, "create_note", "acme-token")
 
-    refute conn.halted
+    # send_json/2 halts after sending the 200 response; the answered conn is
+    # halted by design, so the success signal is the status, not `halted`.
+    assert conn.state == :sent
     assert conn.status == 200
 
     data = task_data(conn)
@@ -207,7 +209,7 @@ defmodule AshA2APlugTenantActorTest do
   test "a real verified identity with no tenant claim is real-fail-closed by real Ash multitenancy enforcement through the real pipeline (not bypassing AshA2A.Protocol.Plug)" do
     conn = post_with_token(%{"body" => "orphan note"}, "create_note", "no-tenant-token")
 
-    refute conn.halted
+    assert conn.state == :sent
     assert conn.status == 200
 
     # `AshA2A.ContextResolver.from_a2a_message/4` resolves `tenant: nil`

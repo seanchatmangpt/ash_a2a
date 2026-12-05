@@ -213,6 +213,18 @@ defmodule AshA2A.Transport.GRPCServerTest do
 
     on_exit(fn -> Application.delete_env(:ash_a2a, AshA2A.Transport.GRPC.Server) end)
 
+    # Secure-by-default suite config refuses anonymous callers; this suite
+    # drives anonymous wire calls, so opt the endpoint in explicitly.
+    prior_endpoint_env = Application.fetch_env(:ash_a2a, @endpoint)
+    Application.put_env(:ash_a2a, @endpoint, allow_anonymous: true)
+
+    on_exit(fn ->
+      case prior_endpoint_env do
+        {:ok, v} -> Application.put_env(:ash_a2a, @endpoint, v)
+        :error -> Application.delete_env(:ash_a2a, @endpoint)
+      end
+    end)
+
     {:ok, _client_sup} =
       DynamicSupervisor.start_link(
         strategy: :one_for_one,

@@ -251,6 +251,14 @@ defmodule AshA2A.A2ATransport.SSE do
   def stream_error({:invalid_params, detail}) when is_binary(detail),
     do: Error.invalid_params(detail)
 
+  # Non-lifecycle agent exit: the same typed -32000 UNAVAILABLE as the
+  # request/response transport; the exit reason never reaches the wire.
+  def stream_error({:agent_exit, _} = reason),
+    do: AshA2A.Transport.Plug.agent_unavailable_error(reason)
+
+  def stream_error({:exit, reason}),
+    do: AshA2A.Transport.Plug.agent_unavailable_error({:agent_exit, reason})
+
   def stream_error({:not_streaming, _task}), do: Error.unsupported_operation()
   def stream_error({:ok, %AshA2A.Protocol.Message{}}), do: Error.unsupported_operation()
 
@@ -379,9 +387,14 @@ defmodule AshA2A.A2ATransport.SSE do
   # Owner-scoped: a foreign task is -32001, indistinguishable from a missing one.
   defp get_task(agent, task_id, principal) do
     case Ownership.fetch_strict(agent, task_id, principal) do
-      {:ok, task} -> {:ok, task}
-      {:error, :unavailable} -> {:error, Error.internal_error("agent unavailable")}
-      {:error, _} -> {:error, Error.task_not_found()}
+      {:ok, task} ->
+        {:ok, task}
+
+      {:error, :unavailable} ->
+        {:error, AshA2A.Transport.Plug.agent_unavailable_error(:get_task_unavailable)}
+
+      {:error, _} ->
+        {:error, Error.task_not_found()}
     end
   end
 
@@ -450,17 +463,20 @@ defmodule AshA2A.A2ATransport.SSE do
       gen_opts = if gen_opts == [], do: [], else: Keyword.put(gen_opts, :once, true)
       TaskEvents.publish(transport, task.id, "status-update", final, terminal?, gen_opts)
     rescue
-      e -> publish_failed(transport, task, Exception.message(e))
+      e ->
+        publish_failed(transport, task, failure_text(:stream_raised, e, __STACKTRACE__))
     catch
       # GenServer.call timeout / noproc / a throw from the agent's stream: the
-      # subscriber must still get a final frame, never a silent hang.
+      # subscriber must still get a final frame, never a silent hang. The exit
+      # reason is logged under a ref; only the fixed text + ref reaches the wire.
       kind, reason when kind in [:exit, :throw] ->
-        publish_failed(
-          transport,
-          task,
-          "stream #{kind}: #{inspect(reason) |> String.slice(0, 120)}"
-        )
+        publish_failed(transport, task, failure_text(:"stream_#{kind}", reason, __STACKTRACE__))
     end
+  end
+
+  defp failure_text(code, reason, stacktrace) do
+    %{ref: ref} = AshA2A.Transport.SafeError.internal(code, reason, stacktrace)
+    "stream failed ref=" <> ref
   end
 
   defp publish_chunk(transport, task, artifact, part, index, last?, gen) do

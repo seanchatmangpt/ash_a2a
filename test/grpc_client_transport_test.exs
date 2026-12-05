@@ -145,6 +145,7 @@ defmodule AshA2A.GRPCClientTransportTest do
       start_supervised!(
         {AshA2A.Transport.GRPC.Supervisor,
          port: 0,
+         allow_anonymous: true,
          handler: Handler,
          ctx: %{agent: OpenAgent, opts: %{}, transport: transport, principal: :anonymous},
          name: Module.concat(__MODULE__, Sup)}

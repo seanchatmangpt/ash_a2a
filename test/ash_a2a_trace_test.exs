@@ -55,7 +55,12 @@ defmodule AshA2A.TraceTest do
       auth: Auth.init(schemes: @schemes, verify: &__MODULE__.verify/3),
       trace_plug: AshA2A.Trace.Plug.init(agent: agent, transport: transport),
       transport_plug:
-        TransportPlug.init(agent: agent, base_url: "http://x/a2a", transport: transport)
+        TransportPlug.init(
+          agent: agent,
+          base_url: "http://x/a2a",
+          transport: transport,
+          authorize_task: :allow_all
+        )
     }
   end
 

@@ -57,6 +57,8 @@ defmodule AshA2A.A2ATransport.WebhookPolicy do
     {{172, 16, 0, 0}, 12},
     {{192, 0, 0, 0}, 24},
     {{192, 0, 2, 0}, 24},
+    # 6to4 relay anycast (RFC 7526, deprecated).
+    {{192, 88, 99, 0}, 24},
     {{192, 168, 0, 0}, 16},
     {{198, 18, 0, 0}, 15},
     {{198, 51, 100, 0}, 24},
@@ -80,6 +82,8 @@ defmodule AshA2A.A2ATransport.WebhookPolicy do
     {{0x2001, 0xDB8, 0, 0, 0, 0, 0, 0}, 32},
     {{0xFC00, 0, 0, 0, 0, 0, 0, 0}, 7},
     {{0xFE80, 0, 0, 0, 0, 0, 0, 0}, 10},
+    # Deprecated site-local (RFC 3879).
+    {{0xFEC0, 0, 0, 0, 0, 0, 0, 0}, 10},
     {{0xFF00, 0, 0, 0, 0, 0, 0, 0}, 8}
   ]
 

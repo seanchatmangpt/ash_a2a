@@ -32,7 +32,24 @@ defmodule AshA2A.FuzzTransportDecodeTest do
     |> Plug.Test.conn(path, Jason.encode!(body))
     |> Plug.Conn.put_req_header("content-type", "application/json")
     |> Plug.Conn.put_req_header("a2a-version", "1.1")
+    |> AshA2A.Protocol.Plug.Auth.put_identity(%{
+      scheme: "test",
+      identity: %{sub: "fuzz-transport-decode-test"}
+    })
     |> mod.call(opts)
+  end
+
+  test "falsifier: an unauthenticated caller is refused 401 before any decode", %{agent: agent} do
+    opts = AshA2A.Transport.Plug.init(agent: agent, base_url: "http://x/a2a", json_rpc_path: [])
+
+    conn =
+      :post
+      |> Plug.Test.conn("/", Jason.encode!(jsonrpc(1)))
+      |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> AshA2A.Transport.Plug.call(opts)
+
+    assert conn.halted
+    assert conn.status == 401
   end
 
   # Corrupted messages the decoder refuses (the ones a transport must map).
@@ -122,7 +139,14 @@ defmodule AshA2A.FuzzTransportDecodeTest do
       Map.merge(header, %{"parts" => [%{"raw" => 5}]})
     ]
 
-    rpc = AshA2A.Protocol.Plug.init(agent: agent, base_url: "http://x/a2a", json_rpc_path: [])
+    rpc =
+      AshA2A.Protocol.Plug.init(
+        agent: agent,
+        base_url: "http://x/a2a",
+        json_rpc_path: [],
+        authorize_task: :allow_all
+      )
+
     rest = AshA2A.Transport.HTTPJSON.init(agent: agent, base_url: "http://x/rest")
 
     for message <- cases do

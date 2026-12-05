@@ -73,6 +73,7 @@ defmodule AshA2A.A2ATransport.OwnershipTest do
           agent: agent,
           base_url: "http://x/a2a",
           transport: transport,
+          authorize_task: :allow_all,
           push_notifications: true,
           heartbeat_ms: 50,
           max_idle_ms: 200

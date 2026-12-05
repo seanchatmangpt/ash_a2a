@@ -37,7 +37,7 @@ defmodule AshA2A.Protocol.Task.Generation do
       task
       | status: status,
         generation: gen,
-        timeline: timeline_of(task) ++ [entry({:status, status}, gen)],
+        timeline: cap_timeline(timeline_of(task) ++ [entry({:status, status}, gen)], cap()),
         history: sync_history(task.history, status.message)
     }
   end
@@ -53,7 +53,7 @@ defmodule AshA2A.Protocol.Task.Generation do
     %{
       task
       | generation: gen,
-        timeline: timeline_of(task) ++ [entry({:message, message}, gen)],
+        timeline: cap_timeline(timeline_of(task) ++ [entry({:message, message}, gen)], cap()),
         history: sync_history(task.history, message)
     }
   end
@@ -134,7 +134,53 @@ defmodule AshA2A.Protocol.Task.Generation do
   defp sync_history(history, %Message{message_id: id} = message) do
     case List.last(history) do
       %Message{message_id: ^id} when not is_nil(id) -> history
-      _ -> history ++ [message]
+      _ -> cap_history(history ++ [message], cap())
     end
   end
+
+  @default_cap 10_000
+  @marker_key "ash_a2a_history_truncated"
+
+  @doc """
+  The configured cap on `history` / `timeline` length
+  (`config :ash_a2a, :history_cap, n`; default #{@default_cap}; values below 3
+  fall back to the default).
+  """
+  @spec cap() :: pos_integer()
+  def cap do
+    case Application.get_env(:ash_a2a, :history_cap, @default_cap) do
+      n when is_integer(n) and n >= 3 -> n
+      _ -> @default_cap
+    end
+  end
+
+  @doc """
+  Bounds a history list to `cap` entries: keeps the first message, a typed
+  marker message (`metadata["#{@marker_key}"]` = total dropped count) and the
+  newest `cap - 2` entries. Lists within the cap are returned unchanged.
+
+      iex> msgs = for i <- 1..6, do: %AshA2A.Protocol.Message{role: :user, parts: [], message_id: "m\#{i}"}
+      iex> out = AshA2A.Protocol.Task.Generation.cap_history(msgs, 4)
+      iex> Enum.map(out, & &1.message_id)
+      ["m1", nil, "m5", "m6"]
+      iex> Enum.at(out, 1).metadata["#{@marker_key}"]
+      3
+  """
+  @spec cap_history([Message.t()], pos_integer()) :: [Message.t()]
+  def cap_history(history, cap) when length(history) <= cap, do: history
+
+  def cap_history([first | rest], cap) do
+    {prior_dropped, rest} =
+      case rest do
+        [%Message{metadata: %{@marker_key => n}} | tail] when is_integer(n) -> {n, tail}
+        _ -> {0, rest}
+      end
+
+    keep = cap - 2
+    dropped = prior_dropped + max(length(rest) - keep, 0)
+    marker = %Message{role: :agent, parts: [], metadata: %{@marker_key => dropped}}
+    [first, marker | Enum.take(rest, -keep)]
+  end
+
+  defp cap_timeline(timeline, cap), do: Enum.take(timeline, -cap)
 end

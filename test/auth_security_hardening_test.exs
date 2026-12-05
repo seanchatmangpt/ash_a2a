@@ -169,10 +169,21 @@ defmodule AshA2A.AuthSecurityHardeningTest do
       off = Auth.call(base, mtls_opts(fingerprints: [fingerprint(@der)]))
       assert off.status == 401
 
-      on =
+      untrusted =
         Auth.call(
           base,
           mtls_opts([fingerprints: [fingerprint(@der)]], mtls_header: "x-client-cert")
+        )
+
+      assert untrusted.status == 401
+
+      on =
+        Auth.call(
+          base,
+          mtls_opts([fingerprints: [fingerprint(@der)]],
+            mtls_header: "x-client-cert",
+            trust_forwarded_cert: true
+          )
         )
 
       refute on.halted

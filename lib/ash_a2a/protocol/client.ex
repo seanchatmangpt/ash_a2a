@@ -171,7 +171,9 @@ if Code.ensure_loaded?(Req) do
             interface: map() | nil,
             version: String.t() | nil,
             channel: term() | nil,
-            grpc_opts: keyword()
+            grpc_opts: keyword(),
+            headers: [{String.t(), String.t()}],
+            timeout: pos_integer() | nil
           }
 
     defstruct [
@@ -182,6 +184,8 @@ if Code.ensure_loaded?(Req) do
       :interface,
       :version,
       :channel,
+      :timeout,
+      headers: [],
       grpc_opts: [],
       transport: :jsonrpc,
       verify_card_signature: nil,
@@ -383,7 +387,11 @@ if Code.ensure_loaded?(Req) do
           :retry,
           :max_retries,
           :retry_delay,
-          :plug
+          :plug,
+          :timeout,
+          :receive_timeout,
+          :pool_timeout,
+          :finch
         ])
 
       # G7: reads (GET) retry transient failures by default (Req's
@@ -407,7 +415,7 @@ if Code.ensure_loaded?(Req) do
       req =
         Req.new(
           Keyword.merge(
-            [base_url: url, headers: base_headers],
+            [base_url: url, headers: base_headers, redirect: false],
             req_opts
           )
         )
@@ -418,6 +426,15 @@ if Code.ensure_loaded?(Req) do
         |> AshA2A.Protocol.Client.Auth.attach(auth, card)
         |> AshA2A.Protocol.Client.Interceptor.attach(interceptors)
         |> Req.Request.append_response_steps(a2a_auth_errors: &auth_error_step/1)
+
+      client_headers =
+        for {name, values} <- req.headers,
+            into: [],
+            do:
+              {String.downcase(to_string(name)),
+               values |> List.wrap() |> List.first() |> to_string()}
+
+      client_timeout = Keyword.get(req_opts, :receive_timeout) || Keyword.get(req_opts, :timeout)
 
       %__MODULE__{
         url: url,
@@ -430,7 +447,9 @@ if Code.ensure_loaded?(Req) do
         interface: interface,
         version: version,
         channel: channel,
-        grpc_opts: grpc_opts
+        grpc_opts: grpc_opts,
+        headers: client_headers,
+        timeout: client_timeout
       }
     end
 
@@ -573,9 +592,20 @@ if Code.ensure_loaded?(Req) do
       # :receive_timeout (Req has no :timeout option), matching how the
       # message-send functions handle it and keeping the :timeout option
       # documented on discover/2 working consistently.
-      req = merge_req_opts(Req.new(base_url: base_url), req_opts)
+      req = merge_req_opts(Req.new(base_url: base_url, redirect: false), req_opts)
 
-      case Req.get(req, url: path) do
+      # KD: UNSUPPORTED(ip-pinning) -- discovery targets the caller-chosen
+      # `base_url` (often a deliberate localhost/private peer) and has no
+      # FetchPolicy admission to pin to; only the 256 KB byte cap applies here.
+      case Req.get(req,
+             url: path,
+             compressed: false,
+             decode_body: false,
+             into: AshA2A.Protocol.FetchPolicy.collector(262_144)
+           ) do
+        {:ok, %Req.Response{private: %{a2a_overflow: true}}} ->
+          {:error, {:refused_fetch_too_large, 262_144}}
+
         {:ok, %Req.Response{status: 200, body: body}} when is_map(body) ->
           body |> AshA2A.Protocol.JSON.decode_agent_card() |> admit_card(verify_key)
 
@@ -780,7 +810,7 @@ if Code.ensure_loaded?(Req) do
 
     @doc false
     def __stream_error__(%__MODULE__{} = client, %Req.Response{} = response),
-      do: stream_error(client, response)
+      do: stream_error(client, response, max_response_bytes([]))
 
     @doc false
     def __decode_http_error__(status, body), do: decode_http_error(status, body)
@@ -820,9 +850,10 @@ if Code.ensure_loaded?(Req) do
         body: Jason.encode!(body),
         headers: [{"accept", "text/event-stream"}],
         into: :self,
-        retry: false
+        retry: false,
+        redirect: false
       )
-      |> finish_stream(client, tolerate_untyped_200: true)
+      |> finish_stream(client, tolerate_untyped_200: true, max: max_response_bytes(opts))
     end
 
     defp http_json_stream_message(client, message, opts) do
@@ -835,9 +866,10 @@ if Code.ensure_loaded?(Req) do
         json: params,
         headers: [{"accept", "text/event-stream"}],
         into: :self,
-        retry: false
+        retry: false,
+        redirect: false
       )
-      |> finish_stream(client, [])
+      |> finish_stream(client, max: max_response_bytes(opts))
     end
 
     # G5: one place turns a streaming Req result into {:ok, stream} | {:error, _}.
@@ -853,12 +885,12 @@ if Code.ensure_loaded?(Req) do
           {:ok, build_sse_stream(response)}
 
         true ->
-          stream_error(client, response)
+          stream_error(client, response, flags[:max] || max_response_bytes([]))
       end
     end
 
-    defp finish_stream({:ok, %Req.Response{} = response}, client, _flags),
-      do: stream_error(client, response)
+    defp finish_stream({:ok, %Req.Response{} = response}, client, flags),
+      do: stream_error(client, response, flags[:max] || max_response_bytes([]))
 
     defp finish_stream({:error, _} = error, _client, _flags), do: error
 
@@ -868,9 +900,14 @@ if Code.ensure_loaded?(Req) do
       |> Enum.any?(&String.starts_with?(&1, "application/json"))
     end
 
-    defp stream_error(client, %Req.Response{status: status} = response) do
-      body = drain_body(response.body)
+    defp stream_error(client, %Req.Response{} = response, max) do
+      case drain_body(response.body, max) do
+        {:ok, body} -> stream_error_decoded(client, response, body)
+        {:error, _} = refused -> refused
+      end
+    end
 
+    defp stream_error_decoded(client, %Req.Response{status: status} = response, body) do
       case status do
         401 ->
           {:error, {:unauthorized, Req.Response.get_private(response, :a2a_challenge, [])}}
@@ -886,9 +923,14 @@ if Code.ensure_loaded?(Req) do
       end
     end
 
-    defp drain_body(body) when is_binary(body), do: body
-    defp drain_body(%{} = body) when not is_struct(body), do: Jason.encode!(body)
-    defp drain_body(async), do: collect_async_body(async)
+    defp drain_body(body, max) when is_binary(body) do
+      if byte_size(body) > max,
+        do: {:error, {:refused_fetch_too_large, max}},
+        else: {:ok, body}
+    end
+
+    defp drain_body(%{} = body, _max) when not is_struct(body), do: {:ok, Jason.encode!(body)}
+    defp drain_body(async, max), do: collect_async_body(async, max)
 
     defp decode_if_json(body) when is_binary(body) do
       case Jason.decode(body) do
@@ -966,9 +1008,10 @@ if Code.ensure_loaded?(Req) do
         body: Jason.encode!(body),
         headers: [{"accept", "text/event-stream"}] ++ last_event_id_header(opts),
         into: :self,
-        retry: false
+        retry: false,
+        redirect: false
       )
-      |> finish_stream(client, [])
+      |> finish_stream(client, max: max_response_bytes(opts))
     end
 
     # GET /tasks/{id}:subscribe — frames are bare StreamResponse objects.
@@ -987,9 +1030,10 @@ if Code.ensure_loaded?(Req) do
         params: params,
         headers: [{"accept", "text/event-stream"}] ++ last_event_id_header(opts),
         into: :self,
-        retry: false
+        retry: false,
+        redirect: false
       )
-      |> finish_stream(client, [])
+      |> finish_stream(client, max: max_response_bytes(opts))
     end
 
     defp last_event_id_header(opts) do
@@ -1005,8 +1049,23 @@ if Code.ensure_loaded?(Req) do
       |> Enum.any?(&String.starts_with?(&1, "text/event-stream"))
     end
 
-    defp collect_async_body(async) do
-      async |> Enum.to_list() |> IO.iodata_to_binary()
+    # Bounded drain of an `into: :self` body: halts past `max` bytes and
+    # returns `{:error, {:refused_fetch_too_large, max}}`.
+    defp collect_async_body(async, max) do
+      result =
+        Enum.reduce_while(async, {0, []}, fn chunk, {size, acc} ->
+          chunk = IO.iodata_to_binary(chunk)
+          size = size + byte_size(chunk)
+
+          if size > max,
+            do: {:halt, :overflow},
+            else: {:cont, {size, [acc, chunk]}}
+        end)
+
+      case result do
+        :overflow -> {:error, {:refused_fetch_too_large, max}}
+        {_size, acc} -> {:ok, IO.iodata_to_binary(acc)}
+      end
     end
 
     @doc """
@@ -1225,6 +1284,7 @@ if Code.ensure_loaded?(Req) do
       client = ensure_client(target)
       {deadline_ms, opts} = Keyword.pop(opts, :timeout, 30_000)
       {interval, opts} = Keyword.pop(opts, :interval, 100)
+      interval = if is_integer(interval) and interval > 0, do: interval, else: 100
       deadline = System.monotonic_time(:millisecond) + deadline_ms
       await_loop(client, task_id, opts, interval, deadline)
     end
@@ -1463,7 +1523,7 @@ if Code.ensure_loaded?(Req) do
       {params, req_opts} = build_send_params(message, opts)
       req = merge_req_opts(client.req, req_opts)
 
-      case Req.post(req, url: "/message:send", json: params) do
+      case capped(req, :post, [url: "/message:send", json: params], opts) do
         {:ok, %Req.Response{status: 200, body: body}} when is_map(body) ->
           decode_rest_task_or_message(body)
 
@@ -1515,7 +1575,7 @@ if Code.ensure_loaded?(Req) do
 
       url = "/tasks/" <> URI.encode(task_id, &URI.char_unreserved?/1)
 
-      case Req.get(req, [url: url] ++ request_opts) do
+      case capped(req, :get, [url: url] ++ request_opts, opts) do
         {:ok, %Req.Response{status: 200, body: body}} when is_map(body) ->
           AshA2A.Protocol.JSON.decode(body, :task)
 
@@ -1556,7 +1616,7 @@ if Code.ensure_loaded?(Req) do
       req = merge_req_opts(client.req, req_opts)
       url = "/tasks/" <> URI.encode(task_id, &URI.char_unreserved?/1) <> ":cancel"
 
-      case Req.post(req, url: url, json: %{}) do
+      case capped(req, :post, [url: url, json: %{}], opts) do
         {:ok, %Req.Response{status: 200, body: body}} when is_map(body) ->
           AshA2A.Protocol.JSON.decode(body, :task)
 
@@ -1592,7 +1652,7 @@ if Code.ensure_loaded?(Req) do
         |> put_query_param(:includeArtifacts, opts[:include_artifacts])
         |> put_query_param(:timelineLength, opts[:timeline_length])
 
-      case Req.get(req, url: "/tasks", params: params) do
+      case capped(req, :get, [url: "/tasks", params: params], opts) do
         {:ok, %Req.Response{status: 200, body: body}} when is_map(body) ->
           AshA2A.Protocol.JSON.decode_list_result(body)
 
@@ -1633,9 +1693,11 @@ if Code.ensure_loaded?(Req) do
 
         req = merge_req_opts(client.req, take_req_opts(opts))
 
-        case Req.post(req,
-               url: push_item_url(task_id),
-               json: %{"pushNotificationConfig" => encoded}
+        case capped(
+               req,
+               :post,
+               [url: push_item_url(task_id), json: %{"pushNotificationConfig" => encoded}],
+               opts
              ) do
           {:ok, %Req.Response{status: 200, body: body}} when is_map(body) ->
             decode_push_config_resource(body)
@@ -1656,7 +1718,7 @@ if Code.ensure_loaded?(Req) do
       req = merge_req_opts(client.req, take_req_opts(opts))
       url = push_item_url(task_id, "/" <> URI.encode(config_id, &URI.char_unreserved?/1))
 
-      case Req.get(req, url: url) do
+      case capped(req, :get, [url: url], opts) do
         {:ok, %Req.Response{status: 200, body: body}} when is_map(body) ->
           decode_push_config_resource(body)
 
@@ -1674,7 +1736,7 @@ if Code.ensure_loaded?(Req) do
     defp http_json_list_push_configs(client, task_id, opts) do
       req = merge_req_opts(client.req, take_req_opts(opts))
 
-      case Req.get(req, url: push_item_url(task_id)) do
+      case capped(req, :get, [url: push_item_url(task_id)], opts) do
         {:ok, %Req.Response{status: 200, body: body}} when is_list(body) or is_map(body) ->
           decode_push_config_list(body)
 
@@ -1693,7 +1755,7 @@ if Code.ensure_loaded?(Req) do
       req = merge_req_opts(client.req, take_req_opts(opts))
       url = push_item_url(task_id, "/" <> URI.encode(config_id, &URI.char_unreserved?/1))
 
-      case Req.delete(req, url: url) do
+      case capped(req, :delete, [url: url], opts) do
         {:ok, %Req.Response{status: 200}} -> :ok
         {:ok, %Req.Response{status: status, body: body}} -> decode_http_error(status, body)
         {:error, _} = error -> error
@@ -1757,7 +1819,7 @@ if Code.ensure_loaded?(Req) do
     defp http_json_get_extended_card(client, opts) do
       req = merge_req_opts(client.req, take_req_opts(opts))
 
-      case Req.post(req, url: "/agent", json: %{}) do
+      case capped(req, :post, [url: "/agent", json: %{}], opts) do
         {:ok, %Req.Response{status: 200, body: body}} when is_map(body) ->
           AshA2A.Protocol.JSON.decode_agent_card(body)
 
@@ -1984,7 +2046,7 @@ if Code.ensure_loaded?(Req) do
     defp post(client, body, req_opts) do
       json_body = Jason.encode!(put_tenant_param(client, body))
       req = merge_req_opts(client.req, req_opts)
-      Req.post(req, body: json_body)
+      capped(req, :post, [body: json_body], req_opts)
     end
 
     defp merge_req_opts(req, []), do: req
@@ -1998,8 +2060,143 @@ if Code.ensure_loaded?(Req) do
       end)
     end
 
+    # Response body cap for the REST-binding calls (discovery keeps its own
+    # 256 KB cap). Per-call `:max_response_bytes`, else
+    # `config :ash_a2a, :client_max_response_bytes`, else 4 MiB. Overflow halts
+    # the transfer and returns `{:error, {:refused_fetch_too_large, max}}`.
+    @default_max_response_bytes 4_194_304
+
+    defp max_response_bytes(opts) do
+      case Keyword.get(opts, :max_response_bytes) ||
+             Application.get_env(:ash_a2a, :client_max_response_bytes) do
+        n when is_integer(n) and n > 0 -> n
+        _ -> @default_max_response_bytes
+      end
+    end
+
+    defp capped(req, method, request_opts, opts) do
+      max = max_response_bytes(opts)
+
+      # `raw: true` keeps Req from inflating/decoding the already-capped wire
+      # bytes unbounded (gzip bomb); inflate + decode happen here under the cap.
+      case Req.request(
+             req,
+             [
+               method: method,
+               compressed: false,
+               raw: true,
+               into: AshA2A.Protocol.FetchPolicy.collector(max)
+             ] ++ request_opts
+           ) do
+        {:ok, %Req.Response{private: %{a2a_overflow: true}}} ->
+          {:error, {:refused_fetch_too_large, max}}
+
+        {:ok, %Req.Response{} = response} ->
+          inflate_and_decode(response, max)
+
+        other ->
+          other
+      end
+    end
+
+    # The auth_error_step marker (401/403) wraps the still-encoded wire body.
+    # Unwrap, inflate + decode the inner body under the cap, and rewrap so the
+    # typed {:unauthorized, _} / {:forbidden, _} results survive.
+    defp inflate_and_decode(
+           %Req.Response{body: %{"__a2a_auth_error" => %{"body" => inner} = marker}} = response,
+           max
+         )
+         when is_binary(inner) do
+      case inflate_and_decode(%{response | body: inner}, max) do
+        {:ok, %Req.Response{body: decoded}} ->
+          {:ok, %{response | body: %{"__a2a_auth_error" => Map.put(marker, "body", decoded)}}}
+
+        other ->
+          other
+      end
+    end
+
+    defp inflate_and_decode(%Req.Response{body: %{"__a2a_auth_error" => _}} = response, _max),
+      do: {:ok, response}
+
+    defp inflate_and_decode(%Req.Response{} = response, max) do
+      encodings =
+        response
+        |> Req.Response.get_header("content-encoding")
+        |> Enum.flat_map(&String.split(&1, ","))
+        |> Enum.map(&(&1 |> String.trim() |> String.downcase()))
+        |> Enum.reject(&(&1 in ["", "identity"]))
+
+      body = if is_binary(response.body), do: response.body, else: ""
+
+      with {:ok, body} <- inflate_all(encodings, body, max) do
+        {:ok, %{response | body: decode_capped_body(response, body)}}
+      end
+    end
+
+    defp inflate_all([], body, _max), do: {:ok, body}
+
+    defp inflate_all([enc | rest], body, max) when enc in ["gzip", "x-gzip"] do
+      case bounded_gunzip(body, max) do
+        {:ok, inflated} -> inflate_all(rest, inflated, max)
+        other -> other
+      end
+    end
+
+    defp inflate_all([enc | _], _body, _max), do: {:error, {:unsupported_content_encoding, enc}}
+
+    defp bounded_gunzip(data, max) do
+      z = :zlib.open()
+
+      try do
+        :ok = :zlib.inflateInit(z, 31)
+        gunzip_loop(:zlib.safeInflate(z, data), z, [], 0, max)
+      catch
+        :error, _ -> {:error, {:invalid_content_encoding, "gzip"}}
+      after
+        :zlib.close(z)
+      end
+    end
+
+    defp gunzip_loop({state, chunks}, z, acc, size, max) when state in [:continue, :finished] do
+      chunk = IO.iodata_to_binary(chunks)
+      size = size + byte_size(chunk)
+
+      cond do
+        size > max ->
+          {:error, {:refused_fetch_too_large, max}}
+
+        # inflateEnd raises data_error unless the end of stream was actually seen,
+        # so a truncated stream reported as :finished still lands in the catch.
+        state == :finished ->
+          :ok = :zlib.inflateEnd(z)
+          {:ok, IO.iodata_to_binary([acc, chunk])}
+
+        # No-progress guard: a truncated stream can answer {:continue, []} forever.
+        chunk == "" ->
+          {:error, :truncated_gzip}
+
+        true ->
+          gunzip_loop(:zlib.safeInflate(z, []), z, [acc, chunk], size, max)
+      end
+    end
+
+    defp decode_capped_body(%Req.Response{} = response, body) do
+      json? =
+        response
+        |> Req.Response.get_header("content-type")
+        |> Enum.any?(&(&1 =~ ~r{^application/(.+\+)?json}i))
+
+      with true <- json?,
+           {:ok, decoded} <- Jason.decode(body) do
+        decoded
+      else
+        _ -> body
+      end
+    end
+
     defp take_req_opts(opts) do
-      Keyword.take(opts, [:headers, :timeout, :plug])
+      Keyword.take(opts, [:headers, :timeout, :plug, :max_response_bytes])
     end
 
     defp ensure_client(%__MODULE__{} = client), do: client
@@ -2030,6 +2227,9 @@ if Code.ensure_loaded?(Req) do
       end
     end
 
+    defp decode_jsonrpc_result(%Req.Response{body: body}, _type),
+      do: {:error, {:unexpected_body, body}}
+
     defp decode_jsonrpc_body(%{"__a2a_auth_error" => marker}, _type), do: auth_error(marker)
 
     # v1.1: -32010 TASK_GENERATION_MISMATCH -> {:task_generation_mismatch, details}
@@ -2046,7 +2246,7 @@ if Code.ensure_loaded?(Req) do
       {:error, {:task_generation_mismatch, %{metadata: metadata, message: error_map["message"]}}}
     end
 
-    defp decode_jsonrpc_body(%{"error" => error_map}, _type) do
+    defp decode_jsonrpc_body(%{"error" => error_map}, _type) when is_map(error_map) do
       {:error,
        %Error{
          code: error_map["code"],
@@ -2054,6 +2254,12 @@ if Code.ensure_loaded?(Req) do
          data: error_map["data"]
        }}
     end
+
+    # A remote `error` that is not an object must not crash the caller.
+    defp decode_jsonrpc_body(%{"error" => other}, _type),
+      do: {:error, {:unexpected_body, other}}
+
+    # (decode_jsonrpc_result/2 funnels non-map decoded JSON here too.)
 
     # Result oneof: {"task": Task} or {"message": Message} (v0.3 and v1.0 both
     # use these keys). v1.0 StreamResponse-wrapped event frames —
@@ -2086,6 +2292,17 @@ if Code.ensure_loaded?(Req) do
     defp decode_jsonrpc_body(%{"result" => %{"artifact_update" => event}}, :task) do
       AshA2A.Protocol.JSON.decode(event, :artifact_update_event)
     end
+
+    defp decode_jsonrpc_body(%{"result" => result}, :push_notification_configs)
+         when not is_map(result),
+         do: {:error, {:unexpected_body, result}}
+
+    defp decode_jsonrpc_body(
+           %{"result" => %{"configs" => configs} = result},
+           :push_notification_configs
+         )
+         when not is_list(configs),
+         do: {:error, {:unexpected_body, result}}
 
     defp decode_jsonrpc_body(%{"result" => result}, :push_notification_configs) do
       configs = Map.get(result, "configs", [])

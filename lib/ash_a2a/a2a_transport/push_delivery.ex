@@ -44,7 +44,10 @@ defmodule AshA2A.A2ATransport.PushDelivery do
   alias AshA2A.A2ATransport
   alias AshA2A.A2ATransport.{TaskEvents, WebhookPolicy}
 
+  @max_response_bytes 65_536
+
   @v11_event_keys ~w(generation timeline startGeneration endGeneration)
+  @v11_artifact_keys ["role" | @v11_event_keys]
 
   @doc """
   The webhook body for `config` given a logged event, shaped by the config's
@@ -90,7 +93,7 @@ defmodule AshA2A.A2ATransport.PushDelivery do
 
         ev =
           case ev["artifact"] do
-            %{} = a -> Map.put(ev, "artifact", Map.drop(a, @v11_event_keys))
+            %{} = a -> Map.put(ev, "artifact", Map.drop(a, @v11_artifact_keys))
             _ -> ev
           end
 
@@ -107,7 +110,7 @@ defmodule AshA2A.A2ATransport.PushDelivery do
   defp strip_v11(other), do: other
 
   defp strip_artifacts(list) when is_list(list),
-    do: Enum.map(list, fn a -> if is_map(a), do: Map.drop(a, @v11_event_keys), else: a end)
+    do: Enum.map(list, fn a -> if is_map(a), do: Map.drop(a, @v11_artifact_keys), else: a end)
 
   defp strip_artifacts(other), do: other
 
@@ -235,21 +238,28 @@ defmodule AshA2A.A2ATransport.PushDelivery do
       |> add_auth(config)
       |> add_signature(body, Keyword.get(opts, :signing_secret))
 
-    result =
-      Req.post(pinned,
-        body: body,
-        headers: headers,
-        retry: false,
-        redirect: false,
-        decode_body: false,
-        receive_timeout: Keyword.get(opts, :receive_timeout, 5_000),
-        connect_options: [
-          hostname: uri.host,
-          timeout: Keyword.get(opts, :connect_timeout, 5_000)
-        ]
-      )
+    req_opts = [
+      body: body,
+      headers: headers,
+      retry: false,
+      redirect: false,
+      compressed: false,
+      decode_body: false,
+      # The receiver's body is never read: discard it, fail past 64 KB.
+      into: AshA2A.Protocol.FetchPolicy.discard_collector(@max_response_bytes),
+      receive_timeout: Keyword.get(opts, :receive_timeout, 5_000),
+      connect_options: [
+        hostname: uri.host,
+        timeout: Keyword.get(opts, :connect_timeout, 5_000)
+      ]
+    ]
+
+    result = guarded_post(pinned, req_opts, Keyword.get(opts, :attempt_deadline, 15_000))
 
     case result do
+      {:ok, %Req.Response{private: %{a2a_overflow: true}}} ->
+        {{:transport_error, "response body exceeds #{@max_response_bytes} bytes"}, nil}
+
       {:ok, %Req.Response{status: status}} when status in 200..299 ->
         {{:ok, status}, nil}
 
@@ -262,8 +272,34 @@ defmodule AshA2A.A2ATransport.PushDelivery do
 
         {{:http_error, status}, ra}
 
-      {:error, exception} ->
+      {:error, exception} when is_exception(exception) ->
         {{:transport_error, Exception.message(exception)}, nil}
+
+      {:error, other} ->
+        {{:transport_error, inspect(other)}, nil}
+    end
+  end
+
+  # One attempt runs in a linked task bounded by a TOTAL deadline (receive
+  # timeout is per chunk, so a slow-drip receiver would otherwise hold the
+  # worker). Raises/exits inside the request become a recorded outcome
+  # instead of crashing the delivery before `record/4`.
+  defp guarded_post(url, req_opts, deadline) do
+    task =
+      Task.async(fn ->
+        try do
+          Req.post(url, req_opts)
+        rescue
+          e -> {:error, e}
+        catch
+          kind, reason -> {:error, {kind, reason}}
+        end
+      end)
+
+    case Task.yield(task, deadline) || Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> result
+      nil -> {:error, {:attempt_deadline_exceeded, deadline}}
+      {:exit, reason} -> {:error, {:exit, reason}}
     end
   end
 
@@ -274,12 +310,9 @@ defmodule AshA2A.A2ATransport.PushDelivery do
     "#{config.task_id}:#{seq}"
   end
 
-  defp ip_host({_, _, _, _} = ip), do: ip |> :inet.ntoa() |> to_string()
-  defp ip_host(ip), do: "[" <> (ip |> :inet.ntoa() |> to_string()) <> "]"
+  defp ip_host(ip), do: AshA2A.Protocol.FetchPolicy.pinned_host(ip)
 
-  defp host_header(%URI{host: host, port: port, scheme: scheme}) do
-    if URI.default_port(scheme) == port, do: host, else: "#{host}:#{port}"
-  end
+  defp host_header(%URI{} = uri), do: AshA2A.Protocol.FetchPolicy.host_header(uri)
 
   defp add_token(headers, %{token: token}) when is_binary(token) and token != "",
     do: [{"x-a2a-notification-token", token} | headers]

@@ -206,7 +206,7 @@ defmodule AshA2A.FuzzHttpSurfaceTest do
        %{agent: agent} do
     FuzzGen.seed(2001)
     mod = AshA2A.Transport.HTTPJSON
-    opts = mod.init(agent: agent, base_url: "http://x/rest")
+    opts = mod.init(agent: agent, base_url: "http://x/rest", allow_anonymous: true)
 
     for i <- 1..@iterations do
       method = FuzzGen.pick(@methods)
@@ -246,7 +246,7 @@ defmodule AshA2A.FuzzHttpSurfaceTest do
     agent: agent
   } do
     mod = AshA2A.Transport.HTTPJSON
-    opts = mod.init(agent: agent, base_url: "http://x/rest")
+    opts = mod.init(agent: agent, base_url: "http://x/rest", allow_anonymous: true)
 
     body =
       Jason.encode!(%{
@@ -377,7 +377,16 @@ defmodule AshA2A.FuzzHttpSurfaceTest do
          %{agent: agent} do
       FuzzGen.seed(2002)
       mod = unquote(mod)
-      opts = mod.init([agent: agent, base_url: "http://x/a2a"] ++ unquote(extra))
+
+      opts =
+        mod.init(
+          [
+            agent: agent,
+            base_url: "http://x/a2a",
+            authorize_task: :allow_all,
+            allow_anonymous: true
+          ] ++ unquote(extra)
+        )
 
       for i <- 1..div(@iterations, 2) do
         body = rpc_body()
@@ -409,7 +418,7 @@ defmodule AshA2A.FuzzHttpSurfaceTest do
   test "regression: a malformed query string is a 400 A2A error, not an escaped exception",
        %{agent: agent} do
     mod = AshA2A.Transport.HTTPJSON
-    opts = mod.init(agent: agent, base_url: "http://x/rest")
+    opts = mod.init(agent: agent, base_url: "http://x/rest", allow_anonymous: true)
 
     for q <- ["?a=%FF", "?%FF=1", "?a=%E2%82", "?pageSize=%"] do
       conn = call(mod, opts, :get, "/tasks" <> q)
@@ -423,7 +432,15 @@ defmodule AshA2A.FuzzHttpSurfaceTest do
     agent: agent
   } do
     mod = AshA2A.A2ATransport.Plug
-    opts = mod.init(agent: agent, base_url: "http://x/a2a", json_rpc_path: [])
+
+    opts =
+      mod.init(
+        agent: agent,
+        base_url: "http://x/a2a",
+        json_rpc_path: [],
+        authorize_task: :allow_all,
+        allow_anonymous: true
+      )
 
     for body <- ["[]", "[1]", "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tasks/get\"}]"] do
       conn = call(mod, opts, :post, "/", body, [{"content-type", "application/json"}])

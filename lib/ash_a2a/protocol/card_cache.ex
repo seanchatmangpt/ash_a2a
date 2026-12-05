@@ -31,6 +31,15 @@ defmodule AshA2A.Protocol.CardCache do
     `{:ok, card, :stale}`. With no cached entry the underlying error is
     returned instead.
 
+  ## Egress policy
+
+  The card URL is admitted by `AshA2A.Protocol.FetchPolicy` (https required;
+  private, loopback, link-local and metadata ranges refused) before every
+  network fetch, and redirects are never followed. Opt out with
+  `config :ash_a2a, :fetch_policy, card_cache: [require_https: false,
+  block_private_ips: false]`. Requests made through `:plug` are in-process and
+  skip admission.
+
   The cache is persistent on disk: one JSON file per card URL (SHA-256 of the
   URL as the file name), storing the raw response body, validators, and the
   fetch timestamp, so the cache survives VM restarts.
@@ -206,18 +215,49 @@ defmodule AshA2A.Protocol.CardCache do
   # Mirrors AshA2A.Protocol.Client's request style: Req.new(base_url: url) with
   # the shared :headers/:timeout/:plug option vocabulary, then Req.get/2.
   defp get(url, path, extra_headers, opts) do
-    req = Req.new(base_url: url)
+    # A `:plug` makes the request in-process (no network), so there is no
+    # egress to admit.
+    admission =
+      if Keyword.has_key?(opts, :plug),
+        do: {:ok, nil},
+        else: AshA2A.Protocol.FetchPolicy.admit_pinned(url, :card_cache)
+
+    case admission do
+      {:ok, pin} -> do_get(url, pin, path, extra_headers, opts)
+      {:error, code, detail} -> {:error, {code, detail}}
+    end
+  end
+
+  # Cards are capped at 256 KB; the connect target is the admitted IP.
+  @max_card_bytes 262_144
+
+  defp do_get(url, pin, path, extra_headers, opts) do
+    {base, pin_headers, connect} = AshA2A.Protocol.FetchPolicy.target(url, pin)
+    req = Req.new(base_url: base, redirect: false)
     req = merge_req_opts(req, Keyword.take(opts, [:headers, :timeout, :plug]))
 
     req =
-      case extra_headers do
+      case extra_headers ++ pin_headers do
         [] -> req
         headers -> Req.merge(req, headers: headers)
       end
 
+    req = if connect == [], do: req, else: Req.merge(req, connect_options: connect)
+
     # Keep the raw bytes: the ETag is computed over the exact body, and the
     # cache stores those bytes so a re-decode never re-fetches.
-    Req.get(req, url: path, decode_body: false)
+    case Req.get(req,
+           url: path,
+           compressed: false,
+           decode_body: false,
+           into: AshA2A.Protocol.FetchPolicy.collector(@max_card_bytes)
+         ) do
+      {:ok, %Req.Response{private: %{a2a_overflow: true}}} ->
+        {:error, {:refused_fetch_too_large, @max_card_bytes}}
+
+      other ->
+        other
+    end
   end
 
   defp merge_req_opts(req, []), do: req
@@ -296,13 +336,17 @@ defmodule AshA2A.Protocol.CardCache do
     store_response(cache_dir, url, %{response | body: Jason.encode!(body)}, now)
   end
 
-  defp write(cache_dir, entry) do
-    File.mkdir_p!(cache_dir)
+  # Any other body shape (list, nil, ...) is not cacheable; the caller still
+  # decodes the live response, so skip persistence rather than crash.
+  defp store_response(_cache_dir, _url, %Req.Response{}, _now), do: :ok
 
+  # Persistence is best-effort: a cache write failure (read-only dir, full
+  # disk) must not fail an otherwise successful card fetch.
+  @spec write(Path.t(), map()) :: :ok | {:error, term()}
+  defp write(cache_dir, entry) do
     path = cache_path(cache_dir, entry.url)
 
-    File.write!(
-      path,
+    payload =
       Jason.encode!(%{
         "url" => entry.url,
         "body" => entry.body,
@@ -311,7 +355,21 @@ defmodule AshA2A.Protocol.CardCache do
         "cache_control" => entry.cache_control,
         "fetched_at" => entry.fetched_at
       })
-    )
+
+    with :ok <- File.mkdir_p(cache_dir) do
+      # Atomic: write a unique temp sibling, then rename over the entry so a
+      # crash mid-write never leaves a truncated cache file.
+      tmp = path <> ".tmp-" <> Integer.to_string(System.unique_integer([:positive]))
+
+      with :ok <- File.write(tmp, payload),
+           :ok <- File.rename(tmp, path) do
+        :ok
+      else
+        {:error, _} = error ->
+          _ = File.rm(tmp)
+          error
+      end
+    end
   end
 
   defp load(cache_dir, url) do

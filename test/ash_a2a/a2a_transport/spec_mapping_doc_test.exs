@@ -39,12 +39,18 @@ defmodule AshA2A.A2ATransport.SpecMappingDocTest do
     start_supervised!({DocAgent, name: agent})
     start_supervised!({AshA2A.A2ATransport, name: transport})
 
-    vendored = AshA2A.Protocol.Plug.init(agent: agent, base_url: "http://x/a2a")
+    vendored =
+      AshA2A.Protocol.Plug.init(
+        agent: agent,
+        base_url: "http://x/a2a",
+        authorize_task: :allow_all
+      )
 
     ours =
       TransportPlug.init(
         agent: agent,
         base_url: "http://x/a2a",
+        authorize_task: :allow_all,
         transport: transport,
         push_notifications: true,
         extended_card: fn _identity, card -> {:ok, card} end,
@@ -85,7 +91,7 @@ defmodule AshA2A.A2ATransport.SpecMappingDocTest do
       :post
       |> Plug.Test.conn("/", body)
       |> Plug.Conn.put_req_header("content-type", "application/json")
-      |> AshA2A.Protocol.Plug.Auth.put_identity(%{sub: "doc-test"})
+      |> AshA2A.Protocol.Plug.Auth.put_identity(%{identity: %{sub: "doc-test"}})
       |> mod.call(opts)
 
     ct = conn |> Plug.Conn.get_resp_header("content-type") |> List.first("")
@@ -142,6 +148,7 @@ defmodule AshA2A.A2ATransport.SpecMappingDocTest do
     :post
     |> Plug.Test.conn("/", body)
     |> Plug.Conn.put_req_header("content-type", "application/json")
+    |> AshA2A.Protocol.Plug.Auth.put_identity(%{identity: %{sub: "doc-test"}})
     |> mod.call(opts)
     |> Map.fetch!(:resp_body)
     |> Jason.decode!()
@@ -183,6 +190,28 @@ defmodule AshA2A.A2ATransport.SpecMappingDocTest do
                  "#{label} #{alias_name}"
         end
       end
+    end
+  end
+
+  test "falsifier: an unauthenticated message/send is refused 401 on both plugs", ctx do
+    body =
+      Jason.encode!(%{
+        "jsonrpc" => "2.0",
+        "id" => 1,
+        "method" => "message/send",
+        "params" => %{"message" => msg("x")}
+      })
+
+    for label <- [:vendored, :ours] do
+      {mod, opts} = Map.fetch!(ctx, label)
+
+      conn =
+        :post
+        |> Plug.Test.conn("/", body)
+        |> Plug.Conn.put_req_header("content-type", "application/json")
+        |> mod.call(opts)
+
+      assert conn.status == 401, "#{label} admitted an anonymous caller"
     end
   end
 

@@ -29,19 +29,28 @@ if Code.ensure_loaded?(Plug) do
             keyword()
           ) :: Plug.Conn.t()
     def stream_message(conn, agent, message, jsonrpc_id, call_opts \\ []) do
+      Process.delete(:ash_a2a_sse_started)
+
       case AshA2A.Protocol.stream(agent, message, call_opts) do
         {:ok, task, enum} ->
           conn = start_sse(conn)
-          conn = send_task_snapshot(conn, jsonrpc_id, task)
 
-          v11? =
-            AshA2A.Protocol.Version.at_least?(
-              AshA2A.Protocol.Version.get_negotiated(conn),
-              "1.1"
-            )
+          case send_task_snapshot(conn, jsonrpc_id, task) do
+            {:closed, conn} ->
+              conn
 
-          conn = send_new_messages(conn, jsonrpc_id, task, %{v11?: v11?, seen: 0})
-          stream_and_finalize(conn, jsonrpc_id, task, enum)
+            conn ->
+              v11? =
+                AshA2A.Protocol.Version.at_least?(
+                  AshA2A.Protocol.Version.get_negotiated(conn),
+                  "1.1"
+                )
+
+              case send_new_messages(conn, jsonrpc_id, task, %{v11?: v11?, seen: 0}) do
+                {:closed, conn} -> conn
+                conn -> stream_and_finalize(conn, jsonrpc_id, task, enum)
+              end
+          end
 
         {:ok, %AshA2A.Protocol.Message{} = agent_message} ->
           conn |> start_sse() |> send_message_event(jsonrpc_id, agent_message)
@@ -62,9 +71,68 @@ if Code.ensure_loaded?(Plug) do
         {:error, {:invalid_agent_response, _} = reason} ->
           send_jsonrpc_error(conn, jsonrpc_id, AshA2A.Transport.Plug.reason_error(reason))
 
+        {:error, {:agent_exit, _} = reason} ->
+          send_jsonrpc_error(
+            conn,
+            jsonrpc_id,
+            AshA2A.Transport.Plug.agent_unavailable_error(reason)
+          )
+
         {:error, reason} ->
           %{ref: ref} = AshA2A.Transport.SafeError.internal(:internal_error, reason)
           send_jsonrpc_error(conn, jsonrpc_id, Error.internal_error(%{"ref" => ref}))
+      end
+    catch
+      # Exit escaping the stream path. Before headers: JSON error. After
+      # headers (the local `conn` is stale and unchunked): typed error event on
+      # the open stream. No reason on the wire either way.
+      :exit, reason ->
+        error = exit_error(reason)
+
+        case Process.get(:ash_a2a_sse_started) do
+          %Plug.Conn{} = started -> write_error_event(started, jsonrpc_id, error)
+          _ -> send_jsonrpc_error(conn, jsonrpc_id, error)
+        end
+    after
+      Process.delete(:ash_a2a_sse_started)
+    end
+
+    # Only lifecycle / call-timeout exits mean "agent unavailable"; an exit
+    # from a user stream fn is an internal error (-32603 + ref).
+    @doc false
+    def exit_error(reason) do
+      if lifecycle_exit?(reason) do
+        AshA2A.Transport.Plug.agent_unavailable_error({:agent_exit, reason})
+      else
+        %{ref: ref} = AshA2A.Transport.SafeError.internal(:internal_error, {:exit, reason})
+        Error.internal_error(%{"code" => "internal_error", "ref" => ref})
+      end
+    end
+
+    # Classified by call shape: a GenServer.call exit is `{reason, {GenServer,
+    # :call, args}}`. Bare :noproc/:shutdown are lifecycle; a bare :timeout or
+    # :killed (no call tuple) is a user exit.
+    defp lifecycle_exit?(:noproc), do: true
+    defp lifecycle_exit?(:shutdown), do: true
+
+    defp lifecycle_exit?({reason, {mod, :call, _args}}) when mod in [GenServer, :gen_server],
+      do: call_reason?(reason)
+
+    defp lifecycle_exit?(_), do: false
+
+    defp call_reason?(:noproc), do: true
+    defp call_reason?(:normal), do: true
+    defp call_reason?(:shutdown), do: true
+    defp call_reason?({:shutdown, _}), do: true
+    defp call_reason?({:nodedown, _}), do: true
+    defp call_reason?(:killed), do: true
+    defp call_reason?(:timeout), do: true
+    defp call_reason?(_), do: false
+
+    defp write_error_event(conn, jsonrpc_id, error) do
+      case AshA2A.Protocol.DowngradeWire.frame(conn, Response.error(jsonrpc_id, error)) do
+        :drop -> conn
+        {:ok, payload} -> conn |> write_chunk("data: #{Jason.encode!(payload)}\n\n") |> unwrap()
       end
     end
 
@@ -83,7 +151,14 @@ if Code.ensure_loaded?(Plug) do
             Plug.Conn.t()
     def subscribe_task(conn, agent, task_id, jsonrpc_id, idle_timeout, opts \\ []) do
       with {:ok, last_seen} <- last_seen_generation(Keyword.get(opts, :params) || %{}) do
-        case GenServer.call(agent, {:subscribe, task_id}) do
+        case agent_call(agent, {:subscribe, task_id}) do
+          {:error, {:agent_exit, _} = reason} ->
+            send_jsonrpc_error(
+              conn,
+              jsonrpc_id,
+              AshA2A.Transport.Plug.agent_unavailable_error(reason)
+            )
+
           {:ok, task} ->
             gen = AshA2A.Protocol.Task.Generation.generation_of(task)
             version = Keyword.get(opts, :version) || AshA2A.Protocol.Version.get_negotiated(conn)
@@ -164,7 +239,7 @@ if Code.ensure_loaded?(Plug) do
               )
 
             if resume? and (AshA2A.Protocol.Task.terminal?(task) or replayed_final?),
-              do: conn,
+              do: unwrap(conn),
               else: relay_task_events(conn, jsonrpc_id, idle_timeout, st)
 
           {:error, :not_found} ->
@@ -187,17 +262,35 @@ if Code.ensure_loaded?(Plug) do
       v11? = AshA2A.Protocol.Version.at_least?(version, "1.1")
 
       with true <- is_integer(last_seen) and v11?,
-           {:ok, task} <- GenServer.call(agent, {:get_task, task_id}),
+           {:ok, task} <- agent_call(agent, {:get_task, task_id}),
            gen = AshA2A.Protocol.Task.Generation.generation_of(task),
            {:ok, events} <- terminal_plan(opts, task_id, last_seen, gen) do
         conn = start_sse(conn)
 
-        Enum.reduce(events, conn, fn {_seq, _kind, payload, _final?}, conn ->
+        events
+        |> Enum.reduce(conn, fn {_seq, _kind, payload, _final?}, conn ->
           write_wrapped(conn, jsonrpc_id, payload)
         end)
+        |> unwrap()
       else
-        _ -> send_jsonrpc_error(conn, jsonrpc_id, Error.unsupported_operation())
+        {:error, {:agent_exit, _} = reason} ->
+          send_jsonrpc_error(
+            conn,
+            jsonrpc_id,
+            AshA2A.Transport.Plug.agent_unavailable_error(reason)
+          )
+
+        _ ->
+          send_jsonrpc_error(conn, jsonrpc_id, Error.unsupported_operation())
       end
+    end
+
+    # Only the agent GenServer.call is guarded: an exit here is "agent
+    # unavailable"; exits from anything else in the stream path propagate.
+    defp agent_call(agent, request) do
+      GenServer.call(agent, request)
+    catch
+      :exit, reason -> {:error, {:agent_exit, reason}}
     end
 
     defp terminal_plan(opts, task_id, last_seen, gen) do
@@ -220,16 +313,23 @@ if Code.ensure_loaded?(Plug) do
            true <- Code.ensure_loaded?(mod),
            true <- function_exported?(mod, :replay_after, 3),
            {:ok, raw} when is_list(raw) <- safe_replay_after({mod, ref}, task_id, last_seen) do
-        events =
-          raw
-          |> Enum.map(&normalize_journal_event/1)
-          |> Enum.reject(fn {_, kind, payload, _} ->
-            g = AshA2A.A2ATransport.TaskEvents.generation_of(payload)
-            kind == "task" or not (is_integer(g) and g > last_seen)
-          end)
-          |> AshA2A.A2ATransport.TaskEvents.visible("1.1")
+        # A gap marker in the replay range means an event was lost at write
+        # time: the journal cannot serve a complete resume, so fall back to
+        # the snapshot / transport log rather than silently dropping it.
+        if Enum.any?(raw, &AshA2A.Protocol.EventJournal.gap_marker?/1) do
+          :unavailable
+        else
+          events =
+            raw
+            |> Enum.map(&normalize_journal_event/1)
+            |> Enum.reject(fn {_, kind, payload, _} ->
+              g = AshA2A.A2ATransport.TaskEvents.generation_of(payload)
+              kind == "task" or not (is_integer(g) and g > last_seen)
+            end)
+            |> AshA2A.A2ATransport.TaskEvents.visible("1.1")
 
-        if events == [] and last_seen < (gen || 0), do: :unavailable, else: {:ok, events}
+          if events == [] and last_seen < (gen || 0), do: :unavailable, else: {:ok, events}
+        end
       else
         _ -> :unavailable
       end
@@ -300,7 +400,7 @@ if Code.ensure_loaded?(Plug) do
     # The task is NOT reported terminal; the client should `tasks/get` and
     # resubscribe against the node that owns the producer.
     defp orphan_close(conn, jsonrpc_id, task_id) do
-      write_stream_error(
+      write_stream_error_raw(
         conn,
         jsonrpc_id,
         %AshA2A.Protocol.StreamError{
@@ -337,18 +437,17 @@ if Code.ensure_loaded?(Plug) do
     @spec write_stream_error(Plug.Conn.t(), term(), AshA2A.Protocol.StreamError.t()) ::
             Plug.Conn.t()
     def write_stream_error(conn, jsonrpc_id, %AshA2A.Protocol.StreamError{} = error) do
+      unwrap(write_stream_error_raw(conn, jsonrpc_id, error))
+    end
+
+    defp write_stream_error_raw(conn, jsonrpc_id, error) do
       case AshA2A.Protocol.JSON.encode_stream_response(error) do
         {:ok, wrapped} -> write_wrapped(conn, jsonrpc_id, wrapped)
         _ -> conn
       end
     end
 
-    defp write_wrapped(conn, jsonrpc_id, wrapped) do
-      case send_event(conn, jsonrpc_id, wrapped) do
-        {:error, conn} -> conn
-        conn -> conn
-      end
-    end
+    defp write_wrapped(conn, jsonrpc_id, wrapped), do: send_event(conn, jsonrpc_id, wrapped)
 
     # `lastSeenGeneration`: nil when unset, a non-negative integer otherwise,
     # else -32602.
@@ -374,16 +473,22 @@ if Code.ensure_loaded?(Plug) do
     defp bad_generation,
       do: Error.invalid_params("\"lastSeenGeneration\" must be a non-negative integer")
 
-    defp relay_task_events({:error, conn}, _jsonrpc_id, _idle_timeout, _st), do: conn
+    defp relay_task_events({:closed, conn}, _jsonrpc_id, _idle_timeout, _st), do: conn
 
     defp relay_task_events(conn, jsonrpc_id, idle_timeout, st) do
-      wait = Map.get(st, :orphan_grace) || idle_timeout
+      wait = Map.get(st, :remaining) || Map.get(st, :orphan_grace) || idle_timeout
+      tick = if is_integer(wait), do: min(wait, keepalive_ms()), else: keepalive_ms()
+      st_events = Map.delete(st, :remaining)
 
       receive do
         {:a2a_stream_error, _task_id, wrapped} ->
           conn
           |> write_wrapped(jsonrpc_id, wrapped)
-          |> relay_task_events(jsonrpc_id, idle_timeout, Map.put(st, :orphan_grace, nil))
+          |> relay_task_events(
+            jsonrpc_id,
+            idle_timeout,
+            Map.put(st_events, :orphan_grace, nil)
+          )
 
         {:a2a_task_event, _task_id, task} ->
           terminal? = AshA2A.Protocol.Task.terminal?(task)
@@ -401,20 +506,20 @@ if Code.ensure_loaded?(Plug) do
               {:ok, encoded} = AshA2A.Protocol.JSON.encode_stream_response(event)
 
               case send_event(conn, jsonrpc_id, encoded) do
-                {:error, conn} -> {:halt, {:error, conn}}
+                {:closed, _} = closed -> {:halt, closed}
                 conn -> {:cont, conn}
               end
             end)
 
           case result do
-            {:error, conn} ->
+            {:closed, conn} ->
               conn
 
             conn ->
               gen = AshA2A.Protocol.Task.Generation.generation_of(task)
 
               st =
-                %{st | seen: max(st.seen, gen)}
+                %{st_events | seen: max(st.seen, gen)}
                 |> Map.put(:prev, task)
                 |> Map.put(:orphan_grace, if(events == [], do: Map.get(st, :orphan_grace)))
 
@@ -427,15 +532,47 @@ if Code.ensure_loaded?(Plug) do
         {:a2a_stream_frame, _task_id, %{} = frame} ->
           conn
           |> write_wrapped(jsonrpc_id, frame)
-          |> relay_task_events(jsonrpc_id, idle_timeout, Map.put(st, :orphan_grace, nil))
+          |> relay_task_events(
+            jsonrpc_id,
+            idle_timeout,
+            Map.put(st_events, :orphan_grace, nil)
+          )
       after
-        # A task that never reaches a terminal state would otherwise pin this
-        # connection process indefinitely.
-        wait ->
-          if Map.get(st, :orphan_grace),
-            do: orphan_close(conn, jsonrpc_id, Map.get(st, :task_id)),
-            else: conn
+        tick ->
+          left = if is_integer(wait), do: wait - tick, else: :infinity
+
+          cond do
+            left == :infinity or left > 0 ->
+              # Keepalive comment every tick; a dead client halts the relay.
+              conn
+              |> write_chunk(": keepalive\n\n")
+              |> relay_task_events(
+                jsonrpc_id,
+                idle_timeout,
+                Map.put(st, :remaining, left)
+              )
+
+            true ->
+              # A task that never reaches a terminal state would otherwise pin
+              # this connection process indefinitely. The close is explicit so
+              # a client can tell timeout from completion.
+              if Map.get(st, :orphan_grace),
+                do: unwrap(orphan_close(conn, jsonrpc_id, Map.get(st, :task_id))),
+                else: unwrap(idle_timeout_close(conn, jsonrpc_id, Map.get(st, :task_id)))
+          end
       end
+    end
+
+    defp idle_timeout_close(conn, jsonrpc_id, task_id) do
+      write_stream_error_raw(
+        conn,
+        jsonrpc_id,
+        %AshA2A.Protocol.StreamError{
+          task_id: task_id,
+          code: "STREAM_IDLE_TIMEOUT",
+          message: "No task event arrived within the idle timeout; the task may still be running."
+        }
+      )
     end
 
     # messageUpdate frames: v1.1 consumers only, one per client message on the
@@ -465,18 +602,27 @@ if Code.ensure_loaded?(Plug) do
     defp send_jsonrpc_error(conn, jsonrpc_id, error) do
       conn
       |> put_resp_content_type("application/json")
-      |> send_resp(200, Jason.encode!(Response.error(jsonrpc_id, error)))
+      |> send_resp(
+        200,
+        Jason.encode!(AshA2A.Protocol.DowngradeWire.body(conn, Response.error(jsonrpc_id, error)))
+      )
     end
 
     defp start_sse(conn) do
+      conn =
+        conn
+        |> put_resp_header("content-type", "text/event-stream")
+        |> put_resp_header("cache-control", "no-cache")
+        |> put_resp_header("x-accel-buffering", "no")
+        |> send_chunked(200)
+
+      Process.put(:ash_a2a_sse_started, conn)
       conn
-      |> put_resp_header("content-type", "text/event-stream")
-      |> put_resp_header("cache-control", "no-cache")
-      |> send_chunked(200)
     end
 
     # Strip the :stream key from metadata — it holds the raw enumerable
     # function ref which is not JSON-serializable.
+    # Returns the conn, or `{:closed, conn}` when the client is gone.
     defp send_task_snapshot(conn, jsonrpc_id, task) do
       clean = %{task | metadata: Map.delete(task.metadata, :stream)}
       {:ok, encoded} = AshA2A.Protocol.JSON.encode_stream_response(clean)
@@ -486,28 +632,51 @@ if Code.ensure_loaded?(Plug) do
     defp send_message_event(conn, jsonrpc_id, message) do
       {:ok, encoded} = AshA2A.Protocol.JSON.encode_stream_response(message)
 
-      case send_event(conn, jsonrpc_id, encoded) do
-        {:error, conn} -> conn
-        conn -> conn
-      end
+      unwrap(send_event(conn, jsonrpc_id, encoded))
     end
 
     defp stream_and_finalize(conn, jsonrpc_id, task, enum) do
-      {conn, last} = stream_parts(conn, jsonrpc_id, task, enum)
-      send_final_status(conn, jsonrpc_id, task, :completed, nil, last + 1)
-    rescue
-      e ->
-        # SEC-08: no Exception.message/1 on the wire; opaque ref, detail logged.
-        %{ref: ref} = AshA2A.Transport.SafeError.internal(:internal_error, e, __STACKTRACE__)
+      start = AshA2A.Protocol.Task.Generation.generation_of(task)
+      Process.put(:ash_a2a_sse_last_gen, start)
+      Process.put(:ash_a2a_sse_conn, conn)
 
-        send_final_status(
-          conn,
-          jsonrpc_id,
-          task,
-          :failed,
-          "Internal error (ref: #{ref})",
-          AshA2A.Protocol.Task.Generation.generation_of(task) + 1
-        )
+      try do
+        case stream_parts(conn, jsonrpc_id, task, enum) do
+          {{:closed, conn}, _last} ->
+            conn
+
+          {conn, last} ->
+            send_final_status(conn, jsonrpc_id, task, :completed, nil, last + 1)
+        end
+      rescue
+        e ->
+          # SEC-08: no Exception.message/1 on the wire; opaque ref, detail logged.
+          %{ref: ref} = AshA2A.Transport.SafeError.internal(:internal_error, e, __STACKTRACE__)
+
+          last =
+            Process.get(:ash_a2a_sse_last_gen) ||
+              AshA2A.Protocol.Task.Generation.generation_of(task)
+
+          send_final_status(
+            conn,
+            jsonrpc_id,
+            task,
+            :failed,
+            "Internal error (ref: #{ref})",
+            last + 1
+          )
+      catch
+        # Agent (or its chunk store) exited after the SSE headers went out: a
+        # status code can no longer change, so emit a typed -32000 UNAVAILABLE
+        # error event on the open stream and close it. No reason on the wire.
+        :exit, reason ->
+          conn = Process.get(:ash_a2a_sse_conn) || conn
+
+          write_error_event(conn, jsonrpc_id, exit_error(reason))
+      after
+        Process.delete(:ash_a2a_sse_last_gen)
+        Process.delete(:ash_a2a_sse_conn)
+      end
     end
 
     # Artifact frames carry the artifact's own generation when set
@@ -536,10 +705,15 @@ if Code.ensure_loaded?(Plug) do
           )
 
         {:ok, encoded} = AshA2A.Protocol.JSON.encode_stream_response(event)
+        Process.put(:ash_a2a_sse_last_gen, gen)
 
         case send_event(conn, jsonrpc_id, encoded) do
-          {:error, conn} -> {:halt, {conn, gen}}
-          conn -> {:cont, {conn, gen}}
+          {:closed, _} = closed ->
+            {:halt, {closed, gen}}
+
+          conn ->
+            Process.put(:ash_a2a_sse_conn, conn)
+            {:cont, {conn, gen}}
         end
       end)
     end
@@ -561,11 +735,13 @@ if Code.ensure_loaded?(Plug) do
 
       {:ok, encoded} = AshA2A.Protocol.JSON.encode_stream_response(event)
 
-      case send_event(conn, jsonrpc_id, encoded) do
-        {:error, conn} -> conn
-        conn -> conn
-      end
+      unwrap(send_event(conn, jsonrpc_id, encoded))
     end
+
+    # A write returns the conn, or `{:closed, conn}` once the client is gone.
+    # Every write helper accepts `{:closed, conn}` and passes it through, so a
+    # dead client short-circuits reduces and the relay loop without raising.
+    defp send_event({:closed, _conn} = closed, _jsonrpc_id, _encoded_result), do: closed
 
     defp send_event(conn, jsonrpc_id, encoded_result) do
       payload = Response.success(jsonrpc_id, encoded_result)
@@ -575,12 +751,24 @@ if Code.ensure_loaded?(Plug) do
           conn
 
         {:ok, payload} ->
-          data = "data: #{Jason.encode!(payload)}\n\n"
+          write_chunk(conn, "data: #{Jason.encode!(payload)}\n\n")
+      end
+    end
 
-          case chunk(conn, data) do
-            {:ok, conn} -> conn
-            {:error, :closed} -> {:error, conn}
-          end
+    defp write_chunk(conn, data) do
+      case chunk(conn, data) do
+        {:ok, conn} -> conn
+        {:error, _reason} -> {:closed, conn}
+      end
+    end
+
+    defp unwrap({:closed, conn}), do: conn
+    defp unwrap(conn), do: conn
+
+    defp keepalive_ms do
+      case Application.get_env(:ash_a2a, :sse_keepalive_ms, 15_000) do
+        n when is_integer(n) and n > 0 -> n
+        _ -> 15_000
       end
     end
   end

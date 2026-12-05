@@ -50,9 +50,23 @@ defmodule AshA2A.Protocol.EventJournal do
   `StreamResponse` map per mutation, at the task's generation after it
   (`AshA2A.Protocol.Task.Delta`). `tasks/resubscribe` with `lastSeenGeneration` replays
   them. A failed append never fails the task write: it is logged and emitted
-  as `[:ash_a2a, :event_journal, :append_failed]`. When a task reaches a
-  terminal state its journal is trimmed to the newest
+  as `[:ash_a2a, :event_journal, :append_failed]`. On every write whose
+  generation advanced, the task's journal is trimmed to the newest
   `config :ash_a2a, :event_journal_keep_last` events (default 256).
+
+  ## Retention and deletion
+
+  `delete_task/2` is the public, lawful path for removing a deleted task's
+  journal rows; the agent that deletes a task should call it with
+  `configured/0`. `AshA2A.TaskStore.EventJournalEts` additionally supports a
+  `:max_tasks` cap with FIFO eviction of whole-task journals (telemetry
+  `[:ash_a2a, :event_journal, :evicted]`).
+
+  ## Gaps
+
+  When an append fails, `record_task/3` appends a typed gap marker
+  (`gap_marker/3`, `%{"journalGap" => ...}`) at the failure generation, then
+  still trims.
 
   See `docs/reference/event-journal.md`.
   """
@@ -78,6 +92,14 @@ defmodule AshA2A.Protocol.EventJournal do
   @doc "Keeps only the newest `keep_last` events of the task."
   @callback trim(ref(), task_id(), keep_last :: non_neg_integer()) :: :ok | {:error, term()}
 
+  @doc """
+  Removes every event (and bookkeeping) of the task. Optional: a journal that
+  does not export it makes `delete_task/2` a no-op.
+  """
+  @callback delete_task(ref(), task_id()) :: :ok | {:error, term()}
+
+  @optional_callbacks delete_task: 2
+
   @doc "The default journal implementation module (ETS)."
   @spec default_module() :: module()
   def default_module, do: AshA2A.TaskStore.EventJournalEts
@@ -95,6 +117,17 @@ defmodule AshA2A.Protocol.EventJournal do
   @doc "Trims through a `{module, ref}` journal."
   @spec trim(journal(), task_id(), non_neg_integer()) :: :ok | {:error, term()}
   def trim({mod, ref}, task_id, keep_last), do: mod.trim(ref, task_id, keep_last)
+
+  @doc """
+  Deletes a task's events through a `{module, ref}` journal; `:ok` (no-op) when
+  the module does not implement the optional `c:delete_task/2`.
+  """
+  @spec delete_task(journal(), task_id()) :: :ok | {:error, term()}
+  def delete_task({mod, ref}, task_id) do
+    if Code.ensure_loaded?(mod) and function_exported?(mod, :delete_task, 2),
+      do: mod.delete_task(ref, task_id),
+      else: :ok
+  end
 
   @doc """
   The journal configured by `config :ash_a2a, :event_journal, {module, ref}`,
@@ -132,12 +165,18 @@ defmodule AshA2A.Protocol.EventJournal do
       |> Enum.reduce_while(:ok, fn {gen, event}, :ok ->
         case wire(event) do
           nil ->
+            # Unencodable events are surfaced, never silently dropped.
+            failed(task.id, gen, :encode, :unencodable_event)
             {:cont, :ok}
 
           wrapped ->
-            case append(journal, task.id, gen, wrapped) do
-              :ok -> {:cont, :ok}
-              other -> {:halt, other}
+            case safe_append(journal, task.id, gen, wrapped) do
+              :ok ->
+                {:cont, :ok}
+
+              other ->
+                record_gap(journal, task.id, gen, generation, other)
+                {:halt, other}
             end
         end
       end)
@@ -165,6 +204,50 @@ defmodule AshA2A.Protocol.EventJournal do
     end
   end
 
+  @doc """
+  The typed gap marker appended when an event could not be journaled:
+  `%{"journalGap" => %{"fromGeneration" => from, "toGeneration" => to,
+  "reason" => text}}`. It is stored at generation `from` (the failure point),
+  so replay shows an explicit hole instead of a silent one. Events after the
+  failure within the same write are not journaled; the marker covers them up
+  to `to`.
+  """
+  @spec gap_marker(generation(), generation(), term()) :: map()
+  def gap_marker(from, to, reason) do
+    %{
+      "journalGap" => %{
+        "fromGeneration" => from,
+        "toGeneration" => to,
+        "reason" => inspect(reason, limit: 5)
+      }
+    }
+  end
+
+  @doc "True for a map produced by `gap_marker/3`."
+  @spec gap_marker?(term()) :: boolean()
+  def gap_marker?(%{"journalGap" => %{}}), do: true
+  def gap_marker?(_), do: false
+
+  # A raising or exiting append is a failed append (same as an error tuple),
+  # so the gap marker is still attempted. Shutdown exits pass through.
+  defp safe_append(journal, task_id, gen, event) do
+    append(journal, task_id, gen, event)
+  rescue
+    error -> {:error, {:raised, error}}
+  catch
+    :exit, :shutdown -> exit(:shutdown)
+    :exit, {:shutdown, {GenServer, :call, _}} = reason -> {:error, {:exit, reason}}
+    :exit, {:shutdown, _} = reason -> exit(reason)
+    kind, value -> {:error, {kind, value}}
+  end
+
+  # Best effort: if the marker itself cannot be stored the failure is already
+  # logged and emitted by the caller's `guarded/4`.
+  defp record_gap(journal, task_id, from, to, reason) do
+    safe_append(journal, task_id, from, gap_marker(from, to, reason))
+    :ok
+  end
+
   defp wire(event) do
     case AshA2A.Protocol.JSON.encode_stream_response(event) do
       {:ok, wrapped} -> wrapped
@@ -182,7 +265,19 @@ defmodule AshA2A.Protocol.EventJournal do
   rescue
     error -> failed(task_id, generation, op, {:raised, error})
   catch
-    kind, value -> failed(task_id, generation, op, {kind, value})
+    # A dead journal process surfaces as {:shutdown, {GenServer, :call, _}}:
+    # that is a journal failure, not this process being told to stop.
+    :exit, {:shutdown, {GenServer, :call, _}} = reason ->
+      failed(task_id, generation, op, {:exit, reason})
+
+    :exit, :shutdown ->
+      exit(:shutdown)
+
+    :exit, {:shutdown, _} = reason ->
+      exit(reason)
+
+    kind, value ->
+      failed(task_id, generation, op, {kind, value})
   end
 
   defp failed(task_id, generation, op, reason) do
