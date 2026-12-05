@@ -52,6 +52,23 @@ defmodule AshA2A.AgentCardServingTest do
 
   defp header(conn, name), do: conn |> Plug.Conn.get_resp_header(name) |> List.first()
 
+  # Explicit transport authentication (`allow_anonymous` is false suite-wide): a
+  # real Bearer credential verified by a real AshA2A.Protocol.Plug.Auth pass.
+  defp authenticate(conn) do
+    opts =
+      AshA2A.Protocol.Plug.Auth.init(
+        schemes: %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}},
+        verify: fn
+          "bearer_auth", "w06-valid-token", _conn -> {:ok, %{id: "w06-user"}}
+          _scheme, _credential, _conn -> {:error, "invalid token"}
+        end
+      )
+
+    conn
+    |> Plug.Conn.put_req_header("authorization", "Bearer w06-valid-token")
+    |> AshA2A.Protocol.Plug.Auth.call(opts)
+  end
+
   # {label, module, opts, expected cache-control}
   defp card_plugs(agent, extra \\ []) do
     [
@@ -232,6 +249,7 @@ defmodule AshA2A.AgentCardServingTest do
       :post
       |> Plug.Test.conn("/", body)
       |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> authenticate()
       |> AshA2A.Protocol.Plug.call(opts)
       |> Map.fetch!(:resp_body)
       |> Jason.decode!()
@@ -253,6 +271,7 @@ defmodule AshA2A.AgentCardServingTest do
       :post
       |> Plug.Test.conn("/", body)
       |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> authenticate()
       |> AshA2A.Protocol.Plug.call(opts)
       |> Map.fetch!(:resp_body)
       |> Jason.decode!()

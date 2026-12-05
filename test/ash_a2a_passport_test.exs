@@ -20,6 +20,8 @@ defmodule AshA2A.PassportTest do
 
   use ExUnit.Case, async: false
 
+  doctest AshA2A.Passport
+
   import Plug.Conn, only: [get_resp_header: 2]
 
   alias AshA2A.Passport
@@ -96,6 +98,39 @@ defmodule AshA2A.PassportTest do
   # ------------------------------------------------------------------
   # Issuance + verification happy path
   # ------------------------------------------------------------------
+
+  describe "malformed merkle members (V2611-951)" do
+    test "a non-hex leaf refuses typed instead of raising" do
+      passport = issued()
+      leaves = ["zz" | tl(passport.merkle["leaves"])]
+      bad = %{passport | merkle: Map.put(passport.merkle, "leaves", leaves)}
+
+      assert Passport.verify(bad, @key) == {:error, {:malformed, {:bad_merkle_leaf, "zz"}}}
+    end
+
+    test "a valid-hex leaf of the wrong size refuses capability_mutated, not badarg" do
+      passport = issued()
+      leaves = ["00" | tl(passport.merkle["leaves"])]
+      bad = %{passport | merkle: Map.put(passport.merkle, "leaves", leaves)}
+
+      assert {:error, {:capability_mutated, _detail}} = Passport.verify(bad, @key)
+    end
+
+    test "a non-binary leaf refuses typed instead of raising" do
+      passport = issued()
+      leaves = [7 | tl(passport.merkle["leaves"])]
+      bad = %{passport | merkle: Map.put(passport.merkle, "leaves", leaves)}
+
+      assert Passport.verify(bad, @key) == {:error, {:malformed, {:bad_merkle_leaf, "7"}}}
+    end
+
+    test "a non-binary root refuses typed" do
+      passport = issued()
+      bad = %{passport | merkle: Map.put(passport.merkle, "root", 42)}
+
+      assert Passport.verify(bad, @key) == {:error, {:malformed, :bad_merkle_root}}
+    end
+  end
 
   describe "issue/4 + verify/2" do
     test "a freshly issued passport verifies" do
