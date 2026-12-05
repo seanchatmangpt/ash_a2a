@@ -133,7 +133,13 @@ defmodule AshA2A.EventJournalWriterTest do
 
     restart_agent(spec)
 
-    summaries = Agent |> Fixture.resubscribe(task_id, g1, 150) |> Enum.map(&Fixture.summary/1)
+    all = Agent |> Fixture.resubscribe(task_id, g1, 150) |> Enum.map(&Fixture.summary/1)
+
+    # A non-terminal stream stays open until the idle timeout, which closes it
+    # with an explicit STREAM_IDLE_TIMEOUT frame (SSE hardening7): that frame is
+    # the proof the stream was kept open, not part of the replayed events.
+    assert List.last(all) == {:error, nil, "STREAM_IDLE_TIMEOUT"}
+    summaries = Enum.drop(all, -1)
 
     assert List.last(summaries) == {:status, g2, "TASK_STATE_INPUT_REQUIRED"}
     assert Enum.all?(summaries, fn {kind, g, _} -> kind in [:message, :status] and g > g1 end)

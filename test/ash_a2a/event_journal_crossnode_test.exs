@@ -67,16 +67,20 @@ defmodule AshA2A.EventJournalCrossnodeTest do
       expected_tail = [{:status, g3, "TASK_STATE_COMPLETED"}]
 
       # Replay reads node B's local replica (eventual): bounded wait.
-      assert eventually(fn ->
-               case :erpc.call(node_b, Fixture, :resubscribe, [Agent, task_id, g1], 15_000) do
-                 frames when is_list(frames) ->
-                   frames |> Enum.map(&Fixture.summary/1) |> Enum.take(-1) == expected_tail
+      AshA2A.TestSupport.Eventually.eventually(
+        fn ->
+          case :erpc.call(node_b, Fixture, :resubscribe, [Agent, task_id, g1], 15_000) do
+            frames when is_list(frames) ->
+              frames |> Enum.map(&Fixture.summary/1) |> Enum.take(-1) == expected_tail
 
-                 _ ->
-                   false
-               end
-             end),
-             "node B must replay node A's events up to the terminal status"
+            _ ->
+              false
+          end
+        end,
+        timeout: 10_000,
+        interval: 100,
+        message: "node B must replay node A's events up to the terminal status"
+      )
 
       frames = :erpc.call(node_b, Fixture, :resubscribe, [Agent, task_id, g1], 15_000)
       summaries = Enum.map(frames, &Fixture.summary/1)
@@ -129,18 +133,6 @@ defmodule AshA2A.EventJournalCrossnodeTest do
       {:journal_node_failed, ^peer_node, reason} -> flunk("EKV member failed: #{inspect(reason)}")
     after
       40_000 -> flunk("node #{inspect(peer_node)} not ready within 40s")
-    end
-  end
-
-  defp eventually(fun, attempts \\ 100, sleep_ms \\ 100)
-  defp eventually(_fun, 0, _sleep_ms), do: false
-
-  defp eventually(fun, attempts, sleep_ms) do
-    if fun.() do
-      true
-    else
-      Process.sleep(sleep_ms)
-      eventually(fun, attempts - 1, sleep_ms)
     end
   end
 end

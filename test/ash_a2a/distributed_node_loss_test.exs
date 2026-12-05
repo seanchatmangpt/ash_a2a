@@ -19,15 +19,14 @@ defmodule AshA2A.DistributedNodeLossTest do
       `AshA2A.Topology.Group` (`lib/ash_a2a/topology/group.ex`) adapts --
       exercised directly against a real second node's real registration.
 
-  This exists specifically to replace the same-node stand-in in
-  `test/ash_a2a/durable_server_continuity_test.exs`
-  (`AshA2A.Test.FakeDurableServerSupervisor.simulate_node_loss/2`, an
-  in-memory `Agent` filtering entries by a `:node` atom tag it invented
-  itself) for the one capability that stand-in cannot actually exercise:
-  real node loss. That fixture remains untouched and still serves its own
-  purpose (fast, deterministic DurableServer generation/rehome semantics);
-  this file adds the real distributed evidence alongside it, it does not
-  delete or replace the fixture file.
+  This exists specifically to replace the retired same-node stand-in
+  (`FakeDurableServerSupervisor.simulate_node_loss/2`, an in-memory
+  `Agent` filtering entries by a synthetic `:node` atom tag in the now-deleted
+  `durable_server_continuity_test.exs`) for real node loss. Real
+  single-node restart/rehome continuity now lives in
+  `test/ash_a2a/durable_server_continuity_real_test.exs` and
+  `test/ash_a2a/durable_server_real_restart_test.exs`, and cross-node
+  rehome in `test/ash_a2a/lane_l06_durable_server_crossnode_rehome_test.exs`.
 
   `TaskID != PID != Node`: an `AshA2A.Identity.task/1` is captured as a
   stable `AshA2A.Topology.Group` key BEFORE any peer node exists. A real
@@ -211,7 +210,13 @@ defmodule AshA2A.DistributedNodeLossTest do
     # observes the peer-owned registration (eventually consistent, per the
     # real `group` package's own documented model -- poll rather than
     # sleep a fixed guess).
-    assert eventually(fn -> match?({^owner_pid, _meta}, Group.lookup(group_name, key)) end)
+    AshA2A.TestSupport.Eventually.eventually(
+      fn -> match?({^owner_pid, _meta}, Group.lookup(group_name, key)) end,
+      timeout: 1_000,
+      interval: 20,
+      message: "owner registration must become visible"
+    )
+
     assert {^owner_pid, %{role: :owner}} = Group.lookup(group_name, key)
 
     # Real node death: :peer.stop/1 really terminates the real OS process
@@ -292,18 +297,6 @@ defmodule AshA2A.DistributedNodeLossTest do
         ExUnit.Assertions.flunk(
           "timed out waiting for a real Group #{inspect(type)} event for key #{inspect(key)}"
         )
-    end
-  end
-
-  defp eventually(fun, attempts \\ 50, sleep_ms \\ 20)
-  defp eventually(_fun, 0, _sleep_ms), do: false
-
-  defp eventually(fun, attempts, sleep_ms) do
-    if fun.() do
-      true
-    else
-      AshA2A.TestSupport.Eventually.pause(sleep_ms)
-      eventually(fun, attempts - 1, sleep_ms)
     end
   end
 end

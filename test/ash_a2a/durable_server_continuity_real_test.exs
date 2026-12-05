@@ -7,14 +7,12 @@ defmodule AshA2A.DurableServerContinuityRealTest do
   Mainline continuity assertions against the REAL `DurableServer.Supervisor`
   (Elixir sweep queue item 2).
 
-  `test/ash_a2a/durable_server_continuity_test.exs` ported its mainline
-  continuity cases to `AshA2A.Test.FakeDurableServerSupervisor`, a
-  same-process `Agent`-backed simulation. Per the sweep's lawful split,
-  the fake stays ONLY for fault injection (`simulate_restart/2` /
-  `simulate_node_loss/2` -- behaviors the real supervisor does not
-  expose); the mainline cases move here and run against the real
-  supervisor + real EKV backend, using the same pattern already proven
-  in-test by `AshA2A.DurableServerRealRestartTest` and
+  Previously, `durable_server_continuity_test.exs` ran mainline continuity
+  cases against `AshA2A.Test.FakeDurableServerSupervisor` (an in-process
+  `Agent` simulation, since retired and deleted). The mainline cases moved
+  here and run against the real `DurableServer.Supervisor` + real EKV
+  backend, using the same pattern already proven in-test by
+  `AshA2A.DurableServerRealRestartTest` and
   `AshA2A.Test.RestartableDurableServerFixture`.
 
   What changed relative to the fake's mainline cases, stated precisely:
@@ -28,15 +26,15 @@ defmodule AshA2A.DurableServerContinuityRealTest do
     is asserted by reading the recovered count back from the real
     EKV-backed storage via the restarted process -- never re-supplied by
     this test.
-  - "node loss is observable and rehome is separately receipted": the
-    fake's `simulate_node_loss/2` leg is fault injection and STAYS in the
-    fake file. What moves here is the rehome mainline: `rehome_child/3`
+  - "node loss is observable and rehome is separately receipted": real node
+    loss is covered by `AshA2A.DistributedNodeLossTest` and cross-node
+    rehome by `AshA2A.LaneL06DurableServerCrossnodeRehomeTest`. What runs
+    here is the single-node rehome mainline: `rehome_child/3`
     on the real supervisor terminates the running process and starts it
     on the best-available node (single-node here, so `Node.self()`),
     recovering durable state from real storage. This is the single-node
-    analogue only -- real cross-node rehome remains BLOCKED here (would
-    need a second real distributed BEAM node), same scope note as
-    `AshA2A.DurableServerRealRestartTest`.
+    analogue only -- real cross-node rehome lives in
+    `AshA2A.LaneL06DurableServerCrossnodeRehomeTest`.
   """
   use ExUnit.Case, async: false
 
@@ -166,28 +164,19 @@ defmodule AshA2A.DurableServerContinuityRealTest do
   end
 
   defp wait_until_restarted(sup, key, original_pid) do
-    deadline_ms = System.monotonic_time(:millisecond) + 10_000
-
-    do_wait_until_restarted(sup, key, original_pid, deadline_ms)
-  end
-
-  defp do_wait_until_restarted(sup, key, original_pid, deadline_ms) do
-    case DurableServer.Supervisor.lookup(sup, key) do
-      {pid, _meta} when is_pid(pid) and pid != original_pid ->
-        pid
-
-      _other ->
-        if System.monotonic_time(:millisecond) >= deadline_ms do
-          flunk(
-            "real DurableServer.LifecycleManager did not restart #{inspect(key)} under " <>
-              "#{inspect(sup)} within the real polling deadline -- no genuinely new, live " <>
-              "pid was observed via DurableServer.Supervisor.lookup/2"
-          )
+    AshA2A.TestSupport.Eventually.eventually(
+      fn ->
+        case DurableServer.Supervisor.lookup(sup, key) do
+          {pid, _meta} when is_pid(pid) and pid != original_pid -> pid
+          _other -> nil
         end
-
-        # Bounded poll on the real lookup observable.
-        Process.sleep(50)
-        do_wait_until_restarted(sup, key, original_pid, deadline_ms)
-    end
+      end,
+      timeout: 10_000,
+      interval: 25,
+      message:
+        "real DurableServer.LifecycleManager did not restart #{inspect(key)} under " <>
+          "#{inspect(sup)} -- no genuinely new, live pid observed via " <>
+          "DurableServer.Supervisor.lookup/2"
+    )
   end
 end

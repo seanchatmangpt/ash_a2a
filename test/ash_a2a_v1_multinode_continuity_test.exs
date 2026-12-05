@@ -362,7 +362,12 @@ defmodule AshA2A.V1MultinodeContinuityTest do
     start_supervised!({AshA2A.A2ATransport, name: transport})
 
     EphemeralHttp.start!(
-      {TransportPlug, agent: agent, base_url: "http://x/a2a", transport: transport}
+      {TransportPlug,
+       agent: agent,
+       base_url: "http://x/a2a",
+       transport: transport,
+       authorize_task: :allow_all,
+       allow_anonymous: true}
     ).base_url
   end
 
@@ -416,13 +421,6 @@ defmodule AshA2A.V1MultinodeContinuityTest do
 
   defp converse(data, opts) do
     turn(Keyword.fetch!(opts, :url), Keyword.put(opts, :data, data))
-  end
-
-  defp eventually(fun, attempts \\ 100, sleep_ms \\ 50)
-  defp eventually(_fun, 0, _sleep_ms), do: false
-
-  defp eventually(fun, attempts, sleep_ms) do
-    if fun.(), do: true, else: Process.sleep(sleep_ms) && eventually(fun, attempts - 1, sleep_ms)
   end
 
   # ===========================================================================
@@ -485,13 +483,15 @@ defmodule AshA2A.V1MultinodeContinuityTest do
         # store also carries the turn's intermediate `:working` write, and an
         # existence-only wait reads that mid-flight snapshot (observed
         # `:working` on this exact read under load).
-        assert eventually(fn ->
-                 match?(
-                   {:ok, %AshA2A.Protocol.Task{status: %{state: :input_required}}},
-                   :erpc.call(peer_node, EkvStore, :get, [ekv_name, task_id], 10_000)
-                 )
-               end),
-               "the plug-created task must replicate to the peer's real EKV member"
+        AshA2A.TestSupport.Eventually.eventually(
+          fn ->
+            match?(
+              {:ok, %AshA2A.Protocol.Task{status: %{state: :input_required}}},
+              :erpc.call(peer_node, EkvStore, :get, [ekv_name, task_id], 10_000)
+            )
+          end,
+          message: "the plug-created task must replicate to the peer's real EKV member"
+        )
 
         assert {:ok, peer_task} =
                  :erpc.call(peer_node, EkvStore, :get, [ekv_name, task_id], 10_000)
@@ -530,13 +530,15 @@ defmodule AshA2A.V1MultinodeContinuityTest do
         assert length(task2["history"]) == 4
 
         # --- the terminal state is again visible from the peer. ---------------
-        assert eventually(fn ->
-                 case :erpc.call(peer_node, EkvStore, :get, [ekv_name, task_id], 10_000) do
-                   {:ok, %AshA2A.Protocol.Task{status: %{state: :completed}}} -> true
-                   _ -> false
-                 end
-               end),
-               "the second agent's terminal write must replicate to the peer"
+        AshA2A.TestSupport.Eventually.eventually(
+          fn ->
+            case :erpc.call(peer_node, EkvStore, :get, [ekv_name, task_id], 10_000) do
+              {:ok, %AshA2A.Protocol.Task{status: %{state: :completed}}} -> true
+              _ -> false
+            end
+          end,
+          message: "the second agent's terminal write must replicate to the peer"
+        )
 
         cleanup_agents([:v1mncont_agent_a, :v1mncont_agent_b])
       after
@@ -748,7 +750,13 @@ defmodule AshA2A.V1MultinodeContinuityTest do
       assert Process.whereis(:v1mncont_c_agent_a) == nil
 
       # --- a fresh agent process over the same store. -------------------------
-      {:ok, _agent_b_pid} = StreamAgent.start_link(name: :v1mncont_c_agent_b, task_store: store)
+      {:ok, _agent_b_pid} =
+        StreamAgent.start_link(
+          name: :v1mncont_c_agent_b,
+          task_store: store,
+          reconcile_on_start: false
+        )
+
       url_b = plug_and_transport(:v1mncont_c_agent_b)
 
       # The fresh agent answers tasks/get for the persisted task.

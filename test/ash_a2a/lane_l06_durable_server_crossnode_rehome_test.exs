@@ -117,10 +117,12 @@ defmodule AshA2A.LaneL06DurableServerCrossnodeRehomeTest do
       assert ensure_receipt.status == :completed
 
       # The remote placement must be visible from THIS node through the adapter.
-      assert eventually(fn ->
-               match?({pid, _} when is_pid(pid), Durability.lookup(sup_name, task_id))
-             end),
-             "task ensured on the peer never became visible from the primary node"
+      AshA2A.TestSupport.Eventually.eventually(
+        fn -> match?({pid, _} when is_pid(pid), Durability.lookup(sup_name, task_id)) end,
+        timeout: 10_000,
+        interval: 100,
+        message: "task ensured on the peer never became visible from the primary node"
+      )
 
       {pid_before, _meta} = Durability.lookup(sup_name, task_id)
       assert node(pid_before) == peer_node
@@ -134,13 +136,17 @@ defmodule AshA2A.LaneL06DurableServerCrossnodeRehomeTest do
       assert rehome_receipt.operation == :rehome_child
       assert rehome_receipt.status == :completed
 
-      assert eventually(fn ->
-               match?(
-                 {pid, _} when is_pid(pid) and pid != pid_before,
-                 Durability.lookup(sup_name, task_id)
-               )
-             end),
-             "no new pid resolved under #{inspect(task_key)} after cross-node rehome"
+      AshA2A.TestSupport.Eventually.eventually(
+        fn ->
+          match?(
+            {pid, _} when is_pid(pid) and pid != pid_before,
+            Durability.lookup(sup_name, task_id)
+          )
+        end,
+        timeout: 10_000,
+        interval: 100,
+        message: "no new pid resolved under #{inspect(task_key)} after cross-node rehome"
+      )
 
       {pid_after, _meta} = Durability.lookup(sup_name, task_id)
 
@@ -155,18 +161,6 @@ defmodule AshA2A.LaneL06DurableServerCrossnodeRehomeTest do
       assert GenServer.call(pid_after, :increment) == 7
     after
       if Process.alive?(peer_pid), do: :peer.stop(peer_pid)
-    end
-  end
-
-  defp eventually(fun, attempts \\ 100, sleep_ms \\ 100)
-  defp eventually(_fun, 0, _sleep_ms), do: false
-
-  defp eventually(fun, attempts, sleep_ms) do
-    if fun.() do
-      true
-    else
-      Process.sleep(sleep_ms)
-      eventually(fun, attempts - 1, sleep_ms)
     end
   end
 end

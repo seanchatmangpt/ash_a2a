@@ -182,11 +182,17 @@ defmodule AshA2A.LibclusterHordePocTest do
                {dynsup_name, peer_node}
              ])
 
-    assert eventually(fn -> length(Horde.Cluster.members(registry_name)) == 2 end),
-           "real Horde.Registry CRDT membership must converge to both real nodes"
+    AshA2A.TestSupport.Eventually.eventually(
+      fn -> length(Horde.Cluster.members(registry_name)) == 2 end,
+      interval: 50,
+      message: "real Horde.Registry CRDT membership must converge to both real nodes"
+    )
 
-    assert eventually(fn -> length(Horde.Cluster.members(dynsup_name)) == 2 end),
-           "real Horde.DynamicSupervisor CRDT membership must converge to both real nodes"
+    AshA2A.TestSupport.Eventually.eventually(
+      fn -> length(Horde.Cluster.members(dynsup_name)) == 2 end,
+      interval: 50,
+      message: "real Horde.DynamicSupervisor CRDT membership must converge to both real nodes"
+    )
 
     # --- 4. Register one real, simple process via Horde.DynamicSupervisor + Horde.Registry. ---
     assert {:ok, worker_pid} =
@@ -213,13 +219,17 @@ defmodule AshA2A.LibclusterHordePocTest do
     # `{:badrpc, {:EXIT, {:noproc, ...}}}` from exactly this gap).
     lookup_node = if worker_node == node(), do: peer_node, else: node()
 
-    assert eventually(fn ->
-             match?(
-               [{^worker_pid, nil}],
-               :rpc.call(lookup_node, Horde.Registry, :lookup, [registry_name, :poc_worker])
-             )
-           end),
-           "real δ-CRDT registry sync must converge on #{inspect(lookup_node)} before it can look the worker up"
+    AshA2A.TestSupport.Eventually.eventually(
+      fn ->
+        match?(
+          [{^worker_pid, nil}],
+          :rpc.call(lookup_node, Horde.Registry, :lookup, [registry_name, :poc_worker])
+        )
+      end,
+      interval: 50,
+      message:
+        "real δ-CRDT registry sync must converge on #{inspect(lookup_node)} before it can look the worker up"
+    )
 
     reply =
       if lookup_node == peer_node do
@@ -240,17 +250,5 @@ defmodule AshA2A.LibclusterHordePocTest do
     assert :ok = :peer.stop(peer_pid)
     assert_receive {:nodedown, ^peer_node}, 5_000
     :ok = :net_kernel.monitor_nodes(false)
-  end
-
-  defp eventually(fun, attempts \\ 100, sleep_ms \\ 50)
-  defp eventually(_fun, 0, _sleep_ms), do: false
-
-  defp eventually(fun, attempts, sleep_ms) do
-    if fun.() do
-      true
-    else
-      AshA2A.TestSupport.Eventually.pause(sleep_ms)
-      eventually(fun, attempts - 1, sleep_ms)
-    end
   end
 end

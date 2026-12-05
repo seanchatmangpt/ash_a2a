@@ -134,11 +134,14 @@ defmodule AshA2A.EventJournalEkvTest do
         end
 
         # Replay reads the local replica (eventual): bounded wait for replication.
-        assert eventually(fn ->
-                 :erpc.call(node_b, EventJournalEkv, :replay_after, [ekv_name, task_id, 0], 5_000) ==
-                   {:ok, [%{n: 1}, %{n: 2}, %{n: 3}]}
-               end),
-               "events appended on node A must replay on node B"
+        AshA2A.TestSupport.Eventually.eventually(
+          fn ->
+            :erpc.call(node_b, EventJournalEkv, :replay_after, [ekv_name, task_id, 0], 5_000) ==
+              {:ok, [%{n: 1}, %{n: 2}, %{n: 3}]}
+          end,
+          interval: 50,
+          message: "events appended on node A must replay on node B"
+        )
       after
         stop_if_alive(peer_a)
         stop_if_alive(peer_b)
@@ -175,18 +178,6 @@ defmodule AshA2A.EventJournalEkvTest do
         flunk("EKV member failed: #{inspect(reason)}")
     after
       30_000 -> flunk("EKV member on #{inspect(peer_node)} not ready within 30s")
-    end
-  end
-
-  defp eventually(fun, attempts \\ 100, sleep_ms \\ 50)
-  defp eventually(_fun, 0, _sleep_ms), do: false
-
-  defp eventually(fun, attempts, sleep_ms) do
-    if fun.() do
-      true
-    else
-      Process.sleep(sleep_ms)
-      eventually(fun, attempts - 1, sleep_ms)
     end
   end
 end

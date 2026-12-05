@@ -229,18 +229,6 @@ defmodule AshA2A.ReceiptStoreEkvCrossnodeTest do
     )
   end
 
-  defp eventually(fun, attempts \\ 100, sleep_ms \\ 50)
-  defp eventually(_fun, 0, _sleep_ms), do: false
-
-  defp eventually(fun, attempts, sleep_ms) do
-    if fun.() do
-      true
-    else
-      Process.sleep(sleep_ms)
-      eventually(fun, attempts - 1, sleep_ms)
-    end
-  end
-
   # NOTE: ExUnit derives an internal function (and, inside `try/after`, an
   # anonymous-fun) name from "test " <> describe <> " " <> test-name; Erlang
   # atom names are capped at 255 bytes, so these two `describe`/test-name
@@ -351,13 +339,17 @@ defmodule AshA2A.ReceiptStoreEkvCrossnodeTest do
         # committed receipt, through real EKV replication -- bounded, honest
         # polling for eventual local read-visibility (fetch/2's own real
         # contract; see this module's @moduledoc).
-        assert eventually(fn ->
-                 case :erpc.call(loser_node, Ekv, :fetch, [command.command_id, store_opts], 5_000) do
-                   {:ok, %Receipt{receipt_id: rid}} -> rid == receipt.receipt_id
-                   _ -> false
-                 end
-               end),
-               "committed receipt must really replicate to the other real node's local EKV replica"
+        AshA2A.TestSupport.Eventually.eventually(
+          fn ->
+            case :erpc.call(loser_node, Ekv, :fetch, [command.command_id, store_opts], 5_000) do
+              {:ok, %Receipt{receipt_id: rid}} -> rid == receipt.receipt_id
+              _ -> false
+            end
+          end,
+          interval: 50,
+          message:
+            "committed receipt must really replicate to the other real node's local EKV replica"
+        )
 
         assert {:ok, fetched_from_loser} =
                  :erpc.call(loser_node, Ekv, :fetch, [command.command_id, store_opts], 5_000)
@@ -421,13 +413,17 @@ defmodule AshA2A.ReceiptStoreEkvCrossnodeTest do
         # fetch/2 issued ON NODE B -- must really see it via real EKV
         # replication (bounded, honest wait for eventual local
         # read-visibility; see this module's @moduledoc).
-        assert eventually(fn ->
-                 case :erpc.call(node_b, Ekv, :fetch, [command.command_id, store_opts], 5_000) do
-                   {:ok, %Receipt{receipt_id: rid}} -> rid == receipt.receipt_id
-                   _ -> false
-                 end
-               end),
-               "receipt committed on node A must really replicate to node B's local EKV replica"
+        AshA2A.TestSupport.Eventually.eventually(
+          fn ->
+            case :erpc.call(node_b, Ekv, :fetch, [command.command_id, store_opts], 5_000) do
+              {:ok, %Receipt{receipt_id: rid}} -> rid == receipt.receipt_id
+              _ -> false
+            end
+          end,
+          interval: 50,
+          message:
+            "receipt committed on node A must really replicate to node B's local EKV replica"
+        )
 
         assert {:ok, fetched} =
                  :erpc.call(node_b, Ekv, :fetch, [command.command_id, store_opts], 5_000)

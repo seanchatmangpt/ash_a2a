@@ -6,15 +6,12 @@ defmodule AshA2A.DurableServerRealRestartTest do
   @moduledoc """
   GAP C -- real DurableServer restart evidence (Squad E agent 22).
 
-  `test/ash_a2a/durable_server_continuity_test.exs`'s "restart preserves
-  stable TaskID key and durable state" / "node loss is observable..."
-  tests drive `AshA2A.Test.FakeDurableServerSupervisor`, a same-process
-  `Agent`-backed simulation confirmed (by re-reading that file for this
-  unit) still accurate as of this session: `simulate_restart/2` is a
-  plain `%{runtime | generation: runtime.generation + 1}` map update and
-  `simulate_node_loss/2` is a plain `Map.reject/2` over the Agent's own
-  state -- no real OTP process ever dies, no real distributed node is
-  ever involved. That file is intentionally left unextended here.
+  Previously, `durable_server_continuity_test.exs` drove
+  `FakeDurableServerSupervisor` (a same-process `Agent` simulation whose
+  `simulate_restart/2` updated `generation + 1` in a map and whose
+  `simulate_node_loss/2` filtered an `Agent` map -- no real OTP process
+  ever died and no real distributed node was involved; that simulation file
+  has since been retired and deleted).
 
   This module instead drives the REAL `durable_server` hex dependency --
   the same real `DurableServer.Supervisor` + real `EKV` local backend
@@ -164,21 +161,21 @@ defmodule AshA2A.DurableServerRealRestartTest do
   end
 
   defp wait_until_restarted(sup, key, original_pid, deadline_ms) do
-    case DurableServer.Supervisor.lookup(sup, key) do
-      {pid, _meta} when is_pid(pid) and pid != original_pid ->
-        pid
+    remaining = max(deadline_ms - System.monotonic_time(:millisecond), 1)
 
-      _other ->
-        if System.monotonic_time(:millisecond) >= deadline_ms do
-          flunk(
-            "real DurableServer.LifecycleManager did not restart #{inspect(key)} under " <>
-              "#{inspect(sup)} within the real polling deadline -- no genuinely new, live " <>
-              "pid was observed via DurableServer.Supervisor.lookup/2"
-          )
-        else
-          Process.sleep(50)
-          wait_until_restarted(sup, key, original_pid, deadline_ms)
+    AshA2A.TestSupport.Eventually.eventually(
+      fn ->
+        case DurableServer.Supervisor.lookup(sup, key) do
+          {pid, _meta} when is_pid(pid) and pid != original_pid -> pid
+          _other -> nil
         end
-    end
+      end,
+      timeout: remaining,
+      interval: 25,
+      message:
+        "real DurableServer.LifecycleManager did not restart #{inspect(key)} under " <>
+          "#{inspect(sup)} -- no genuinely new, live pid observed via " <>
+          "DurableServer.Supervisor.lookup/2"
+    )
   end
 end

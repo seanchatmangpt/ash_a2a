@@ -17,7 +17,7 @@ defmodule AshA2A.ArchitectureVerifier.Adapters do
   (`reactor_command_workflow_test.exs`, `flame_placement_test.exs`,
   `flame_real_placement_test.exs`, `oban_delivery_test.exs`,
   `oban_delivery_qualification_test.exs`, `durable_server_test.exs`,
-  `durable_server_continuity_test.exs`, `durable_server_real_restart_test.exs`,
+  `durable_server_continuity_real_test.exs`, `durable_server_real_restart_test.exs`,
   `group_topology_test.exs`, `group_real_topology_test.exs`,
   `presence_topology_test.exs`, `lifecycle_reactor_test.exs`) -- no single
   check asserts the invariant across all five uniformly, so a future adapter
