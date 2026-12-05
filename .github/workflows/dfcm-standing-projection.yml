@@ -30,10 +30,10 @@ jobs:
           out_dir="tmp/dfcm-parity"
           manifest_dir="$out_dir/manifest"
           mkdir -p "$out_dir"
-          common="--engine sparql --ontology priv/ggen/ash_a2a/dfcm/ontology.ttl --query donor=priv/ggen/ash_a2a/dfcm/queries/standing_release_donor.rq --manifest-dir $manifest_dir"
-          mix ggen_igniter.sync $common             --template priv/ggen/ash_a2a/dfcm/templates/standing_release.json.eex             --out "$out_dir/standing-release.json"
-          mix ggen_igniter.sync $common             --template priv/ggen/ash_a2a/dfcm/templates/donor.ex.eex             --out "$out_dir/graphlaw_standing_release.ex"
-          mix ggen_igniter.sync $common             --template priv/ggen/ash_a2a/dfcm/templates/court.json.eex             --out "$out_dir/graphlaw_standing_release.json"
+          common=(--engine sparql --ontology priv/ggen/ash_a2a/dfcm/ontology.ttl --query donor=priv/ggen/ash_a2a/dfcm/queries/standing_release_donor.rq --manifest-dir "$manifest_dir")
+          mix ggen_igniter.sync "${common[@]}"             --template priv/ggen/ash_a2a/dfcm/templates/standing_release.json.eex             --out "$out_dir/standing-release.json"
+          mix ggen_igniter.sync "${common[@]}"             --template priv/ggen/ash_a2a/dfcm/templates/donor.ex.eex             --out "$out_dir/graphlaw_standing_release.ex"
+          mix ggen_igniter.sync "${common[@]}"             --template priv/ggen/ash_a2a/dfcm/templates/court.json.eex             --out "$out_dir/graphlaw_standing_release.json"
       - name: Refuse projection drift
         run: |
           set -euo pipefail

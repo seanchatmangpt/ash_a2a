@@ -355,7 +355,11 @@ jobs:
           [ "$total" -ge 1 ] || { echo "no :serial-tagged files found under test/ (tier discovery broken)"; exit 1; }
           [ -z "$files" ] && { echo "no untiered serial files ($total tagged serial files, all tiered)"; exit 0; }
           echo "$files"
-          mix test.serial $files --cover --export-coverage rest
+          file_args=()
+          while IFS= read -r f; do
+            if [ -n "$f" ]; then file_args+=("$f"); fi
+          done <<< "$files"
+          mix test.serial "${file_args[@]}" --cover --export-coverage rest
       - name: Serial shard (${{ matrix.name }})
         if: ${{ startsWith(matrix.name, 'shard-') }}
         env:
