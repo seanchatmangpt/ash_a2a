@@ -159,8 +159,7 @@ defmodule AshA2A.PQC.ChatmanConservation do
           %{reason: "tenant_id must be a non-empty string"}}}
 
       not is_nil(nonce) and not valid_nonce?(nonce) ->
-        {:error,
-         {:refused, :invalid_nonce, %{reason: "nonce must be a non-empty string"}}}
+        {:error, {:refused, :invalid_nonce, %{reason: "nonce must be a non-empty string"}}}
 
       true ->
         lhs_mod = Integer.mod(delta_s_value + phi_lease_value, sigma_modulus)
@@ -180,10 +179,19 @@ defmodule AshA2A.PQC.ChatmanConservation do
     end
   end
 
-  def sign_receipt(_tenant_id, _delta_s_value, _phi_lease_value, _sigma_modulus, _private_key, _opts) do
+  def sign_receipt(
+        _tenant_id,
+        _delta_s_value,
+        _phi_lease_value,
+        _sigma_modulus,
+        _private_key,
+        _opts
+      ) do
     {:error,
      {:refused, :invalid_conservation_input,
-      %{reason: "valid tenant_id, integers, modulus > 1, and 32-byte Ed25519 private_key required"}}}
+      %{
+        reason: "valid tenant_id, integers, modulus > 1, and 32-byte Ed25519 private_key required"
+      }}}
   end
 
   @doc """
@@ -194,11 +202,13 @@ defmodule AshA2A.PQC.ChatmanConservation do
   belong to different tenants.
   """
   @spec check_tenant_law(map()) :: {:ok, tenant_id()} | refusal()
-  def check_tenant_law(%{
-        delta_s_admitted: delta_s,
-        phi_lease: phi_lease,
-        r_receipt: r_receipt
-      } = input)
+  def check_tenant_law(
+        %{
+          delta_s_admitted: delta_s,
+          phi_lease: phi_lease,
+          r_receipt: r_receipt
+        } = input
+      )
       when is_map(delta_s) and is_map(phi_lease) and is_map(r_receipt) do
     t_delta = Map.get(delta_s, :tenant_id)
     t_lease = Map.get(phi_lease, :tenant_id)
@@ -263,9 +273,7 @@ defmodule AshA2A.PQC.ChatmanConservation do
 
     cond do
       alg not in [:ed25519, "Ed25519"] ->
-        {:error,
-         {:refused, :unsupported_crypto_algorithm,
-          %{expected: :ed25519, observed: alg}}}
+        {:error, {:refused, :unsupported_crypto_algorithm, %{expected: :ed25519, observed: alg}}}
 
       not (is_binary(public_key) and byte_size(public_key) == @ed25519_pk_bytes) ->
         {:error,
@@ -365,7 +373,8 @@ defmodule AshA2A.PQC.ChatmanConservation do
         true ->
           case claim_nonce(Map.get(input, :nonce_store), tenant_id, nonce) do
             :ok ->
-              pk_fingerprint = :crypto.hash(:sha256, cfg.public_key) |> Base.encode16(case: :lower)
+              pk_fingerprint =
+                :crypto.hash(:sha256, cfg.public_key) |> Base.encode16(case: :lower)
 
               {:ok,
                %{

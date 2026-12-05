@@ -91,7 +91,8 @@ defmodule AshA2A.Protocol.FetchPolicy do
         {:ok, _no_addresses} ->
           {:error, :refused_fetch_malformed, "fetch host resolved to no addresses"}
 
-        {:error, _, _} = err -> err
+        {:error, _, _} = err ->
+          err
       end
     else
       with :ok <- scheme_only(url, https?), do: {:ok, nil}
@@ -103,8 +104,12 @@ defmodule AshA2A.Protocol.FetchPolicy do
 
   defp scheme_only(url, https?) do
     case URI.parse(url) do
-      %URI{scheme: "https", host: h} when is_binary(h) and h != "" -> :ok
-      %URI{scheme: "http", host: h} when is_binary(h) and h != "" and not https? -> :ok
+      %URI{scheme: "https", host: h} when is_binary(h) and h != "" ->
+        :ok
+
+      %URI{scheme: "http", host: h} when is_binary(h) and h != "" and not https? ->
+        :ok
+
       %URI{scheme: s} ->
         {:error, :refused_webhook_scheme, "fetch scheme #{inspect(s)} is not admitted"}
     end
@@ -136,9 +141,10 @@ defmodule AshA2A.Protocol.FetchPolicy do
   """
   @spec host_header(URI.t()) :: String.t()
   def host_header(%URI{host: host, port: port, scheme: scheme}) do
-    h = if String.contains?(host, ":") and not String.starts_with?(host, "["),
-          do: "[" <> host <> "]",
-          else: host
+    h =
+      if String.contains?(host, ":") and not String.starts_with?(host, "["),
+        do: "[" <> host <> "]",
+        else: host
 
     if port == nil or URI.default_port(scheme) == port, do: h, else: "#{h}:#{port}"
   end

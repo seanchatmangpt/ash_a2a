@@ -188,7 +188,9 @@ defmodule AshA2A.Receipt.Replay do
   @spec basis_set([Receipt.t()]) :: {:ok, [Basis.t()]} | refusal()
   def basis_set(receipts) when is_list(receipts) do
     case duplicate_ids(receipts) do
-      [] -> replay_sorted(receipts)
+      [] ->
+        replay_sorted(receipts)
+
       dups ->
         {:error, %{code: :duplicate_receipts, detail: "duplicate receipt ids: #{inspect(dups)}"}}
     end

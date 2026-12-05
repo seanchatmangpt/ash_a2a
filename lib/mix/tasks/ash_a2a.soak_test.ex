@@ -97,7 +97,8 @@ defmodule Mix.Tasks.AshA2a.SoakTest do
     evaluation_stream
     |> Stream.chunk_every(batch_size)
     |> Stream.with_index(1)
-    |> Enum.reduce(%{admitted: 0, refused: 0, crashed: 0, refused_ids: []}, fn {chunk, batch_num}, acc ->
+    |> Enum.reduce(%{admitted: 0, refused: 0, crashed: 0, refused_ids: []}, fn {chunk, batch_num},
+                                                                               acc ->
       batch_start = System.monotonic_time(:millisecond)
       chunk_count = length(chunk)
 
@@ -217,7 +218,9 @@ defmodule Mix.Tasks.AshA2a.SoakTest do
   # ("CONSTRUCT" string, normalised to an atom). Unavailable -> raise (fail closed).
   defp derive_pplan_ceiling do
     unless Code.ensure_loaded?(AshPPlan.FrontierEvidence) do
-      Mix.raise("CROSS-PRODUCT SOAK TEST FAILED: AshPPlan.FrontierEvidence unavailable; cannot derive ash_pplan ceiling")
+      Mix.raise(
+        "CROSS-PRODUCT SOAK TEST FAILED: AshPPlan.FrontierEvidence unavailable; cannot derive ash_pplan ceiling"
+      )
     end
 
     %{authority_ceiling: ceiling} =

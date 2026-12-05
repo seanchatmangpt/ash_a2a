@@ -5,13 +5,8 @@
 defmodule AshA2A.C1W4C.NormalizeMapTest do
   use ExUnit.Case, async: true
 
-  alias AshA2A.ConsequenceKernel.Closure.AdmittedTopology
-  alias AshA2A.ConsequenceKernel.Closure.ChicagoAdapter
-  alias AshA2A.ConsequenceKernel.Closure.Predicate, as: ClosurePredicate
-  alias AshA2A.ConsequenceKernel.Closure.Receipt, as: ClosureReceipt
   alias AshA2A.ConsequenceKernel.Closure.GraphEdge
   alias AshA2A.ConsequenceKernel.Closure.GraphReport
-  alias AshA2A.ConsequenceKernel.Closure.UnresolvedApply
 
   test "normalize_map" do
     assert [%GraphEdge{kind: :effect}] =
