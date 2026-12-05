@@ -9,17 +9,45 @@ defmodule AshA2A.ConsequenceKernel.PreparedEffectStore do
   Implementations own authenticated prepared records plus request/effect claims.
   The public helpers normalize pid-backed stores and module-backed durable stores
   behind one production-facing contract.
+
+  ## Handle type
+
+  Callbacks receive an opaque `t:handle/0` (`term()`) as first argument. The
+  public helpers accept a `t:store/0`: a pid (routed to
+  `AshA2A.ConsequenceKernel.PreparedEffectStore.Memory`), a module (called with
+  no handle), or `{module, handle}` (the handle is passed as first argument).
+  This differs from `AshA2A.ConsequenceKernel.EffectClaimStore`, whose handle is
+  always a `GenServer.server()`.
   """
 
   alias AshA2A.ConsequenceKernel.PreparedEffectStore.AuthenticatedRecord
 
-  @callback put(term(), map()) :: :ok | {:error, term()}
-  @callback fetch(term(), binary()) :: {:ok, map()} | :not_found | {:error, term()}
-  @callback transition(term(), binary(), atom(), atom()) :: :ok | {:error, term()}
-  @callback claim_request(term(), binary(), term()) :: :ok | {:error, term()}
-  @callback claim_effect(term(), binary(), term()) :: :ok | {:error, term()}
-  @callback complete(term(), binary(), term()) :: :ok | {:error, term()}
+  @typedoc "Opaque implementation handle passed as the first callback argument."
+  @type handle :: term()
 
+  @typedoc "A store reference accepted by the public helpers."
+  @type store :: pid() | module() | {module(), handle()}
+
+  @doc "Insert a sealed record; `{:error, :prepared_duplicate}` if its digest exists."
+  @callback put(handle(), map()) :: :ok | {:error, term()}
+
+  @doc "Fetch a record by digest."
+  @callback fetch(handle(), binary()) :: {:ok, map()} | :not_found | {:error, term()}
+
+  @doc "Move the record from the first state to the second if admitted."
+  @callback transition(handle(), binary(), atom(), atom()) :: :ok | {:error, term()}
+
+  @doc "Claim a request id for an owner; idempotent for the same owner."
+  @callback claim_request(handle(), binary(), term()) :: :ok | {:error, term()}
+
+  @doc "Claim an effect id for an owner; idempotent for the same owner."
+  @callback claim_effect(handle(), binary(), term()) :: :ok | {:error, term()}
+
+  @doc "Record the outcome of a completed record."
+  @callback complete(handle(), binary(), term()) :: :ok | {:error, term()}
+
+  @doc "Seal `prepared` with the `:key_provider` option and store it (idempotent on equal digest)."
+  @spec prepare(store(), map(), keyword()) :: :ok | {:error, term()}
   def prepare(store, prepared, opts) do
     provider = Keyword.fetch!(opts, :key_provider)
     key_opts = Keyword.get(opts, :key_opts, [])
@@ -38,9 +66,20 @@ defmodule AshA2A.ConsequenceKernel.PreparedEffectStore do
     end
   end
 
+  @doc "Claim a request id for `owner`."
+  @spec claim_request(store(), binary(), term()) :: :ok | {:error, term()}
   def claim_request(store, id, owner), do: call(store, :claim_request, [id, owner])
+
+  @doc "Claim an effect id for `owner`."
+  @spec claim_effect(store(), binary(), term()) :: :ok | {:error, term()}
   def claim_effect(store, id, owner), do: call(store, :claim_effect, [id, owner])
+
+  @doc "Transition the record at `digest` from one state to another."
+  @spec transition(store(), binary(), atom(), atom()) :: :ok | {:error, term()}
   def transition(store, digest, from, to), do: call(store, :transition, [digest, from, to])
+
+  @doc "Record `outcome` for the record at `digest` (`opts` is currently unused)."
+  @spec complete(store(), binary(), term(), keyword()) :: :ok | {:error, term()}
   def complete(store, digest, outcome, _opts), do: call(store, :complete, [digest, outcome])
 
   defp verify_existing(store, digest, provider, key_opts) do

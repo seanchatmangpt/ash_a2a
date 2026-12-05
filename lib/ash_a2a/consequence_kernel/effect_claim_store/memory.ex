@@ -8,14 +8,61 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.Memory do
   alias AshA2A.ConsequenceKernel.Claims.Transition, as: ClaimTransition
   alias AshA2A.ConsequenceKernel.Claims.EffectClaim
 
-  def start_link(opts \\ []),
-    do: Agent.start_link(fn -> %{claims: %{}, effects: %{}, receipts: %{}} end, opts)
+  @default_max_entries 100_000
+
+  @doc """
+  Starts the store. Options besides Agent options:
+
+    * `:max_entries` - claim cap (default #{@default_max_entries}); at cap `put/2`
+      returns `{:error, :effect_claim_store_full}`; nothing is evicted to make room.
+    * `:ttl_ms` - when set, claims whose `issued_at_ms` is older than the TTL are
+      pruned (with their effect index and receipts) before the cap is checked.
+      Default `:infinity` (no pruning; claims are idempotency evidence).
+  """
+  @spec start_link(keyword()) :: Agent.on_start()
+  def start_link(opts \\ []) do
+    {max, opts} = Keyword.pop(opts, :max_entries, @default_max_entries)
+    {ttl, opts} = Keyword.pop(opts, :ttl_ms, :infinity)
+
+    Agent.start_link(
+      fn -> %{claims: %{}, effects: %{}, receipts: %{}, max: max, ttl: ttl} end,
+      opts
+    )
+  end
+
+  defp prune(%{ttl: :infinity} = s), do: s
+
+  defp prune(%{ttl: ttl} = s) do
+    cutoff = System.system_time(:millisecond) - ttl
+
+    expired =
+      for {id, %{issued_at_ms: at}} <- s.claims, is_integer(at), at < cutoff, do: id
+
+    Enum.reduce(expired, s, fn id, acc ->
+      eid = acc.claims[id].effect_id
+
+      %{
+        acc
+        | claims: Map.delete(acc.claims, id),
+          effects: Map.delete(acc.effects, eid),
+          receipts: Map.delete(acc.receipts, id)
+      }
+    end)
+  end
 
   @doc false
+  @impl AshA2A.ConsequenceKernel.EffectClaimStore
+  @spec put(GenServer.server(), struct()) :: :ok | {:error, term()}
   def put(pid, %EffectClaim{} = c),
     do:
       Agent.get_and_update(pid, fn s ->
+        s = prune(s)
+
         cond do
+          map_size(s.claims) >= s.max and not Map.has_key?(s.claims, c.claim_id) and
+              not Map.has_key?(s.effects, c.effect_id) ->
+            {{:error, :effect_claim_store_full}, s}
+
           Map.has_key?(s.claims, c.claim_id) ->
             {{:error, :effect_claim_duplicate}, s}
 
@@ -34,6 +81,8 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.Memory do
       end)
 
   @doc false
+  @impl AshA2A.ConsequenceKernel.EffectClaimStore
+  @spec fetch(GenServer.server(), binary()) :: {:ok, struct()} | :not_found
   def fetch(pid, id),
     do:
       Agent.get(pid, fn s ->
@@ -44,6 +93,8 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.Memory do
       end)
 
   @doc false
+  @impl AshA2A.ConsequenceKernel.EffectClaimStore
+  @spec fetch_effect(GenServer.server(), binary()) :: {:ok, struct()} | :not_found
   def fetch_effect(pid, id),
     do:
       Agent.get(pid, fn s ->
@@ -54,6 +105,8 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.Memory do
       end)
 
   @doc false
+  @impl AshA2A.ConsequenceKernel.EffectClaimStore
+  @spec transition(GenServer.server(), binary(), atom(), atom()) :: :ok | {:error, term()}
   def transition(pid, id, from, to),
     do:
       Agent.get_and_update(pid, fn s ->
@@ -67,6 +120,8 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.Memory do
       end)
 
   @doc false
+  @impl AshA2A.ConsequenceKernel.EffectClaimStore
+  @spec append_receipt(GenServer.server(), binary(), map()) :: :ok | {:error, term()}
   def append_receipt(pid, id, r) when is_map(r),
     do:
       Agent.get_and_update(pid, fn s ->
@@ -76,6 +131,8 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.Memory do
       end)
 
   @doc false
+  @impl AshA2A.ConsequenceKernel.EffectClaimStore
+  @spec receipts(GenServer.server(), binary()) :: {:ok, [map()]} | :not_found
   def receipts(pid, id),
     do:
       Agent.get(pid, fn s ->

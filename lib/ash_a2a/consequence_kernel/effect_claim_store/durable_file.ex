@@ -37,8 +37,22 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
       Limit: restoring a whole older directory (head and records together)
       is not detectable without an external anchor.
 
-  Cross-process exclusion is a `mkdir` lock (atomic on POSIX) with a stale-lock
-  timeout, so it serialises separate OS processes as well as local tasks.
+  Cross-process exclusion is a `mkdir` lock (atomic on POSIX) that records its
+  holder (OS pid, host, nonce, process start time). A lock older than the stale
+  timeout is stolen only when the holder is verifiably dead (pid gone, or pid
+  alive with a different start time, i.e. recycled). A verified-live holder is
+  waited on up to the lock timeout, then `{:error, {:claim_store_lock_held,
+  holder}}`. A holder whose identity cannot be verified (other host, v1 record
+  with no start time, invalid pid, no `kill`/`ps`) is waited on until the lock
+  is older than 10x the stale timeout, then reaped. Locks with no readable
+  holder record are stolen by age alone (legacy compatibility).
+
+  Holder file (`<lock>/holder`) v2, newline-terminated lines:
+  `v2`, OS pid, host, nonce, process start time (`ps -o lstart=` with
+  whitespace collapsed, or `unknown`). v1 (`v1`, pid, host, nonce) is still read.
+
+  Tunables: `:claim_store_lock_stale_ms` (default 30000),
+  `:claim_store_lock_timeout_ms` (default 10000).
   The store has no process and no in-memory state.
   """
 
@@ -58,8 +72,13 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
       claim_key_missing: :refused_receipt,
       claim_key_unavailable: :refused_receipt,
       claim_store_lock_timeout: :refused_receipt,
+      claim_store_lock_held: :refused_receipt,
       stale_generation: :refused_authority,
-      not_claimed: :refused_receipt
+      not_claimed: :refused_receipt,
+      claim_result_corrupt: :refused_receipt,
+      invalid_digest: :refused_receipt,
+      invalid_generation: :refused_receipt,
+      invalid_result: :refused_receipt
     }
   end
 
@@ -73,14 +92,43 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
   @impl true
   def complete(digest, result), do: complete(digest, result, configured_dir())
 
-  @doc "Claims `digest` at `generation` in `dir`."
-  @spec claim(binary(), non_neg_integer(), Path.t() | nil) :: :ok | {:error, term()}
+  @typedoc "Open store: directory plus the HMAC key resolved once at `open/2`."
+  @type handle :: %{dir: Path.t(), key: binary()}
+
+  @doc """
+  Opens the store in `dir`, resolving the HMAC key once.
+
+  The key is `opts[:key]` when given, else the application env chain
+  (`:claim_store_key`, `:receipt_outbox_key`, `:receipt_binding_key`) read at
+  this call only. Operations through the returned handle never re-read the env;
+  a key change requires reopening. Records written under another key are then
+  refused (`:claim_record_corrupt`) on the first operation.
+  """
+  @spec open(Path.t() | nil, keyword()) :: {:ok, handle()} | {:error, atom()}
+  def open(dir, opts \\ []) do
+    if ReceiptStore.durable_path?(dir) do
+      with {:ok, key} <- validate_key(Keyword.get(opts, :key) || env_key()) do
+        {:ok, %{dir: Path.expand(dir), key: key}}
+      end
+    else
+      {:error, :claim_store_dir_not_durable}
+    end
+  end
+
+  @doc "Claims `digest` at `generation` in `dir` (a path, or a handle from `open/2`)."
+  @spec claim(binary(), non_neg_integer(), Path.t() | handle() | nil) :: :ok | {:error, term()}
   def claim(digest, generation, dir) when is_integer(generation) and generation >= 0 do
+    with {:ok, name} <- digest_name(digest) do
+      do_claim(name, generation, dir)
+    end
+  end
+
+  def claim(_digest, _generation, _dir), do: {:error, :invalid_generation}
+
+  defp do_claim(name, generation, dir) do
     with_store(dir, fn dir, key ->
       with {:ok, st} <- audit(dir, key),
            :ok <- check_fence(st, generation) do
-        name = name(digest)
-
         case Map.fetch(st.recs, name) do
           :error ->
             commit(
@@ -100,37 +148,76 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
   end
 
   @doc "Completes a claimed `digest` with `result` in `dir`."
-  @spec complete(binary(), term(), Path.t() | nil) :: :ok | {:error, term()}
+  @spec complete(binary(), term(), Path.t() | handle() | nil) :: :ok | {:error, term()}
   def complete(digest, result, dir) do
-    with_store(dir, fn dir, key ->
-      with {:ok, st} <- audit(dir, key) do
-        name = name(digest)
+    with {:ok, name} <- digest_name(digest),
+         {:ok, enc} <- encode_result(result) do
+      with_store(dir, fn dir, key ->
+        with {:ok, st} <- audit(dir, key) do
+          case Map.fetch(st.recs, name) do
+            :error ->
+              {:error, :not_claimed}
 
-        case Map.fetch(st.recs, name) do
-          :error ->
-            {:error, :not_claimed}
+            {:ok, {_tag, %{state: :complete} = rec}} ->
+              with {:ok, r} <- decode_result(rec.result) do
+                {:error, {:already_complete, r}}
+              end
 
-          {:ok, {_tag, %{state: :complete, result: r}}} ->
-            {:error, {:already_complete, r}}
-
-          {:ok, {_tag, %{state: :claimed} = rec}} ->
-            commit(dir, key, st, name, %{rec | state: :complete, result: result}, st.generation)
+            {:ok, {_tag, %{state: :claimed} = rec}} ->
+              with :ok <- check_fence(st, rec.generation) do
+                commit(dir, key, st, name, %{rec | state: :complete, result: enc}, st.generation)
+              end
+          end
         end
-      end
-    end)
+      end)
+    end
+  end
+
+  # Result is stored as a typed binary wrapper so the outer record always
+  # decodes; a result that cannot be decoded fails only its own digest.
+  defp encode_result(result) do
+    bin = :erlang.term_to_binary(result)
+
+    # Must round-trip the same [:safe] decode the read path uses.
+    # sobelow_skip ["Misc.BinToTerm"]
+    _ = :erlang.binary_to_term(bin, [:safe])
+    {:ok, {:enc, bin}}
+  rescue
+    _ -> {:error, :invalid_result}
+  end
+
+  # sobelow_skip ["Misc.BinToTerm"]
+  defp decode_result({:enc, bin}) when is_binary(bin) do
+    {:ok, :erlang.binary_to_term(bin, [:safe])}
+  rescue
+    _ -> {:error, :claim_result_corrupt}
+  end
+
+  # Legacy records stored the raw term.
+  defp decode_result(raw), do: {:ok, raw}
+
+  defp digest_name(digest) do
+    {:ok, name(digest)}
+  rescue
+    _ -> {:error, :invalid_digest}
   end
 
   @doc "Reads the record for `digest`: `{:ok, %{state, generation, result}}`, `:not_found` or an error."
-  @spec fetch(binary(), Path.t() | nil) :: {:ok, map()} | :not_found | {:error, term()}
+  @spec fetch(binary(), Path.t() | handle() | nil) :: {:ok, map()} | :not_found | {:error, term()}
   def fetch(digest, dir \\ nil) do
-    with_store(dir || configured_dir(), fn dir, key ->
-      with {:ok, st} <- audit(dir, key) do
-        case Map.fetch(st.recs, name(digest)) do
-          {:ok, {_tag, rec}} -> {:ok, rec}
-          :error -> :not_found
+    with {:ok, name} <- digest_name(digest) do
+      with_store(dir || configured_dir(), fn dir, key ->
+        with {:ok, st} <- audit(dir, key) do
+          case Map.fetch(st.recs, name) do
+            {:ok, {_tag, rec}} ->
+              with {:ok, r} <- decode_result(rec.result), do: {:ok, %{rec | result: r}}
+
+            :error ->
+              :not_found
+          end
         end
-      end
-    end)
+      end)
+    end
   end
 
   # -- internals --
@@ -141,12 +228,13 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
 
   defp configured_dir, do: Application.get_env(:ash_a2a, :claim_store_dir)
 
-  defp resolve_key do
-    k =
-      Application.get_env(:ash_a2a, :claim_store_key) ||
-        Application.get_env(:ash_a2a, :receipt_outbox_key) ||
-        Application.get_env(:ash_a2a, :receipt_binding_key)
+  defp env_key do
+    Application.get_env(:ash_a2a, :claim_store_key) ||
+      Application.get_env(:ash_a2a, :receipt_outbox_key) ||
+      Application.get_env(:ash_a2a, :receipt_binding_key)
+  end
 
+  defp validate_key(k) do
     cond do
       is_nil(k) -> {:error, :claim_key_missing}
       is_binary(k) and byte_size(k) >= 32 -> {:ok, k}
@@ -154,21 +242,34 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
     end
   end
 
+  defp resolve_key, do: validate_key(env_key())
+
+  @spec with_store(Path.t() | handle() | nil, (Path.t(), binary() -> term())) :: term()
+  defp with_store(%{dir: dir, key: key}, fun) do
+    with {:ok, h} <- open(dir, key: key) do
+      run_locked(h.dir, h.key, fun)
+    end
+  end
+
   defp with_store(dir, fun) do
     if ReceiptStore.durable_path?(dir) do
-      dir = Path.expand(dir)
-
-      with {:ok, key} <- resolve_key(),
-           :ok <- File.mkdir_p(Path.join(dir, "claims")),
-           {:ok, lock} <- acquire(dir) do
-        try do
-          fun.(dir, key)
-        after
-          File.rmdir(lock)
-        end
+      with {:ok, key} <- resolve_key() do
+        run_locked(Path.expand(dir), key, fun)
       end
     else
       {:error, :claim_store_dir_not_durable}
+    end
+  end
+
+  defp run_locked(dir, key, fun) do
+    with :ok <- File.mkdir_p(Path.join(dir, "claims")),
+         {:ok, lock, nonce} <- acquire(dir) do
+      try do
+        sweep_stale_tmp(dir)
+        fun.(dir, key)
+      after
+        release(lock, nonce)
+      end
     end
   end
 
@@ -177,21 +278,43 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
   defp acquire(lock, started) do
     case File.mkdir(lock) do
       :ok ->
-        {:ok, lock}
+        nonce = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
 
-      {:error, reason} when reason == :eexist ->
-        cond do
-          stale?(lock) ->
+        case File.write(holder_path(lock), holder_body(nonce)) do
+          :ok ->
+            {:ok, lock, nonce}
+
+          {:error, reason} ->
+            File.rm(holder_path(lock))
             File.rmdir(lock)
-            acquire(lock, started)
+            {:error, {:claim_store_lock, {:holder_write, reason}}}
+        end
 
-          System.monotonic_time(:millisecond) - started > @lock_wait_ms ->
+      {:error, :eexist} ->
+        timed_out? = System.monotonic_time(:millisecond) - started > lock_wait_ms()
+
+        if stale?(lock) do
+          case steal(lock) do
+            :ok ->
+              acquire(lock, started)
+
+            {:wait, holder} ->
+              if timed_out? do
+                {:error, {:claim_store_lock_held, holder}}
+              else
+                # SLEEP-CLASS: POLL-STEP (bounded by lock_wait_ms deadline)
+                Process.sleep(2)
+                acquire(lock, started)
+              end
+          end
+        else
+          if timed_out? do
             {:error, :claim_store_lock_timeout}
-
-          true ->
-            # SLEEP-CLASS: POLL-STEP (bounded by @lock_wait_ms deadline)
+          else
+            # SLEEP-CLASS: POLL-STEP (bounded by lock_wait_ms deadline)
             Process.sleep(2)
             acquire(lock, started)
+          end
         end
 
       {:error, reason} ->
@@ -199,10 +322,303 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
     end
   end
 
+  defp lock_wait_ms,
+    do: Application.get_env(:ash_a2a, :claim_store_lock_timeout_ms, @lock_wait_ms)
+
+  defp stale_ms, do: Application.get_env(:ash_a2a, :claim_store_lock_stale_ms, @lock_stale_ms)
+
+  defp lock_age_s(path) do
+    case File.stat(path, time: :posix) do
+      {:ok, %{mtime: m}} -> System.os_time(:second) - m
+      _ -> nil
+    end
+  end
+
   defp stale?(lock) do
-    case File.stat(lock, time: :posix) do
-      {:ok, %{mtime: m}} -> System.os_time(:second) - m > div(@lock_stale_ms, 1000)
-      _ -> false
+    case lock_age_s(lock) do
+      nil -> false
+      age -> age > div(stale_ms(), 1000)
+    end
+  end
+
+  # Fresh = not past the stale threshold (a live acquirer wrote into it recently).
+  defp fresh?(path) do
+    case lock_age_s(path) do
+      nil -> false
+      age -> age <= div(stale_ms(), 1000)
+    end
+  end
+
+  # Holder record inside the lock dir (v2):
+  # "v2\n<os pid>\n<host>\n<nonce>\n<process start time | unknown>\n".
+  defp holder_path(lock), do: Path.join(lock, "holder")
+
+  @doc false
+  def holder_body(nonce) do
+    "v2\n#{System.pid()}\n#{host()}\n#{nonce}\n#{own_process_start()}\n"
+  end
+
+  # Current OS process's start time is immutable for the VM's lifetime;
+  # caching it avoids spawning `ps` inside every lock acquisition critical
+  # section. `process_start/1` itself stays uncached for `holder_status/1`.
+  defp own_process_start do
+    pid = System.pid()
+    key = {__MODULE__, :own_process_start, pid}
+
+    case :persistent_term.get(key, nil) do
+      nil ->
+        start = process_start(pid) || "unknown"
+        :persistent_term.put(key, start)
+        start
+
+      start ->
+        start
+    end
+  end
+
+  # Always a non-empty hostname, so every lock body records its owner host.
+  defp host do
+    case :inet.gethostname() do
+      {:ok, h} when h != [] -> List.to_string(h)
+      _ -> "unknown-host"
+    end
+  end
+
+  @doc false
+  def parse_holder(body) when is_binary(body) do
+    case String.split(body, "\n", trim: true) do
+      ["v2", pid, host, nonce, start] ->
+        {:ok, %{pid: pid, host: host, nonce: nonce, start: start}}
+
+      ["v1", pid, host, nonce] ->
+        {:ok, %{pid: pid, host: host, nonce: nonce, start: nil}}
+
+      _ ->
+        :unknown
+    end
+  end
+
+  defp read_holder(lock) do
+    case File.read(holder_path(lock)) do
+      {:ok, body} -> parse_holder(body)
+      _ -> :unknown
+    end
+  end
+
+  @doc false
+  # Positive integer pid or :error (rejects -1, 0, junk, trailing garbage).
+  def parse_pid(pid) when is_integer(pid) and pid > 0, do: {:ok, pid}
+
+  def parse_pid(pid) when is_binary(pid) do
+    case Integer.parse(pid) do
+      {n, ""} when n > 0 -> {:ok, n}
+      _ -> :error
+    end
+  end
+
+  def parse_pid(_), do: :error
+
+  @doc false
+  # Normalized `ps -o lstart=` for the pid, or nil when unobtainable.
+  def process_start(pid) do
+    with {:ok, n} <- parse_pid(pid),
+         ps when is_binary(ps) <- System.find_executable("ps"),
+         {out, 0} <-
+           System.cmd(ps, ["-o", "lstart=", "-p", Integer.to_string(n)], stderr_to_stdout: true),
+         s when s != "" <- out |> String.split() |> Enum.join(" ") do
+      s
+    else
+      _ -> nil
+    end
+  end
+
+  @doc false
+  # Only remove the lock if it is still ours (a stolen lock is not ours to free).
+  def release(lock, nonce) do
+    case read_holder(lock) do
+      {:ok, %{nonce: ^nonce}} ->
+        File.rm(holder_path(lock))
+        File.rmdir(lock)
+
+      _ ->
+        :ok
+    end
+  end
+
+  # Called only after the age threshold passed. Returns :ok (lock reaped or
+  # gone, retry), {:wait, holder} (holder live/unverifiable, keep polling) or
+  # {:error, _}. A lock with no readable holder record falls back to age-only
+  # stealing (legacy compatibility). An unverifiable holder is reaped only
+  # past the absolute ceiling of 10x the stale threshold.
+  defp steal(lock) do
+    case read_holder(lock) do
+      :unknown ->
+        reap(lock, nil)
+
+      {:ok, holder} ->
+        case holder_status(holder) do
+          :dead ->
+            reap(lock, holder)
+
+          :alive_verified ->
+            {:wait, holder}
+
+          :unverified ->
+            age = lock_age_s(lock)
+
+            if is_integer(age) and age > 10 * div(stale_ms(), 1000) do
+              reap(lock, holder)
+            else
+              {:wait, holder}
+            end
+        end
+    end
+  end
+
+  @doc false
+  # :dead | :alive_verified | :unverified
+  def holder_status(%{host: h}) when not is_binary(h) or h == "", do: :unverified
+
+  # A lock owned by a different hostname: local pid liveness says nothing about
+  # a foreign pid namespace, so it is never judged dead here. It is reaped only
+  # by the age ceiling (10x stale) applied in `steal/1`.
+  def holder_status(%{host: h, pid: pid} = holder) when is_binary(h) do
+    with true <- h == host(),
+         {:ok, n} <- parse_pid(pid) do
+      case pid_state(n) do
+        :dead ->
+          :dead
+
+        :alive ->
+          case Map.get(holder, :start) do
+            s when s in [nil, "unknown"] ->
+              :unverified
+
+            recorded ->
+              case process_start(n) do
+                nil -> :unverified
+                ^recorded -> :alive_verified
+                # same pid, different start time: the pid was recycled
+                _ -> :dead
+              end
+          end
+
+        {:error, _} ->
+          :unverified
+      end
+    else
+      _ -> :unverified
+    end
+  end
+
+  def holder_status(_), do: :unverified
+
+  # Atomic rename elects one reaper; afterwards re-check that the reaped dir
+  # still carries the holder judged dead and is not fresh, else put it back.
+  # A reap guard (`<lock>.reap`, mkdir) serialises reapers so only one runs
+  # judge + rename + restore at a time. A guard older than the stale threshold
+  # belongs to a dead reaper and is removed.
+  defp reap(lock, judged) do
+    guard = lock <> ".reap"
+
+    case File.mkdir(guard) do
+      :ok ->
+        try do
+          if same_holder?(judged, read_holder(lock)) do
+            do_reap(lock, judged)
+          else
+            {:wait, :changed_during_steal}
+          end
+        after
+          File.rmdir(guard)
+        end
+
+      {:error, :eexist} ->
+        guard_stale_s = div(stale_ms(), 1000)
+
+        case lock_age_s(guard) do
+          age when is_integer(age) and age > guard_stale_s -> File.rmdir(guard)
+          _ -> :ok
+        end
+
+        {:wait, judged}
+
+      {:error, _} ->
+        {:wait, judged}
+    end
+  end
+
+  defp same_holder?(nil, :unknown), do: true
+  defp same_holder?(%{nonce: n}, {:ok, %{nonce: n}}), do: true
+  defp same_holder?(_, _), do: false
+
+  defp do_reap(lock, judged) do
+    grave = lock <> ".stale." <> Base.encode16(:crypto.strong_rand_bytes(6), case: :lower)
+
+    case File.rename(lock, grave) do
+      :ok ->
+        case finish_reap(lock, grave, judged) do
+          {:error, {:claim_store_lock_held, :changed_during_steal}} ->
+            {:wait, :changed_during_steal}
+
+          other ->
+            other
+        end
+
+      {:error, :enoent} ->
+        # someone else reaped or released it first; retry acquisition
+        :ok
+
+      {:error, _} ->
+        # rename failed for another reason (eacces, eio, ...): the lock is
+        # still there, so retrying immediately would spin. Poll under deadline.
+        {:wait, judged}
+    end
+  end
+
+  @doc false
+  # Never rm_rf a grave whose holder differs from the one judged, or whose
+  # mtime is fresh (a new acquirer wrote into it). Restore fails closed: if the
+  # lock path is occupied or the rename fails, nothing is removed.
+  def finish_reap(lock, grave, judged) do
+    same? =
+      case {judged, read_holder(grave)} do
+        {nil, :unknown} -> true
+        {%{nonce: n}, {:ok, %{nonce: n}}} -> true
+        _ -> false
+      end
+
+    if same? and not fresh?(grave) do
+      File.rm_rf(grave)
+      :ok
+    else
+      # NOTE: rename(2) would silently replace an EMPTY dir at `lock`; the
+      # exists? guard narrows (does not close) that window.
+      # When the lock path is re-occupied the grave is KEPT: it may hold a live
+      # holder's lock (pinned by ash_a2a_l10_durable_lock_test).
+      _restored? = not File.exists?(lock) and File.rename(grave, lock) == :ok
+
+      {:error, {:claim_store_lock_held, :changed_during_steal}}
+    end
+  end
+
+  @doc false
+  # :alive | :dead | {:error, reason}. kill -0 exit 0 = alive; nonzero with
+  # EPERM = alive (other user); otherwise dead. Invalid pids are rejected
+  # before any process signalling (kill -0 -1 / 0 would address groups).
+  def pid_state(pid) do
+    with {:ok, n} <- parse_pid(pid),
+         kill when is_binary(kill) <- System.find_executable("kill") || {:error, :no_kill_binary} do
+      case System.cmd(kill, ["-0", Integer.to_string(n)], stderr_to_stdout: true) do
+        {_, 0} ->
+          :alive
+
+        {out, _} ->
+          if Regex.match?(~r/EPERM|permit/i, out), do: :alive, else: :dead
+      end
+    else
+      :error -> {:error, :invalid_pid}
+      {:error, _} = e -> e
     end
   end
 
@@ -339,16 +755,68 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
     end
   end
 
+  @tmp_stale_s 60
+
+  @doc false
+  # Removes `*.tmp.<n>` files left by crashed writes in the store root and its
+  # `claims` dir when their mtime is older than `max_age_s` (default 60s).
+  # Only names ending in `.tmp.<digits>` are candidates; the live `fence` file
+  # and claim records never match. Returns the number of files removed.
+  @spec sweep_stale_tmp(Path.t(), non_neg_integer()) :: non_neg_integer()
+  def sweep_stale_tmp(dir, max_age_s \\ @tmp_stale_s) do
+    [dir, Path.join(dir, "claims")]
+    |> Enum.map(&sweep_dir(&1, nil, max_age_s))
+    |> Enum.sum()
+  end
+
+  defp sweep_dir(dir, prefix, max_age_s) do
+    case File.ls(dir) do
+      {:ok, names} ->
+        names
+        |> Enum.filter(&stale_tmp_name?(&1, prefix))
+        |> Enum.count(fn n ->
+          p = Path.join(dir, n)
+
+          case lock_age_s(p) do
+            age when is_integer(age) and age > max_age_s -> File.rm(p) == :ok
+            _ -> false
+          end
+        end)
+
+      _ ->
+        0
+    end
+  end
+
+  defp stale_tmp_name?(name, nil), do: Regex.match?(~r/\.tmp\.\d+$/, name)
+
+  defp stale_tmp_name?(name, prefix),
+    do: String.starts_with?(name, prefix <> ".tmp.") and stale_tmp_name?(name, nil)
+
   defp write_bytes(path, iodata) do
+    sweep_dir(Path.dirname(path), Path.basename(path), @tmp_stale_s)
     tmp = path <> ".tmp.#{System.unique_integer([:positive])}"
 
     with :ok <- File.write(tmp, iodata, [:binary, :sync]),
-         :ok <- File.rename(tmp, path) do
+         :ok <- File.rename(tmp, path),
+         :ok <- sync_dir(Path.dirname(path)) do
       :ok
     else
       {:error, reason} ->
         File.rm(tmp)
         {:error, {:claim_store_io, reason}}
+    end
+  end
+
+  # The rename is crash-durable only once the parent directory entry is
+  # fsynced; otherwise an acknowledged claim can vanish on power loss.
+  # Platforms that cannot sync a directory report a tolerated error.
+  @spec sync_dir(Path.t()) :: :ok | {:error, term()}
+  defp sync_dir(dir) do
+    case AshA2A.ConsequenceKernel.EffectClaimStore.File.fsync_dir(dir) do
+      :ok -> :ok
+      {:error, r} when r in [:einval, :enotsup, :eperm, :eisdir, :eacces] -> :ok
+      {:error, _} = e -> e
     end
   end
 end

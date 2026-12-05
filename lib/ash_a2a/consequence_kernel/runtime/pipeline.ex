@@ -34,6 +34,7 @@ defmodule AshA2A.ConsequenceKernel.Runtime.Pipeline do
 
   alias AshA2A.ConsequenceKernel.Claims.Protocol, as: ClaimProtocol
 
+  @spec execute(map(), keyword()) :: {:ok, term()} | {:error, term()} | {:unknown, term()}
   def execute(p, opts) do
     store = Keyword.fetch!(opts, :store)
     handle = Keyword.fetch!(opts, :store_handle)
@@ -51,18 +52,35 @@ defmodule AshA2A.ConsequenceKernel.Runtime.Pipeline do
          :ok <- ApplyingStage.run(s, p) do
       token = EffectorToken.issue(p, owner)
 
+      raw = apply_effect(p, e, token)
+
       outcome =
-        p
-        |> apply_effect(e, token)
+        raw
         |> then(&OutcomeStage.persist(s, p, &1))
         |> record_completion(s, p, opts)
+        |> after_effect(raw, p)
 
-      _ = ClaimProtocol.record_outcome(ctx, outcome)
-      outcome
+      case ClaimProtocol.record_outcome(ctx, outcome) do
+        :ok ->
+          outcome
+
+        # The effect ran but the independent claim could not record it: the claim stays in
+        # `doing` (replay-blocking), so surface an unknown outcome instead of a silent success.
+        # An original unknown outcome is preserved as the nested cause.
+        failure ->
+          cause =
+            case raw do
+              {:unknown, u} -> {:claim_outcome_unrecorded, u}
+              _ -> {:claim_outcome_unrecorded, failure}
+            end
+
+          {:unknown, UnknownOutcome.new(p, cause)}
+      end
     else
       false -> {:error, :consequence_unclassified}
       {:error, _} = x -> x
       {:unknown, _} = x -> x
+      other -> {:error, {:pipeline_refused, other}}
     end
   end
 
@@ -81,6 +99,14 @@ defmodule AshA2A.ConsequenceKernel.Runtime.Pipeline do
   catch
     kind, reason -> {:unknown, UnknownOutcome.new(p, {kind, reason})}
   end
+
+  # A persist/completion error after the effector ran must not look retryable: an applied
+  # effect with an unrecorded outcome is unknown. Effector-originated errors/unknowns pass through.
+  defp after_effect({:error, reason}, {:ok, _}, p),
+    do: {:unknown, UnknownOutcome.new(p, {:outcome_unrecorded, reason})}
+
+  defp after_effect({:error, _}, {:unknown, _} = raw, _p), do: raw
+  defp after_effect(outcome, _raw, _p), do: outcome
 
   defp record_completion({:ok, outcome} = ok, s, p, opts) do
     if Keyword.has_key?(opts, :key_provider) do

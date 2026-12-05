@@ -86,17 +86,42 @@ defmodule AshA2A.ConsequenceKernel.ClosureCourt do
   def report do
     modules = Closure.app_modules()
 
-    key =
-      {__MODULE__, :report,
-       :erlang.md5(IO.iodata_to_binary(Enum.map(modules, &[Atom.to_string(&1), md5(&1)])))}
+    identity = :erlang.md5(IO.iodata_to_binary(Enum.map(modules, &[Atom.to_string(&1), md5(&1)])))
 
-    case :persistent_term.get(key, nil) do
-      nil ->
-        report = report(modules: modules, stale_check: true)
-        :persistent_term.put(key, report)
+    memoized(identity, fn -> report(modules: modules, stale_check: true) end)
+  end
+
+  @memo_key {__MODULE__, :report_memo}
+
+  @doc """
+  Returns the memoized value for `identity`, computing it with `compute` on a cold memo.
+
+  Single-key memo: the entry for the previous code identity is REPLACED on put (no key
+  accumulation, one global GC per code change). The `:global.trans` lock id is
+  `{ResourceId, RequesterId}` = `{@memo_key, self()}`: the resource id is the same for every
+  caller, so callers mutually exclude (the per-process requester id only makes the lock
+  re-entrant for one process). Late callers re-check inside the lock and hit the memo, so
+  concurrent callers with the same cold identity compute once.
+  """
+  @spec memoized(binary(), (-> map())) :: map()
+  def memoized(identity, compute) when is_binary(identity) and is_function(compute, 0) do
+    case :persistent_term.get(@memo_key, nil) do
+      {^identity, report} ->
         report
 
-      report ->
+      _ ->
+        :global.trans({@memo_key, self()}, fn -> compute_once(identity, compute) end, [node()])
+    end
+  end
+
+  defp compute_once(identity, compute) do
+    case :persistent_term.get(@memo_key, nil) do
+      {^identity, report} ->
+        report
+
+      _ ->
+        report = compute.()
+        :persistent_term.put(@memo_key, {identity, report})
         report
     end
   end

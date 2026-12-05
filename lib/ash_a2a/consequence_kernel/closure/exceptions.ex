@@ -162,11 +162,12 @@ defmodule AshA2A.ConsequenceKernel.Closure.Exceptions do
     store = "AshA2A.TaskStore.Ash"
 
     for {id, caller, callee} <- [
-          {"task-store-ash-put-create", "do_put/3", "Ash.create/2"},
-          {"task-store-ash-put-update", "do_put/3", "Ash.update/2"},
-          {"task-store-ash-push-create", "set_push_config/2", "Ash.create/2"},
-          {"task-store-ash-push-update", "set_push_config/2", "Ash.update/2"},
-          {"task-store-ash-destroy", "destroy!/3", "Ash.destroy/2"}
+          # Create and destroy now go through the Domain code interfaces (create_task_row,
+          # create_push_row, destroy_task_row, destroy_push_row), so no direct Ash.create/2 or
+          # Ash.destroy/2 edge remains. Only the version-filtered CAS updates call Ash directly:
+          # commit/5 (task rows) and commit_push/2 (push rows, reached via upsert_push/4).
+          {"task-store-ash-put-update", "commit/5", "Ash.update/2"},
+          {"task-store-ash-push-update", "commit_push/2", "Ash.update/2"}
         ] do
       %{
         id: id,
@@ -194,7 +195,7 @@ defmodule AshA2A.ConsequenceKernel.Closure.Exceptions do
             {"commit_once/3", "?:commit/2"},
             {"confirm_execution/5", "?:confirm_claim/3"},
             {"mark_standing/2", "?:durable?/0"},
-            {"release_actuation/5", "?:release_actuation/2"},
+            {"release_actuation/6", "?:release_actuation/2"},
             {"standing_with_broker/3", "?:granted?/3"},
             {"verify_with_broker/3", "?:verify/2"}
           ] do
@@ -216,10 +217,14 @@ defmodule AshA2A.ConsequenceKernel.Closure.Exceptions do
             {"AshA2A.A2ATransport.Ownership.authorize/3", "apply/3"},
             {"AshA2A.Authority.GraphPin.pin/3", "?:put/2"},
             {"AshA2A.Cluster.Checkpoint.do_land/5", "?:put/2"},
-            {"AshA2A.Cluster.Handover.claim/3", "?:put/2"},
-            {"AshA2A.Cluster.Handover.complete_fenced/3", "?:put/2"},
-            {"AshA2A.Cluster.Handover.release_claim/3", "?:put/2"},
+            # Handover store writes: store_put/3 is the single store_mod.put call site; claim,
+            # renew_claim, complete_fenced etc. route through it (put_fenced/3 retired).
+            {"AshA2A.Cluster.Handover.store_put/3", "?:put/2"},
             {"AshA2A.Execution.PPlan.call_mfa/3", "apply/3"},
+            # Dynamic dispatch that never reaches the consequence entry: Req HTTP verb atom
+            # (FetchPolicy) and the agent module's pure reply_mode/1 callback.
+            {"AshA2A.Protocol.FetchPolicy.fetch/5", "apply/3"},
+            {"AshA2A.Protocol.Agent.__handle_call__/3", "apply/3"},
             {"AshA2A.Protocol.Agent.State.safe_store_put/3", "?:put/2"},
             {"AshA2A.Protocol.Task.OrphanSweep.fail_orphans/6", "?:put/2"},
             {"AshA2A.Chicago.Bench.B11Wire.start_listener/1", "apply/3"},
@@ -237,6 +242,7 @@ defmodule AshA2A.ConsequenceKernel.Closure.Exceptions do
             {"AshA2A.Protocol.Plug.call_authorizer/4", "apply/3"},
             {"AshA2A.ReceiptOutbox.safe/3", "apply/3"},
             {"AshA2A.Replan.Port.AshPPlan.legacy_propose/2", "apply/3"},
+            {"AshA2A.Replan.Port.AshPPlan.powl_plan/2", "apply/3"},
             {"AshA2A.Replan.Port.Beam4pm.propose_local/2", "apply/3"},
             {"AshA2A.Semantic.Conformance.run_requirement/1", "apply/3"},
             {"AshA2A.Telemetry.Metrics.metrics/0", "apply/3"},

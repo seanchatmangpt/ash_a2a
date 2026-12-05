@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ConsequenceKernel.Closure.KernelFilter do
+  @spec outside([%{required(:caller) => term(), optional(atom()) => term()}]) :: [map()]
   def outside(edges),
     do:
       Enum.reject(

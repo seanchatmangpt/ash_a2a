@@ -81,6 +81,15 @@ defmodule AshA2A.DurableClaimStore.DurableFileTest do
   end
 
   test "exactly one of many concurrent claimers wins" do
+    prev_wait = Application.get_env(:ash_a2a, :claim_store_lock_timeout_ms)
+    Application.put_env(:ash_a2a, :claim_store_lock_timeout_ms, 60_000)
+
+    on_exit(fn ->
+      if prev_wait,
+        do: Application.put_env(:ash_a2a, :claim_store_lock_timeout_ms, prev_wait),
+        else: Application.delete_env(:ash_a2a, :claim_store_lock_timeout_ms)
+    end)
+
     d = dir()
 
     results =

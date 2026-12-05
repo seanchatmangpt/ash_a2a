@@ -4,6 +4,7 @@
 
 defmodule AshA2A.ConsequenceKernel.Closure.AdmittedTopology do
   @kernel_prefix "Elixir.AshA2A.ConsequenceKernel"
+  @spec admitted?(atom() | String.t(), atom()) :: boolean()
   def admitted?(caller, kind) when kind in [:effect, :dynamic_effect, :dispatcher] do
     String.starts_with?(to_string(caller), @kernel_prefix)
   end

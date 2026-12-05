@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ConsequenceKernel.Closure.ReceiptDigest do
+  @spec digest(term()) :: String.t()
   def digest(edges),
     do:
       :crypto.hash(:sha256, :erlang.term_to_binary(edges, [:deterministic]))

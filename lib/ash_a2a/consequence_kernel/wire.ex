@@ -3,11 +3,17 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ConsequenceKernel.Wire do
+  @moduledoc """
+  Canonical (JCS) wire encoding and digest for consequence-kernel values.
+  """
+
+  @spec encode(term()) :: {:ok, binary()} | {:error, :canonical_unencodable}
   def encode(value) do
     {:ok, Jcs.encode(value)}
   rescue
     _ -> {:error, :canonical_unencodable}
   end
 
+  @spec digest(term()) :: term()
   def digest(value), do: AshA2A.Identity.Canonical.digest(value)
 end

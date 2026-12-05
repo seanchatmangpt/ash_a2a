@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ConsequenceKernel.Closure.ZeroEdgeGuard do
+  @spec admit(list()) :: :ok | {:error, {:raw_effect_edges, pos_integer()}}
   def admit([]), do: :ok
   def admit(edges), do: {:error, {:raw_effect_edges, length(edges)}}
 end

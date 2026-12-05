@@ -5,6 +5,7 @@
 defmodule AshA2A.ConsequenceKernel.Closure.UnresolvedApply do
   alias AshA2A.ConsequenceKernel.Closure.GraphEdge
 
+  @spec edge(term(), term()) :: GraphEdge.t()
   def edge(caller, source),
     do: %GraphEdge{
       caller: caller,

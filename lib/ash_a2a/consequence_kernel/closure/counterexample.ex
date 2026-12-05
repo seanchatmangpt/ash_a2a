@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ConsequenceKernel.Closure.Counterexample do
+  @spec minimal([edge]) :: edge | nil when edge: term()
   def minimal([]), do: nil
   def minimal([edge | _]), do: edge
 end

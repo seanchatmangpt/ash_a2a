@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ConsequenceKernel.Closure.MigrationTarget do
+  @spec for_kind(atom()) :: :dispatch_observe | :consequence_kernel
   def for_kind(:observe), do: :dispatch_observe
   def for_kind(_), do: :consequence_kernel
 end

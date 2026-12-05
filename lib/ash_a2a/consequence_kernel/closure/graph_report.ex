@@ -4,6 +4,7 @@
 
 defmodule AshA2A.ConsequenceKernel.Closure.GraphReport do
   alias AshA2A.ConsequenceKernel.Closure.GraphEdge
+  @spec normalize([GraphEdge.t() | map()]) :: [GraphEdge.t()]
   def normalize(edges) when is_list(edges), do: Enum.map(edges, &normalize_edge/1)
   defp normalize_edge(%GraphEdge{} = e), do: e
 

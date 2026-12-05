@@ -5,6 +5,9 @@
 defmodule AshA2A.ConsequenceKernel.Closure.Predicate do
   alias AshA2A.ConsequenceKernel.Closure.RawEffectEdges
 
+  @spec evaluate([map()]) ::
+          {:ok, :zero_consequential_raw_effect_edges}
+          | {:error, {:raw_effect_edges, [AshA2A.ConsequenceKernel.Closure.GraphEdge.t(), ...]}}
   def evaluate(report) do
     case RawEffectEdges.from_report(report) do
       [] -> {:ok, :zero_consequential_raw_effect_edges}

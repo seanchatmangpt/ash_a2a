@@ -6,6 +6,7 @@ defmodule AshA2A.ConsequenceKernel.Closure.RawEffectEdges do
   alias AshA2A.ConsequenceKernel.Closure.GraphEdge
   alias AshA2A.ConsequenceKernel.Closure.GraphReport
 
+  @spec from_report([GraphEdge.t() | map()]) :: [GraphEdge.t()]
   def from_report(edges) do
     edges
     |> GraphReport.normalize()

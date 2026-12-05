@@ -3,5 +3,6 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ConsequenceKernel.Closure.Evaluation do
+  @spec closed?(list()) :: boolean()
   def closed?(edges), do: edges == []
 end

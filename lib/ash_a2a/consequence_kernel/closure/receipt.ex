@@ -3,6 +3,10 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ConsequenceKernel.Closure.Receipt do
+  @spec issue([map()]) :: %{
+          required(:standing) => :derived | :refused,
+          optional(atom()) => term()
+        }
   def issue(report) do
     case AshA2A.ConsequenceKernel.Closure.Predicate.evaluate(report) do
       {:ok, proof} -> %{standing: :derived, predicate: proof, raw_edges: 0}

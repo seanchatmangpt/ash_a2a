@@ -8,21 +8,20 @@ defmodule AshA2A.ConsequenceKernel.Claims.Authenticator do
   alias AshA2A.Identity.Canonical
 
   def issue(a, k) when is_map(a) and is_binary(k) and byte_size(k) >= 16 do
-    with {:ok, id} <-
-           ClaimIdentity.bind(
-             Map.fetch!(a, :request_id),
-             Map.fetch!(a, :effect_id),
-             Map.fetch!(a, :prepared_digest),
-             Map.fetch!(a, :subject_digest)
-           ) do
+    with {:ok, request_id} <- fetch(a, :request_id),
+         {:ok, effect_id} <- fetch(a, :effect_id),
+         {:ok, prepared_digest} <- fetch(a, :prepared_digest),
+         {:ok, subject_digest} <- fetch(a, :subject_digest),
+         {:ok, owner} <- fetch(a, :owner),
+         {:ok, id} <- ClaimIdentity.bind(request_id, effect_id, prepared_digest, subject_digest) do
       c =
         struct!(EffectClaim,
           claim_id: id,
-          request_id: Map.fetch!(a, :request_id),
-          effect_id: Map.fetch!(a, :effect_id),
-          prepared_digest: Map.fetch!(a, :prepared_digest),
-          subject_digest: Map.fetch!(a, :subject_digest),
-          owner: a |> Map.fetch!(:owner) |> owner_string(),
+          request_id: request_id,
+          effect_id: effect_id,
+          prepared_digest: prepared_digest,
+          subject_digest: subject_digest,
+          owner: owner_string(owner),
           state: :claimed,
           issued_at_ms: Map.get(a, :issued_at_ms, System.system_time(:millisecond)),
           mac: ""
@@ -45,6 +44,13 @@ defmodule AshA2A.ConsequenceKernel.Claims.Authenticator do
 
   def verify(_, _), do: {:error, :effect_claim_authentication_failed}
   # Runtime owners are arbitrary terms (pids, atoms); the claim body carries their stable text.
+  defp fetch(a, key) do
+    case Map.fetch(a, key) do
+      {:ok, v} -> {:ok, v}
+      :error -> {:error, :effect_claim_attrs_incomplete}
+    end
+  end
+
   defp owner_string(o) when is_binary(o), do: o
   defp owner_string(o), do: inspect(o)
 

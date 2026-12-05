@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ConsequenceKernel.Closure.CallerPolicy do
+  @spec kernel?(atom() | String.t()) :: boolean()
   def kernel?(caller),
     do: String.starts_with?(to_string(caller), "Elixir.AshA2A.ConsequenceKernel")
 end

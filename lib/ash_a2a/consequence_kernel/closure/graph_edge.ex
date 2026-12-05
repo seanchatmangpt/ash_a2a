@@ -5,5 +5,9 @@
 defmodule AshA2A.ConsequenceKernel.Closure.GraphEdge do
   @enforce_keys [:caller, :callee, :kind]
   defstruct [:caller, :callee, :kind, :source]
+
+  @type t :: %__MODULE__{caller: term(), callee: term(), kind: atom(), source: term()}
+
+  @spec consequential?(t()) :: boolean()
   def consequential?(%__MODULE__{kind: k}), do: k in [:effect, :dynamic_effect, :dispatcher]
 end
