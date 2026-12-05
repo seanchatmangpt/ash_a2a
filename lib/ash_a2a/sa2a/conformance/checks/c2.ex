@@ -414,11 +414,18 @@ defmodule AshA2A.SA2A.Conformance.Checks.C2 do
         {:unverified,
          "#{dir}: template sets RELEASE_DISTRIBUTION=none but no built release exists to inspect (build with MIX_ENV=prod mix release)"}
 
-      Enum.all?(built, &(File.read!(&1) =~ @none)) ->
+      Enum.all?(built, &sets_none?/1) ->
         {:pass, "ok"}
 
       true ->
         {:fail, "#{dir}: built release env.sh does not set RELEASE_DISTRIBUTION=none"}
+    end
+  end
+
+  defp sets_none?(path) do
+    case File.read(path) do
+      {:ok, s} -> s =~ @none
+      {:error, _} -> false
     end
   end
 end

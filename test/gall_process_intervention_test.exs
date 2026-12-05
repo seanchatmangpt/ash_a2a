@@ -463,6 +463,9 @@ defmodule AshA2A.Gall.ProcessInterventionTest do
     assert Fixtures.stored_values(key) == ["X"]
     assert_received {:actuate_start, _}
 
+    assert {:ok, %{status: :completed}} =
+             ReceiptStore.Memory.fetch(command.command_id, store_opts)
+
     replay = ProcessIntervention.intervene(candidate, command, message, Ledger, opts)
 
     assert {:ok, replayed} = replay
@@ -527,6 +530,7 @@ defmodule AshA2A.Gall.ProcessInterventionTest do
              )
 
     assert first_receipt.status == :completed
+    assert Fixtures.stored_values(key) == ["X"]
     assert_received {:actuate_start, _}
 
     assert {:error, %{code: :command_conflict}} =

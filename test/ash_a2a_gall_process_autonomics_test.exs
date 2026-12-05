@@ -192,6 +192,7 @@ defmodule AshA2A.Gall.ProcessAutonomicsTest do
     assert function_exported?(AshA2A.Gall.ProcessIntervention, :intervene, 5)
     refute function_exported?(AshA2A.Gall.ProcessIntervention, :construct, 2)
 
+    assert Code.ensure_loaded?(Intervention)
     assert function_exported?(Intervention, :construct, 2)
     assert function_exported?(Intervention, :execute, 5)
   end

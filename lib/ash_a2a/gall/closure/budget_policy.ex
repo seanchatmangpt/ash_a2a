@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.Gall.Closure.BudgetPolicy do
-  @moduledoc "Enforces the GALL-030 one-consequence budget before any DO edge is reachable."
+  @moduledoc false
+  # Enforces the GALL-030 one-consequence budget before any DO edge is reachable.
 
   def admit(1), do: {:ok, %{max_consequences: 1}}
   def admit(%{max_consequences: 1} = budget), do: {:ok, budget}

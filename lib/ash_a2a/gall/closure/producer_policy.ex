@@ -9,17 +9,41 @@ defmodule AshA2A.Gall.Closure.ProducerPolicy do
     repo = AshA2A.Gall.Fields.get(candidate, :producer_repository)
     sha = AshA2A.Gall.Fields.get(candidate, :producer_sha)
 
-    case Map.fetch(allowed, repo) do
-      {:ok, ^sha} ->
-        {:ok, candidate}
+    cond do
+      not AshA2A.Gall.Fields.non_empty_binary?(repo) ->
+        {:error, {:refused_gall, :producer_policy, :missing_producer_repository}}
 
-      {:ok, expected} ->
-        {:error, {:refused_gall, :producer_policy, {:sha_mismatch, expected, sha}}}
+      not AshA2A.Gall.Fields.non_empty_binary?(sha) ->
+        {:error, {:refused_gall, :producer_policy, :missing_producer_sha}}
 
-      :error ->
-        {:error, {:refused_gall, :producer_policy, {:repository_not_admitted, repo}}}
+      true ->
+        case fetch_allowed(allowed, repo) do
+          {:ok, ^sha} ->
+            {:ok, candidate}
+
+          {:ok, expected} ->
+            {:error, {:refused_gall, :producer_policy, {:sha_mismatch, expected, sha}}}
+
+          :error ->
+            {:error, {:refused_gall, :producer_policy, {:repository_not_admitted, repo}}}
+        end
     end
   end
 
   def admit(_, _), do: {:error, {:refused_gall, :producer_policy, :invalid_policy}}
+
+  # Binary key first, then an already-existing atom key; never mints atoms.
+  defp fetch_allowed(allowed, repo) do
+    case Map.fetch(allowed, repo) do
+      {:ok, _} = hit ->
+        hit
+
+      :error ->
+        try do
+          Map.fetch(allowed, String.to_existing_atom(repo))
+        rescue
+          ArgumentError -> :error
+        end
+    end
+  end
 end

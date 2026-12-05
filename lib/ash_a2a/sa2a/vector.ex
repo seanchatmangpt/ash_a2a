@@ -105,15 +105,50 @@ defmodule AshA2A.SA2A.Vector do
         {:error, %{code: :sa2a_corpus_not_found, path: dir}}
 
       true ->
-        vectors =
-          dir
-          |> File.ls!()
-          |> Enum.sort()
-          |> Enum.map(&Path.join(dir, &1))
-          |> Enum.filter(&File.dir?/1)
-          |> Enum.filter(&File.exists?(Path.join(&1, "base.ttl")))
-          |> Enum.map(&load!/1)
+        with {:ok, names} <- list_dir(dir),
+             dirs =
+               names
+               |> Enum.sort()
+               |> Enum.map(&Path.join(dir, &1))
+               |> Enum.filter(&File.dir?/1)
+               |> Enum.filter(&File.exists?(Path.join(&1, "base.ttl"))),
+             :ok <- check_metadata(dirs) do
+          finish_load(dir, Enum.map(dirs, &load!/1))
+        end
+    end
+  end
 
+  defp list_dir(dir) do
+    case File.ls(dir) do
+      {:ok, names} -> {:ok, names}
+      {:error, reason} -> {:error, %{code: :sa2a_corpus_unreadable, path: dir, reason: reason}}
+    end
+  end
+
+  # Malformed vector.json must be a typed refusal, never a raise from load_all/1.
+  defp check_metadata(dirs) do
+    Enum.find_value(dirs, :ok, fn d ->
+      path = Path.join(d, "vector.json")
+
+      with {:ok, raw} <- File.read(path),
+           {:ok, %{}} <- safe_decode(raw) do
+        nil
+      else
+        {:error, :enoent} -> nil
+        _ -> {:error, %{code: :sa2a_vector_metadata_invalid, path: path}}
+      end
+    end)
+  end
+
+  defp safe_decode(raw) do
+    {:ok, JSON.decode!(raw)}
+  rescue
+    _ -> :error
+  end
+
+  defp finish_load(dir, vectors) do
+    cond do
+      true ->
         if vectors == [] do
           {:error,
            %{

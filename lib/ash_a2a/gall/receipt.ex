@@ -9,6 +9,13 @@ defmodule AshA2A.Gall.Receipt do
 
   @schema "ash_a2a.gall.receipt/v1"
 
+  @type t :: %{
+          required(:schema) => String.t(),
+          required(:digest) => String.t(),
+          optional(atom()) => term()
+        }
+
+  @spec prepare(map(), map(), term(), map()) :: t()
   def prepare(subject, finding, authority, scope)
       when is_map(subject) and is_map(finding) and is_map(scope) do
     body = %{
@@ -25,12 +32,14 @@ defmodule AshA2A.Gall.Receipt do
     Map.put(body, :digest, Determinism.digest(body))
   end
 
+  @spec actuated(t()) :: t()
   def actuated(%{schema: @schema} = receipt) do
     receipt
     |> Map.put(:state, :actuated)
     |> reseal()
   end
 
+  @spec verified(t(), map()) :: t()
   def verified(%{schema: @schema} = receipt, postcondition) when is_map(postcondition) do
     receipt
     |> Map.put(:state, :completed)
@@ -39,8 +48,10 @@ defmodule AshA2A.Gall.Receipt do
     |> reseal()
   end
 
+  @spec replay(t()) :: t()
   def replay(%{schema: @schema} = receipt), do: receipt |> Map.put(:replayed?, true) |> reseal()
 
+  @spec valid?(term()) :: boolean()
   def valid?(%{schema: @schema, digest: digest} = receipt) do
     digest == receipt |> Map.delete(:digest) |> Determinism.digest()
   end

@@ -46,7 +46,12 @@ defmodule AshA2A.Gall.ProcessFinding do
 
   def admit(finding, opts) when is_map(finding) and is_list(opts) do
     finding = json_value(finding)
-    producer = Map.get(finding, "producer", %{})
+
+    producer =
+      case Map.get(finding, "producer", %{}) do
+        %{} = map -> map
+        _ -> %{}
+      end
 
     with :ok <- equal(:schema, finding["schema"], @schema),
          :ok <- equal(:authority, finding["authority"], "NONE"),
@@ -176,7 +181,7 @@ defmodule AshA2A.Gall.ProcessFinding do
 
   defp json_value(value) when is_map(value) do
     value
-    |> Enum.map(fn {key, item} -> {to_string(key), json_value(item)} end)
+    |> Enum.map(fn {key, item} -> {json_key(key), json_value(item)} end)
     |> Map.new()
   end
 
@@ -186,7 +191,17 @@ defmodule AshA2A.Gall.ProcessFinding do
   defp json_value(false), do: false
   defp json_value(nil), do: nil
   defp json_value(value) when is_atom(value), do: Atom.to_string(value)
-  defp json_value(value), do: value
+  defp json_value(value) when is_number(value), do: value
+
+  defp json_value(value) when is_binary(value),
+    do: if(String.valid?(value), do: value, else: "base64:" <> Base.encode64(value))
+
+  # pids, refs, ports, funs: total, deterministic-per-term, never raising.
+  defp json_value(value), do: inspect(value)
+
+  defp json_key(key) when is_binary(key), do: json_value(key)
+  defp json_key(key) when is_atom(key) or is_number(key), do: to_string(key)
+  defp json_key(key), do: inspect(key)
 
   defp canonical_json(value) when is_map(value) do
     entries =
@@ -262,8 +277,9 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
 
   @spec construct(AshA2A.Gall.ProcessFinding.admission(), keyword() | map()) ::
           {:ok, map()} | {:error, term()}
-  def construct(%{finding: finding, admission_receipt: admission}, attrs) do
-    attrs = Map.new(attrs)
+  def construct(%{finding: finding, admission_receipt: admission}, attrs)
+      when is_map(attrs) or is_list(attrs) do
+    attrs = if is_map(attrs), do: attrs, else: Map.new(Enum.filter(attrs, &match?({_, _}, &1)))
 
     with "CANDIDATE" <- admission["standing"] || {:error, :finding_not_candidate},
          "NONE" <- admission["authority"] || {:error, :finding_has_authority},
@@ -279,7 +295,11 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
       metadata =
         attrs
         |> Map.get(:metadata, Map.get(attrs, "metadata", %{}))
-        |> Map.new()
+        |> then(fn
+          %{} = m -> m
+          list when is_list(list) -> if Keyword.keyword?(list), do: Map.new(list), else: %{}
+          _ -> %{}
+        end)
         |> Map.put(:gall_finding_digest, admission["finding_digest"])
         |> Map.put(:idempotency_key, "gall:" <> admission["finding_digest"])
 
@@ -381,6 +401,15 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
            error
            |> Map.put_new(:standing, "REFUSED")
            |> Map.put(:finding_digest, candidate.finding_digest)}
+
+        other ->
+          {:error,
+           %{
+             code: :unexpected_command_bus_result,
+             standing: "REFUSED",
+             finding_digest: candidate.finding_digest,
+             detail: inspect(other)
+           }}
       end
     else
       {:error, reason} -> refusal_map(reason)
