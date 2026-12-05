@@ -79,21 +79,33 @@ defmodule AshA2A.Authority.GraphPin do
       Agent.get(unquote(name), fn %__MODULE__{pins: pins} -> Map.get(pins, order_id) end)
     end
 
+    # Bounded growth: a NEW order id past the cap is refused (typed) rather
+    # than silently evicting an admitted pin; re-pinning an existing id is
+    # always allowed.
+    @max_pins 100_000
+
     @impl Store
     def put(order_id, digest) do
-      ensure_started()
-
-      Agent.update(unquote(name), fn %__MODULE__{pins: pins} = state ->
-        %{state | pins: Map.put(pins, order_id, digest)}
-      end)
+      with :ok <- ensure_started() do
+        Agent.get_and_update(unquote(name), fn %__MODULE__{pins: pins} = state ->
+          if map_size(pins) >= @max_pins and not Map.has_key?(pins, order_id) do
+            {{:error, :pin_store_full}, state}
+          else
+            {:ok, %{state | pins: Map.put(pins, order_id, digest)}}
+          end
+        end)
+      end
     end
 
     defp ensure_started do
       case Process.whereis(unquote(name)) do
         nil ->
           # `start_link/1` already maps `:already_started` to `{:ok, pid}`.
-          {:ok, _} = start_link()
-          :ok
+          case start_link() do
+            {:ok, _pid} -> :ok
+            {:error, reason} -> {:error, {:pin_store_unavailable, reason}}
+            other -> {:error, {:pin_store_unavailable, other}}
+          end
 
         _pid ->
           :ok
@@ -121,12 +133,23 @@ defmodule AshA2A.Authority.GraphPin do
         {:error, :invalid_digest}
 
       true ->
-        case store.put(order_id, digest) do
-          :ok -> :ok
+        case safe_store(fn -> store.put(order_id, digest) end) do
+          {:ok, :ok} -> :ok
+          {:ok, {:error, reason}} -> {:error, {:store_error, reason}}
+          {:ok, other} -> {:error, {:store_error, {:invalid_return, other}}}
           {:error, reason} -> {:error, {:store_error, reason}}
-          other -> {:error, {:store_error, {:invalid_return, other}}}
         end
     end
+  end
+
+  # A crashed/absent store process is a typed store error, never a raise into
+  # the admission path.
+  defp safe_store(fun) do
+    {:ok, fun.()}
+  rescue
+    error -> {:error, {:store_raised, error.__struct__}}
+  catch
+    :exit, reason -> {:error, {:store_exit, reason}}
   end
 
   @doc """
@@ -137,7 +160,12 @@ defmodule AshA2A.Authority.GraphPin do
   """
   @spec assert_fresh(term(), term(), keyword()) ::
           :ok
-          | {:error, :stale_graph_identity | :unpinned | :invalid_digest | :invalid_order_id}
+          | {:error,
+             :stale_graph_identity
+             | :unpinned
+             | :invalid_digest
+             | :invalid_order_id
+             | {:store_error, term()}}
   def assert_fresh(order_id, current_digest, opts \\ [])
 
   def assert_fresh(order_id, _current_digest, _opts)
@@ -147,11 +175,14 @@ defmodule AshA2A.Authority.GraphPin do
   def assert_fresh(order_id, current_digest, opts) do
     store = Keyword.get(opts, :store, @default_store)
 
-    case store.get(order_id) do
-      nil ->
+    case safe_store(fn -> store.get(order_id) end) do
+      {:error, reason} ->
+        {:error, {:store_error, reason}}
+
+      {:ok, nil} ->
         {:error, :unpinned}
 
-      pinned ->
+      {:ok, pinned} ->
         cond do
           not is_binary(current_digest) or not (current_digest =~ @digest_format) ->
             {:error, :invalid_digest}

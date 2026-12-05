@@ -113,7 +113,17 @@ defmodule AshA2A.Authority.Broker.Ekv do
 
       {:error, reason} when reason in [:conflict, :unconfirmed] ->
         reissue(name, key, entry, authority, 0)
+
+      # Any other storage answer is an unanswerable issue: typed refusal.
+      _other ->
+        {:error, %{reason: :broker_unavailable}}
     end
+  rescue
+    # A stopped EKV instance raises (reader connections live in
+    # `:persistent_term`) rather than exiting.
+    _exception -> {:error, %{reason: :broker_unavailable}}
+  catch
+    :exit, _reason -> {:error, %{reason: :broker_unavailable}}
   end
 
   # The token id is already recorded. It is taken while that grant STANDS,
@@ -186,6 +196,10 @@ defmodule AshA2A.Authority.Broker.Ekv do
     name = ekv_name(opts)
     key = Identity.external(authority.token_id)
     mark_revoked(name, key, authority.token_id, 0)
+  rescue
+    _exception -> {:error, %{reason: :broker_unavailable}}
+  catch
+    :exit, _reason -> {:error, %{reason: :broker_unavailable}}
   end
 
   @impl AshA2A.Authority.Broker
@@ -213,6 +227,11 @@ defmodule AshA2A.Authority.Broker.Ekv do
       true ->
         {:ok, authority}
     end
+  rescue
+    # Fail closed: an unreadable store never verifies an authority.
+    _exception -> {:error, %{reason: :broker_unavailable, token_id: authority.token_id}}
+  catch
+    :exit, _reason -> {:error, %{reason: :broker_unavailable, token_id: authority.token_id}}
   end
 
   defp rebound?(name, key, authority) do
@@ -402,6 +421,9 @@ defmodule AshA2A.Authority.Broker.Ekv do
 
           {:error, reason} when reason in [:conflict, :unconfirmed] ->
             mark_revoked(name, key, token_id, attempt + 1)
+
+          _other ->
+            {:error, %{reason: :broker_unavailable}}
         end
 
       {entry, vsn} ->
@@ -413,6 +435,9 @@ defmodule AshA2A.Authority.Broker.Ekv do
 
           {:error, reason} when reason in [:conflict, :unconfirmed] ->
             mark_revoked(name, key, token_id, attempt + 1)
+
+          _other ->
+            {:error, %{reason: :broker_unavailable}}
         end
     end
   end
@@ -444,6 +469,9 @@ defmodule AshA2A.Authority.Broker.Ekv do
 
             {:error, reason} when reason in [:conflict, :unconfirmed] ->
               mark_renewed(name, key, capability_id, new_expires_at, attempt + 1)
+
+            _other ->
+              {:error, %{reason: :broker_unavailable}}
           end
         end
 

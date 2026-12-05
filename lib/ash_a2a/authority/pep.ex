@@ -4,65 +4,30 @@
 
 defmodule AshA2A.Authority.PEP do
   @moduledoc """
-  Policy Enforcement Point seam: one typed admission hop in front of any
-  admit path (Copilot.Pipeline, Agent front-door, CommandBus callers).
+  Policy Enforcement Point (PEP) seam: a fail-closed, typed admission check
+  in front of A2A ingress paths (such as `AshA2A.Copilot.Pipeline` or custom
+  front-doors before `AshA2A.Agent.build_command/2`).
 
-  ## Census preamble (lane Z8, 2026-11-07)
-
-  What EXISTS in ash_a2a (read before adding any further authority machinery):
-
-  - `AshA2A.Authority` — authority evidence struct bound to principal and
-    capability; its `from_verified_identity/2` is a constructor, not a grant
-    decision.
-  - `AshA2A.Agent.build_command` → `AshA2A.Authority.Grant.authorize/3` is
-    the real dispatch-path grant decision; `AshA2A.CommandBus` revalidates
-    against the same broker immediately before DO (see `admitted_by` in
-    `AshA2A.Authority`).
-  - `AshA2A.Authority.Grant` — policy modes over a configured
-    `AshA2A.Authority.Broker` behaviour (issue/revoke/verify/granted?/renew/
-    grant_expires_at/list_grants callbacks; `AshA2A.Authority.Broker.InMemory`
-    reference implementation).
-  - `AshA2A.Authority.TwoPortGate` — conjunctive Command x Lease gate with
-    typed refusal codes (`__sa2a_refusal_codes__`).
-  - `AshA2A.AuthZEN.*` — AuthZEN surface under `lib/ash_a2a/authzen/`
-    (authority_policy, decision_gate, decision_pool, monotonic, wire,
-    policy_evidence, receipt, projection, absorption, types).
-  - `AshA2A.Hilt.WorkOrder` — work-order admission: `admit_command/2` +
-    `identity_digest/1` (the digest anchor used by `pin_graph_digest/2`).
-  - `AshA2A.ReceiptStore.Ekv` — durable receipt/claim store (the only "ekv"
-    surface; NOT an authority source).
-  - **Census negative**: nothing named `dev_authority_ekv` exists anywhere in
-    lib/ or test/ of this checkout. I9's census claim is not reproducible
-    here. The closest real surface is `AshA2A.ReceiptStore.Ekv`.
-  - `AshA2A.CommandBus` exists (contrary to some architecture claims that it
-    does not) and is the pre-DO revalidation site.
-
-  ## Wire-point map
-
-  1. `AshA2A.Copilot.Pipeline` — WIRED (pipeline.ex, `authority_check/2` in
-     `admit_path/3`): a refusal surfaces as
-     `{:refuse, %{code: :authority, reason: detail}}`.
-  2. Any new external front-door before `AshA2A.Agent.build_command` should
-     call the PEP before identity synthesis. The PEP is an outer membrane,
-     not a replacement for Grant.
-  3. Do NOT double-gate inside `AshA2A.CommandBus` — it already revalidates
-     against `admitted_by` immediately before DO.
+  The PEP acts as an outer policy membrane and does not replace
+  `AshA2A.Authority.Grant` or `AshA2A.CommandBus` pre-execution revalidation.
 
   ## Contract
 
-  `assert_standing(actor_id, scope, context, opts \\ [])`:
+  `assert_standing(actor_id, scope, context, opts \\\\ [])`:
 
-  - `actor_id` — opaque binary principal identifier; the Source interprets it.
-  - `scope` — a binary scope string (`"a2a:task.send"` form), or a map with a
-    required binary `:action` key (`%{action: "a2a:task.send", ...}`). Any
-    other shape (nil, atom, integer, list) → typed refusal, never raise.
-  - `context` — passed through to the Source opaquely.
-  - Returns `:ok` | `{:refused, :insufficient_authority, detail}`.
+    * `actor_id` — non-empty binary principal identifier; interpreted by the
+      configured `AshA2A.Authority.Source`.
+    * `scope` — a non-empty binary scope string (e.g. `"a2a:task.send"`), or a
+      map with a required non-empty binary `:action` key
+      (`%{action: "a2a:task.send", ...}`). Any other shape returns a typed
+      refusal without raising.
+    * `context` — passed through to the source opaquely.
+    * Returns `:ok` or `{:refused, :insufficient_authority, detail}`.
 
-  Backed by the `AshA2A.Authority.Source` behaviour. **Default source is
-  `AshA2A.Authority.Source.DenyAll`: out of the box the PEP refuses
-  EVERYTHING. You must explicitly configure an allow-source.**
-  `AshA2A.Authority.Source.AllowAll` exists for tests only.
+  Backed by the `AshA2A.Authority.Source` behaviour. The default source is
+  `AshA2A.Authority.Source.DenyAll` (fail-closed): every call is refused until
+  a source is explicitly configured. `AshA2A.Authority.Source.AllowAll` is
+  intended for tests only.
   """
 
   @default_source AshA2A.Authority.Source.DenyAll
@@ -154,9 +119,8 @@ defmodule AshA2A.Authority.PEP do
   defp redact(term), do: inspect(term, limit: 5, printable_limit: 64, pretty: false)
 
   @doc """
-  Pin a `AshA2A.Hilt.WorkOrder` identity digest as an anchor on the standing
-  assertion. Passthrough to `AshA2A.Hilt.WorkOrder.identity_digest/1`, which
-  exists (census: pinned, not pending).
+  Pins an `AshA2A.Hilt.WorkOrder` identity digest as an anchor on the standing
+  assertion via `AshA2A.Hilt.WorkOrder.identity_digest/1`.
   """
   @spec pin_graph_digest(AshA2A.Hilt.WorkOrder.t(), keyword()) ::
           {:ok, binary()} | {:error, term()}
@@ -207,14 +171,21 @@ defmodule AshA2A.Authority.PEP do
         {:ok, action}
 
       {:ok, other} ->
-        {:error, {:invalid_scope_action, other}}
+        {:error, {:invalid_scope_action, bounded_term(other)}}
 
       :error ->
-        {:error, {:invalid_scope_missing_action, Map.keys(scope)}}
+        # Bounded: an attacker-sized scope map must not inflate refusal detail.
+        {:error, {:invalid_scope_missing_action, scope |> Map.keys() |> Enum.take(16)}}
     end
   end
 
   defp normalize_scope(_other), do: {:error, :invalid_scope}
+
+  # Atoms/numbers/small binaries pass through unchanged (pinned shapes); any
+  # other external term is reduced to a bounded inspected form.
+  defp bounded_term(term) when is_atom(term) or is_number(term), do: term
+  defp bounded_term(term) when is_binary(term) and byte_size(term) <= 64, do: term
+  defp bounded_term(term), do: redact(term)
 
   defp resolve_source(opts) do
     case AshA2A.Authority.Source.resolve(Keyword.get(opts, :source, @default_source)) do

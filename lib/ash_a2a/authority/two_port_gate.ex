@@ -169,15 +169,16 @@ defmodule AshA2A.Authority.TwoPortGate do
     ]
 
     case Keyword.get(opts, :conjunct_hook) do
-      nil ->
-        :ok
-
       hook when is_function(hook, 2) ->
         # Evidence-only; the return value is discarded. The fold over ALL
         # results (not a filtered subset) is what makes the witness real:
         # a gate that short-circuits would call the hook fewer than four
-        # times on a multi-bit refusal.
-        Enum.each(conjunct_results, fn {name, failed?} -> hook.(name, failed?) end)
+        # times on a multi-bit refusal. A raising hook can never alter or
+        # abort the verdict.
+        Enum.each(conjunct_results, fn {name, failed?} -> run_hook(hook, name, failed?) end)
+        :ok
+
+      _none_or_invalid ->
         :ok
     end
 
@@ -213,21 +214,47 @@ defmodule AshA2A.Authority.TwoPortGate do
           {:ok, digest} -> digest != lease.root_digest
           {:error, _reason} -> true
         end
+
+      # A non-binary rdf_state is unjudgeable: fail closed, never raise.
+      _invalid ->
+        true
     end
   end
 
-  defp clock_failed?(%Lease{issued_monotonic_ms: nil} = lease, _now_mono, now_wall) do
+  # A lease carried in from outside may hold non-DateTime bounds; those are
+  # unjudgeable and fail closed.
+  defp clock_failed?(
+         %Lease{not_before: %DateTime{}, expires_at: %DateTime{}} = lease,
+         mono,
+         wall
+       ),
+       do: clock_window_failed?(lease, mono, wall)
+
+  defp clock_failed?(%Lease{}, _now_mono, _now_wall), do: true
+
+  defp clock_window_failed?(%Lease{issued_monotonic_ms: nil} = lease, _now_mono, now_wall) do
     DateTime.compare(lease.not_before, now_wall) not in [:lt, :eq] or
       DateTime.compare(now_wall, lease.expires_at) == :gt
   end
 
-  defp clock_failed?(%Lease{issued_monotonic_ms: t_start} = lease, now_mono, _now_wall)
+  defp clock_window_failed?(%Lease{issued_monotonic_ms: t_start} = lease, now_mono, _now_wall)
        when is_integer(t_start) do
     duration_ms = DateTime.diff(lease.expires_at, lease.not_before, :millisecond)
 
     t_start > now_mono or
       duration_ms <= 0 or
       now_mono > t_start + duration_ms
+  end
+
+  defp clock_window_failed?(%Lease{}, _now_mono, _now_wall), do: true
+
+  defp run_hook(hook, name, failed?) do
+    hook.(name, failed?)
+    :ok
+  rescue
+    _ -> :ok
+  catch
+    _kind, _reason -> :ok
   end
 
   defp signature_failed?(%Lease{} = lease, opts) do

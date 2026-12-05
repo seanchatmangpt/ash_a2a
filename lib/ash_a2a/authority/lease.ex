@@ -223,8 +223,15 @@ defmodule AshA2A.Authority.Lease do
   def verify(_lease, nil, _public_key), do: {:error, :bad_signature}
   def verify(_lease, _signature, nil), do: {:error, :bad_key}
 
-  def verify(%__MODULE__{} = lease, signature, public_key) when is_binary(signature) do
+  def verify(%__MODULE__{} = lease, signature, public_key)
+      when is_binary(signature) and is_binary(public_key) do
     Sa2aCrypto.Native.verify("EdDSA", signing_input(lease), signature, public_key)
+  rescue
+    # Framing a hostile lease (non-JSON-encodable payload_map) or a native
+    # shape refusal is a malformed lease, never a raise into the gate.
+    _ -> {:error, :malformed}
+  catch
+    _kind, _reason -> {:error, :malformed}
   end
 
   def verify(_lease, _signature, _public_key), do: {:error, :malformed}

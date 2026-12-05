@@ -75,12 +75,18 @@ defmodule AshA2A.Authority.Broker.InMemory do
   def issue(%Identity{kind: :principal} = subject, capability_id, opts \\ [])
       when is_binary(capability_id) do
     GenServer.call(server(opts), {:issue, subject, capability_id, opts})
+  catch
+    # A broker process that is not running is an unanswerable question:
+    # typed refusal, never an exit into the caller.
+    :exit, _reason -> {:error, %{reason: :broker_unavailable}}
   end
 
   @impl AshA2A.Authority.Broker
   @spec revoke(Authority.t(), keyword()) :: :ok | {:error, AshA2A.Authority.Broker.refusal()}
   def revoke(%Authority{} = authority, opts \\ []) do
     GenServer.call(server(opts), {:revoke, authority})
+  catch
+    :exit, _reason -> {:error, %{reason: :broker_unavailable}}
   end
 
   @impl AshA2A.Authority.Broker
@@ -88,6 +94,9 @@ defmodule AshA2A.Authority.Broker.InMemory do
           {:ok, Authority.t()} | {:error, AshA2A.Authority.Broker.refusal()}
   def verify(%Authority{} = authority, opts \\ []) do
     GenServer.call(server(opts), {:verify, authority})
+  catch
+    :exit, _reason ->
+      {:error, %{reason: :broker_unavailable, token_id: authority.token_id}}
   end
 
   @impl AshA2A.Authority.Broker
@@ -160,23 +169,34 @@ defmodule AshA2A.Authority.Broker.InMemory do
         entry = %{expires_at: authority.expires_at, binding: token_binding(authority)}
 
         {:reply, {:ok, authority},
-         %{
+         prune(%{
            state
            | issued: Map.put(state.issued, key, entry),
              revoked: MapSet.delete(state.revoked, key)
-         }}
+         })}
     end
   end
 
   def handle_call({:revoke, %Authority{} = authority}, _from, state) do
     key = Identity.external(authority.token_id)
 
-    {:reply, :ok,
-     %{
-       state
-       | revoked: MapSet.put(state.revoked, key),
-         not_before: Map.put(state.not_before, key, DateTime.utc_now())
-     }}
+    # The revoked set is bounded by `:max_revoked` (Application env, default
+    # 100_000). A revocation is never silently forgotten: past the cap a NEW
+    # revocation is refused with a typed `:revoked_set_full`. Re-revoking an
+    # already-revoked key always succeeds (idempotent, no growth).
+    if MapSet.member?(state.revoked, key) or MapSet.size(state.revoked) < max_revoked() do
+      {:reply, :ok,
+       prune(%{
+         state
+         | revoked: MapSet.put(state.revoked, key),
+           not_before: Map.put(state.not_before, key, DateTime.utc_now())
+       })}
+    else
+      {:reply,
+       {:error,
+        %{reason: :revoked_set_full, token_id: authority.token_id, max_revoked: max_revoked()}},
+       state}
+    end
   end
 
   def handle_call({:grant_status, key}, _from, state) do
@@ -261,6 +281,68 @@ defmodule AshA2A.Authority.Broker.InMemory do
 
       other ->
         {:reply, {:error, %{reason: :grant_not_standing, status: other}}, state}
+    end
+  end
+
+  @max_entries 100_000
+
+  # Cap on the revoked set: `config :ash_a2a, AshA2A.Authority.Broker.InMemory,
+  # max_revoked: n`. Falls back to `@max_entries`.
+  defp max_revoked do
+    :ash_a2a
+    |> Application.get_env(__MODULE__, [])
+    |> Keyword.get(:max_revoked, @max_entries)
+  end
+
+  # Bounds `issued` and `not_before` (dev/test broker). Expired, non-revoked
+  # grants are dropped on write (an absent grant is refused exactly like an
+  # expired one; `verify/2` still refuses an expired authority by its own
+  # `expires_at`). Revoked keys keep their entries so revocation floors hold.
+  # Past the cap the excess is dropped: `issued` arbitrary non-revoked keys
+  # first, `not_before` oldest revocations first.
+  defp prune(state) do
+    expired =
+      for {key, %{expires_at: exp}} <- state.issued,
+          not MapSet.member?(state.revoked, key),
+          exp != nil and past?(exp),
+          do: key
+
+    issued = cap_issued(Map.drop(state.issued, expired), state.revoked)
+    # Revocation floors outlive grant expiry: an earlier, still-unexpired authority for the
+    # same key must stay superseded, so `expired` keys keep their `not_before` entry.
+    not_before = cap_not_before(state.not_before)
+    %{state | issued: issued, not_before: not_before}
+  end
+
+  defp cap_issued(issued, revoked) do
+    excess = map_size(issued) - @max_entries
+
+    if excess > 0 do
+      drop =
+        issued
+        |> Map.keys()
+        |> Enum.reject(&MapSet.member?(revoked, &1))
+        |> Enum.take(excess)
+
+      Map.drop(issued, drop)
+    else
+      issued
+    end
+  end
+
+  defp cap_not_before(not_before) do
+    excess = map_size(not_before) - @max_entries
+
+    if excess > 0 do
+      drop =
+        not_before
+        |> Enum.sort_by(fn {_key, at} -> at end, DateTime)
+        |> Enum.take(excess)
+        |> Enum.map(&elem(&1, 0))
+
+      Map.drop(not_before, drop)
+    else
+      not_before
     end
   end
 

@@ -249,8 +249,7 @@ defmodule AshA2A.Authority.Grant do
           |> Keyword.merge(Keyword.drop(opts, [:policy, :broker, :broker_opts]))
           |> Keyword.put(:token_id, Authority.grant_token_id(subject, capability_id))
 
-        subject
-        |> module.issue(capability_id, issue_opts)
+        safe_broker_call(fn -> module.issue(subject, capability_id, issue_opts) end)
         |> emit_lifecycle(:issue, module, subject, capability_id)
 
       :error ->
@@ -271,11 +270,12 @@ defmodule AshA2A.Authority.Grant do
       when is_binary(capability_id) do
     case resolve_broker(opts) do
       {:ok, module, broker_opts} ->
-        subject
-        |> Authority.new(capability_id,
-          token_id: Authority.grant_token_id(subject, capability_id)
-        )
-        |> module.revoke(broker_opts)
+        authority =
+          Authority.new(subject, capability_id,
+            token_id: Authority.grant_token_id(subject, capability_id)
+          )
+
+        safe_broker_call(fn -> module.revoke(authority, broker_opts) end)
         |> emit_lifecycle(:revoke, module, subject, capability_id)
 
       :error ->
@@ -292,7 +292,10 @@ defmodule AshA2A.Authority.Grant do
         {:issue, {:ok, _authority}} -> {:issued, nil}
         {:revoke, :ok} -> {:revoked, nil}
         {:renew, :ok} -> {:renewed, nil}
-        {_action, {:error, refusal}} -> {:refused, refusal[:reason]}
+        {_action, {:error, refusal}} -> {:refused, refusal_reason(refusal)}
+        # A broker answering outside its contract is a refusal, never a
+        # CaseClauseError out of the evidence emitter.
+        {_action, _other} -> {:refused, :broker_invalid_return}
       end
 
     :telemetry.execute(
@@ -358,7 +361,9 @@ defmodule AshA2A.Authority.Grant do
     case resolve_broker(opts) do
       {:ok, module, broker_opts} ->
         if Code.ensure_loaded?(module) and function_exported?(module, :renew, 4) do
-          module.renew(subject, capability_id, new_expires_at, broker_opts)
+          safe_broker_call(fn ->
+            module.renew(subject, capability_id, new_expires_at, broker_opts)
+          end)
           |> emit_lifecycle(:renew, module, subject, capability_id)
         else
           {:error, %{reason: :renew_unsupported, capability_id: capability_id}}
@@ -379,8 +384,11 @@ defmodule AshA2A.Authority.Grant do
   def granted?(%Identity{kind: :principal} = subject, capability_id, opts \\ [])
       when is_binary(capability_id) do
     case resolve_broker(opts) do
-      {:ok, module, broker_opts} -> module.granted?(subject, capability_id, broker_opts)
-      :error -> false
+      {:ok, module, broker_opts} ->
+        safe_granted?(module, subject, capability_id, broker_opts) == true
+
+      :error ->
+        false
     end
   end
 
@@ -411,6 +419,27 @@ defmodule AshA2A.Authority.Grant do
       :error ->
         :error
     end
+  end
+
+  @doc """
+  Projects a verified `AshA2A.Authority` (or `nil`) into a map suitable for
+  passing into Ash action `context` (for example, `context: %{ash_a2a_authority: ...}`),
+  so Ash resource policies can inspect A2A grant evidence without coupling to
+  internal struct fields.
+  """
+  @spec to_ash_context(Authority.t() | nil) :: map()
+  def to_ash_context(nil) do
+    %{granted?: false, principal_id: nil, capability_id: nil, token_id: nil, expires_at: nil}
+  end
+
+  def to_ash_context(%Authority{} = authority) do
+    %{
+      granted?: true,
+      principal_id: authority.subject && authority.subject.value,
+      capability_id: authority.capability_id,
+      token_id: authority.token_id && authority.token_id.value,
+      expires_at: authority.expires_at
+    }
   end
 
   @doc """
@@ -458,29 +487,34 @@ defmodule AshA2A.Authority.Grant do
 
     case resolve_broker(opts) do
       {:ok, module, broker_opts} ->
-        if module.granted?(subject, capability_id, broker_opts) do
-          # Deliberately the same constructor, and therefore the same
-          # deterministic `grant_token_id/2` token id, as before this fix --
-          # `AshA2A.Command.fingerprint/1` stability, and with it CommandBus
-          # replay detection for authenticated callers, depends on it.
-          #
-          # The grant's real `expires_at` is carried onto the synthesized
-          # authority. Without it the minted authority was always
-          # `expires_at: nil`, which made `Authority.admits?/2`'s own
-          # `not expired?(authority)` check structurally unreachable on the
-          # dispatch path -- a time bound that could never fail. Expiry is
-          # ENFORCED by `granted?/3` above; carrying it here is defence in
-          # depth, and it keeps the token id untouched so replay is unaffected.
-          authority =
-            Authority.from_verified_identity(
-              auth_identity,
-              capability_id,
-              grant_expires_at(module, subject, capability_id, broker_opts)
-            )
+        case safe_granted?(module, subject, capability_id, broker_opts) do
+          :unavailable ->
+            {nil, :authority_broker_unavailable}
 
-          {%{authority | admitted_by: {module, broker_opts}}, :grant_standing}
-        else
-          {nil, :no_standing_grant}
+          true ->
+            # Deliberately the same constructor, and therefore the same
+            # deterministic `grant_token_id/2` token id, as before this fix --
+            # `AshA2A.Command.fingerprint/1` stability, and with it CommandBus
+            # replay detection for authenticated callers, depends on it.
+            #
+            # The grant's real `expires_at` is carried onto the synthesized
+            # authority. Without it the minted authority was always
+            # `expires_at: nil`, which made `Authority.admits?/2`'s own
+            # `not expired?(authority)` check structurally unreachable on the
+            # dispatch path -- a time bound that could never fail. Expiry is
+            # ENFORCED by `granted?/3` above; carrying it here is defence in
+            # depth, and it keeps the token id untouched so replay is unaffected.
+            authority =
+              Authority.from_verified_identity(
+                auth_identity,
+                capability_id,
+                grant_expires_at(module, subject, capability_id, broker_opts)
+              )
+
+            {%{authority | admitted_by: {module, broker_opts}}, :grant_standing}
+
+          _not_granted ->
+            {nil, :no_standing_grant}
         end
 
       :error ->
@@ -497,6 +531,35 @@ defmodule AshA2A.Authority.Grant do
         {nil, :no_authority_broker_configured}
     end
   end
+
+  # Fail closed: a broker that raises/exits/throws on the dispatch path is an
+  # unanswerable grant question -- refused, never a crash of the caller and
+  # never an admission. Only a literal `true` admits.
+  defp safe_granted?(module, subject, capability_id, broker_opts) do
+    module.granted?(subject, capability_id, broker_opts) == true
+  rescue
+    _ -> :unavailable
+  catch
+    _kind, _reason -> :unavailable
+  end
+
+  # Lifecycle broker calls (issue/revoke/renew): an unavailable broker is a
+  # typed refusal, not an exit into the caller.
+  defp safe_broker_call(fun) do
+    fun.()
+  rescue
+    _ -> {:error, %{reason: :authority_broker_unavailable}}
+  catch
+    _kind, _reason -> {:error, %{reason: :authority_broker_unavailable}}
+  end
+
+  defp refusal_reason(refusal) when is_map(refusal), do: Map.get(refusal, :reason)
+
+  defp refusal_reason(refusal) when is_list(refusal) do
+    if Keyword.keyword?(refusal), do: Keyword.get(refusal, :reason), else: nil
+  end
+
+  defp refusal_reason(_other), do: nil
 
   defp resolve_broker(opts) do
     case Keyword.get(opts, :broker) || Application.get_env(:ash_a2a, :authority_broker) do

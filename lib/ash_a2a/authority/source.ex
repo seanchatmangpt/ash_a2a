@@ -18,7 +18,8 @@ defmodule AshA2A.Authority.Source do
   @callback check(term(), String.t(), term(), keyword()) ::
               :ok | {:ok, term()} | :deny | {:deny, term()}
 
-  @doc "Refusal-vocabulary surface for architecture scanners."
+  @doc false
+  @spec __sa2a_refusal_codes__() :: %{atom() => atom()}
   def __sa2a_refusal_codes__,
     do: %{insufficient_authority: :refused_authority, invalid_source_return: :refused_meta_rigor}
 

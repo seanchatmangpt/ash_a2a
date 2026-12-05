@@ -110,6 +110,24 @@ defmodule AshA2A.DispatchHooksTest do
     assert {:error, {:pre_dispatch_hook, {:pre_hook, :hook_unresolved}}} =
              AshA2A.Dispatcher.dispatch(:ping, msg(), Item)
   end
+
+  test "hook mapped to a missing module or missing function fails closed, not raises" do
+    Application.put_env(:ash_a2a, :dispatch_hooks, %{
+      pre_hook: {AshA2A.DispatchHooksFixtures.NoSuchModule, :pre},
+      post_hook: {Hooks, :post}
+    })
+
+    assert {:error, {:pre_dispatch_hook, {:pre_hook, :hook_unresolved}}} =
+             AshA2A.Dispatcher.dispatch(:ping, msg(), Item)
+
+    Application.put_env(:ash_a2a, :dispatch_hooks, %{
+      pre_hook: {Hooks, :no_such_function},
+      post_hook: {Hooks, :post}
+    })
+
+    assert {:error, {:pre_dispatch_hook, {:pre_hook, :hook_unresolved}}} =
+             AshA2A.Dispatcher.dispatch(:ping, msg(), Item)
+  end
 end
 
 defmodule AshA2A.DisabledGateTopologyTest do
