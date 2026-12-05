@@ -106,7 +106,7 @@ defmodule AshA2A.FuzzJSONGuardTest do
 
   test "invalid UTF-8 and out-of-range floats yield an error tuple, not a raise" do
     assert {:error, _} = JSONGuard.decode(<<?[, ?", 255, 254, ?", ?]>>)
-    assert match?({:ok, _}, {:ok, JSONGuard.decode(~s({"n":1e999999999}))})
-    assert match?({:ok, _}, {:ok, JSONGuard.decode(~s({"n":-1e999999999}))})
+    assert {:error, %Jason.DecodeError{}} = JSONGuard.decode(~s({"n":1e999999999}))
+    assert {:error, %Jason.DecodeError{}} = JSONGuard.decode(~s({"n":-1e999999999}))
   end
 end

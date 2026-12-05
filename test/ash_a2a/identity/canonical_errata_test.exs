@@ -7,36 +7,34 @@ defmodule AshA2A.Identity.CanonicalErrataTest do
   alias AshA2A.Identity.Canonical
 
   @max 9_007_199_254_740_991
+  @python3_skip if System.find_executable("python3"),
+                  do: false,
+                  else: "python3 not on PATH; ERR7-F-1 independent recompute not run"
 
+  @tag skip: @python3_skip
   test "ERR7-F-1 vectors are byte-equal to an independent python3 recompute" do
-    case System.find_executable("python3") do
-      nil ->
-        IO.puts("[SKIP] python3 not on PATH; ERR7-F-1 independent recompute not run")
+    vectors = [
+      %{"b" => 1, "a" => [1, 2, %{"z" => nil, "y" => true}], "é" => "x"},
+      %{"" => "", "10" => 1, "9" => 2, "a" => "€\"\\\n"},
+      [@max, -@max, 0]
+    ]
 
-      py ->
-        vectors = [
-          %{"b" => 1, "a" => [1, 2, %{"z" => nil, "y" => true}], "é" => "x"},
-          %{"" => "", "10" => 1, "9" => 2, "a" => "€\"\\\n"},
-          [@max, -@max, 0]
-        ]
-
-        for v <- vectors do
-          {:ok, ours} = Canonical.encode(v)
-          path = Path.join(System.tmp_dir!(), "lane19_#{System.unique_integer([:positive])}.json")
-          File.write!(path, Jason.encode!(v))
-          {out, 0} = run_py(py, path)
-          File.rm(path)
-          assert out == ours
-        end
+    for v <- vectors do
+      {:ok, ours} = Canonical.encode(v)
+      path = Path.join(System.tmp_dir!(), "lane19_#{System.unique_integer([:positive])}.json")
+      File.write!(path, Jason.encode!(v))
+      {out, 0} = run_py(path)
+      File.rm(path)
+      assert out == ours
     end
   end
 
-  defp run_py(py, path) do
+  defp run_py(path) do
     code =
       "import sys,json;sys.stdout.write(json.dumps(json.load(open(sys.argv[1],encoding='utf-8'))," <>
         "sort_keys=True,separators=(',',':'),ensure_ascii=False))"
 
-    System.cmd(py, ["-c", code, path])
+    System.cmd("python3", ["-c", code, path])
   end
 
   test "ERR7-F-2 floats are rejected with a typed error" do

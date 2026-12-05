@@ -15,11 +15,11 @@ defmodule AshA2A.Replan.AshPPlanPortParityCourtTest do
 
   P16 NOTE (upstream in-flight): the authorization seam (ash_pplan facade,
   P16) is in-flight upstream. Today `AshPPlan.SA2A.Refusal` carries a closed
-  vocabulary with NO auth-class code, so every typed refusal below maps to
-  the A2A task state `:rejected` (refused at admission, terminal). Post-P16,
-  a facade-level auth-class refusal would map to `:auth_required` (parked
-  resumable). Where a post-P16 world changes the expected task state, the
-  affected assertion is marked skip-loud pending upstream landing.
+  vocabulary with NO auth-class code (actively asserted below), so every typed
+  refusal in this court maps to the A2A task state `:rejected` (refused at
+  admission, terminal). Post-P16, a facade-level auth-class refusal would map
+  to `:auth_required` (parked resumable), which will trip the active guard
+  when upstream expands `AshPPlan.SA2A.Refusal.codes/0`.
   """
 
   use ExUnit.Case, async: true
@@ -302,22 +302,15 @@ defmodule AshA2A.Replan.AshPPlanPortParityCourtTest do
     end
   end
 
-  describe "P16 authorization seam (skip-loud pending upstream)" do
-    # P16 is in-flight upstream: the ash_pplan facade may introduce auth-class
-    # refusals through this port. In that post-P16 world these expectations
-    # change; they are asserted as explicit loud skips, never silent passes.
-    @describetag :skip_p16_pending
+  describe "P16 authorization seam (active closed-vocabulary guard)" do
+    test "AshPPlan.SA2A.Refusal.codes/0 has no auth-class codes today (every refusal maps to :rejected)" do
+      codes = AshPPlan.SA2A.Refusal.codes()
 
-    @tag skip:
-           "P16-PENDING: ash_pplan dep has no auth-class code in AshPPlan.SA2A.Refusal.codes/0 " <>
-             "(re-checked this lane)"
-    test "SKIP-LOUD [P16-PENDING]: post-P16 auth-class refusal would map to :auth_required (resumable), not :rejected" do
-      # Named skip with the typed reason, never a silent vacuous pass.
-      # P16 authorization seam is not landed in the ash_pplan dep 26.10.3:
-      # no auth-class code exists in AshPPlan.SA2A.Refusal.codes/0, so
-      # asserting the :auth_required mapping today would be a tautology.
-      # Re-enable when the facade lands.
-      :ok
+      for auth_code <- [:unauthorized, :auth_required, :forbidden, :unauthenticated] do
+        refute auth_code in codes,
+               "upstream P16 landed #{inspect(auth_code)} in AshPPlan.SA2A.Refusal.codes/0; " <>
+                 "update this court to assert :auth_required task-state mapping"
+      end
     end
   end
 end
