@@ -34,14 +34,25 @@ defmodule AshA2A.Chicago.Release.CompositionLockTest do
       %{lock: CompositionLock.build!()}
     end
 
-    defp mix_lock_has_package?(name) do
-      {raw, _bindings} =
+    defp mix_lock_entries do
+      {:%{}, _meta, pairs} =
         Path.join(File.cwd!(), "mix.lock")
         |> File.read!()
         |> Code.string_to_quoted!(emit_warnings: false)
-        |> Code.eval_quoted()
 
-      Map.has_key?(raw, String.to_atom(name))
+      Map.new(pairs, fn {key, value_ast} ->
+        {normalize_lock_key(key), ast_tuple_elements(value_ast)}
+      end)
+    end
+
+    defp normalize_lock_key(key) when is_atom(key), do: Atom.to_string(key)
+    defp normalize_lock_key(key) when is_binary(key), do: key
+
+    defp ast_tuple_elements({:{}, _meta, elements}) when is_list(elements), do: elements
+    defp ast_tuple_elements({left, right}), do: [left, right]
+
+    defp mix_lock_has_package?(name) do
+      Map.has_key?(mix_lock_entries(), name)
     end
 
     test "tracked_dependencies pins real {version, checksum} for every tracked package present in mix.lock",
@@ -68,24 +79,19 @@ defmodule AshA2A.Chicago.Release.CompositionLockTest do
       end
     end
 
-    test "tracked_dependencies matches this repo's real mix.lock read independently via Code.eval_file/1",
+    test "tracked_dependencies matches this repo's real mix.lock read independently via static AST inspection",
          %{lock: lock} do
-      {raw, _bindings} =
-        Path.join(File.cwd!(), "mix.lock")
-        |> File.read!()
-        |> Code.string_to_quoted!(emit_warnings: false)
-        |> Code.eval_quoted()
+      raw = mix_lock_entries()
 
       for package <- ~w(ash a2a ekv wasmex rdf) do
-        entry = Map.get(raw, String.to_atom(package))
+        entry = Map.get(raw, package)
         pin = lock.tracked_dependencies[package]
 
         case entry do
           nil ->
             assert pin == %{"version" => nil, "checksum" => nil}
 
-          entry when is_tuple(entry) ->
-            values = Tuple.to_list(entry)
+          values when is_list(values) ->
             assert pin["version"] == Enum.at(values, 2)
             assert pin["checksum"] == List.last(values)
         end
