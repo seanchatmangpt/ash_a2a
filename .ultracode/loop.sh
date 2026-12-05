@@ -37,7 +37,9 @@ subject() {
 }
 
 run_swarm() {
-  local cycle="$1" mode="$2" dir="$RUN/cycle-$(printf '%02d' "$cycle")"
+  local cycle="$1" mode="$2"
+  local dir
+  dir="$RUN/cycle-$(printf '%02d' "$cycle")"
   mkdir -p "$dir"
   subject > "$dir/subject.start"
   {

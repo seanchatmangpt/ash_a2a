@@ -61,7 +61,6 @@ import time
 import uuid
 
 import httpx
-import pytest
 
 from tck.transport.grpc_client import GrpcClient
 from tck.transport.http_json_client import HttpJsonClient

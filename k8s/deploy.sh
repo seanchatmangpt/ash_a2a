@@ -139,7 +139,7 @@ fi
 echo "== REAL egress deny-by-default falsifier passed (NetworkPolicy enforcement confirmed, not assumed) ==" >&2
 
 echo "== Real swarm-dispatch probe (from pod 0, against real peer pods) ==" >&2
-PODS=($(kubectl -n ash-a2a-swarm get pods -l app=ash-a2a-swarm -o jsonpath='{.items[*].metadata.name}'))
+read -r -a PODS <<< "$(kubectl -n ash-a2a-swarm get pods -l app=ash-a2a-swarm -o jsonpath='{.items[*].metadata.name}')"
 echo "Real pods: ${PODS[*]}" >&2
 
 # No sleep: readiness (SWARM_MIN_PEERS=1) already means each pod has
