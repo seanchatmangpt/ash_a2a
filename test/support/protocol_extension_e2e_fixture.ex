@@ -25,6 +25,7 @@ defmodule AshA2A.Test.ProtocolExtensionE2EFixture.Passport do
   @uri "https://test.ash_a2a.example/ext/passport/v1"
 
   @doc "The stable URI advertised by this extension."
+  @impl AshA2A.Protocol.Extension
   @spec uri() :: String.t()
   def uri, do: @uri
 

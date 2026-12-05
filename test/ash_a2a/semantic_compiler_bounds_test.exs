@@ -51,13 +51,13 @@ defmodule AshA2A.Semantic.CompilerBoundsTest do
   test "text at the ceiling reaches the model" do
     text = String.duplicate("c", 64)
 
-    assert {:error, _} =
+    # Final state: the model's own error surfaces as the compile result, which
+    # is distinct from the bounds refusal (the model really ran).
+    assert {:error, %{code: :semantic_compilation_failed, detail: :stop_after_count}} =
              Compiler.compile(Echo, text,
                generate_object: counting_generate(),
                max_text_bytes: 64
              )
-
-    assert_received :model_called
   end
 
   test "the default ceiling is 16 KiB" do

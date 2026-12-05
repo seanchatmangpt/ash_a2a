@@ -95,10 +95,9 @@ defmodule AshA2A.GraphLaw.WasmexSession do
 
   @impl true
   def open(opts \\ []) do
-    with :ok <- available?(opts) do
-      path = Runtime.wasm_path(opts)
-      bytes = File.read!(path)
-
+    with :ok <- available?(opts),
+         path = Runtime.wasm_path(opts),
+         {:ok, bytes} <- read_wasm(path) do
       case start_instance(bytes, path, opts) do
         {:ok, pid, digest, import_names} ->
           {:ok, store} = Wasmex.store(pid)
@@ -130,6 +129,13 @@ defmodule AshA2A.GraphLaw.WasmexSession do
         {:error, reason} ->
           {:error, %{code: :wasmex_instantiate_failed, reason: inspect(reason), path: path}}
       end
+    end
+  end
+
+  defp read_wasm(path) do
+    case File.read(path) do
+      {:ok, bytes} -> {:ok, bytes}
+      {:error, posix} -> {:error, %{code: :wasm_unreadable, reason: posix, path: path}}
     end
   end
 

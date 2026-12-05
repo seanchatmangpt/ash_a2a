@@ -90,14 +90,14 @@ defmodule AshA2A.Planning.HddlDeterministicSynthesis do
              task_sequence: admitted.task_calls
            ),
          {:ok, decoded} <- HddlSolver.solve(domain_text, problem_text, solver_opts),
-         hddl_text <- domain_text <> "\n" <> problem_text,
-         envelope <- build_envelope(admitted, hddl_text, decoded),
+         hddl_text = domain_text <> "\n" <> problem_text,
+         envelope = build_envelope(admitted, hddl_text, decoded),
          {:ok, candidate} <-
            Planning.from_envelope(resource_or_domain, envelope,
              planner: :hddl_solver,
              formalism: :hddl
            ),
-         source <- Source.new(hddl_text, source_opts(admitted)),
+         source = Source.new(hddl_text, source_opts(admitted)),
          {:ok, structs} <- GoalFacts.to_semantic_structs(admitted, source),
          {:ok, package} <-
            ExecutionPackage.new(

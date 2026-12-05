@@ -22,7 +22,7 @@ defmodule AshA2A.Verifiers.VerifySkills do
        DslError at `[:a2a, <skill_name>, :argument_mapping]` with code
        `refused_argument_mapping_target`.
     3. Argument types are JSON-Schema-serializable. Known non-serializable
-       types (`:term`, `:struct`, `:function`, ...) are a compile-time
+       types (`:term`, `:function`, `:mfa`, ...) are a compile-time
        DslError at `[:a2a, <skill_name>, :arguments]` with code
        `refused_type_not_json_serializable`; unknown/custom module types
        produce a compile-time WARNING in the `{:warn, ...}` style of
@@ -45,7 +45,6 @@ defmodule AshA2A.Verifiers.VerifySkills do
   # never honestly describe it to a remote agent.
   @known_unserializable [
     :term,
-    :struct,
     :function,
     :mfa,
     :module,
@@ -57,7 +56,7 @@ defmodule AshA2A.Verifiers.VerifySkills do
     :reference
   ]
 
-  # The serializable set: string, integer, number, boolean, map/keyword,
+  # The serializable set: string, integer, number, boolean, map/keyword/struct,
   # array, date/datetime/utc_datetime, uuid, atom-as-string.
   @serializable_atoms [
     :string,
@@ -70,17 +69,29 @@ defmodule AshA2A.Verifiers.VerifySkills do
     :uuid,
     :atom,
     :map,
+    :struct,
     :keyword
   ]
 
   @impl true
   def verify(dsl_state) do
-    overrides = Verifier.get_persisted(dsl_state, :ash_a2a_skill_overrides, [])
+    case Verifier.get_persisted(dsl_state, :ash_a2a_subject_kind) do
+      kind when kind in [:resource, :domain] ->
+        overrides = Verifier.get_persisted(dsl_state, :ash_a2a_skill_overrides, [])
 
-    with :ok <- validate_actions(overrides, dsl_state) do
-      (Enum.flat_map(overrides, &check_skill(&1, dsl_state)) ++
-         default_projected_results(overrides, dsl_state))
-      |> summarize(dsl_state)
+        (Enum.flat_map(overrides, &check_skill(&1, dsl_state)) ++
+           default_projected_results(overrides, dsl_state))
+        |> summarize(dsl_state)
+
+      other ->
+        {:error,
+         Spark.Error.DslError.exception(
+           module: Verifier.get_persisted(dsl_state, :module),
+           path: [:a2a],
+           message:
+             "refused_subject_kind_unknown: persisted :ash_a2a_subject_kind is " <>
+               "#{inspect(other)}, expected :resource or :domain; refusing to guess"
+         )}
     end
   end
 
@@ -147,25 +158,7 @@ defmodule AshA2A.Verifiers.VerifySkills do
     end
   end
 
-  # -- Check 1: action existence / publicity, via the existing validator --
-
-  defp validate_actions(overrides, dsl_state) do
-    case AshA2A.CapabilityIndex.Validator.validate(overrides) do
-      :ok ->
-        :ok
-
-      {:error, refusals} ->
-        {:error,
-         Spark.Error.DslError.exception(
-           module: Verifier.get_persisted(dsl_state, :module),
-           path: [:a2a],
-           message: Enum.map_join(refusals, "; ", &"#{&1.code}: #{&1.detail}"),
-           location: first_override_location(dsl_state, overrides)
-         )}
-    end
-  end
-
-  # -- Checks 2-4, per skill --
+  # -- Checks 1-4, per skill --
 
   # Returns a list of {:error, %Spark.Error.DslError{}} | {:warn, message}.
   defp check_skill(skill, dsl_state) do
@@ -183,6 +176,9 @@ defmodule AshA2A.Verifiers.VerifySkills do
           |> Enum.flat_map(&type_result(skill, &1, dsl_state))
 
         type_results ++
+          consequence_floor_result(skill, action, dsl_state) ++
+          deprecated_argument_result(skill) ++
+          duplicate_mapping_result(skill, dsl_state) ++
           argument_mapping_result(skill, action, dsl_state) ++
           lease_authorizer_result(skill, resource, dsl_state, resource_subject?) ++
           on_cancel_result(skill, dsl_state) ++
@@ -268,9 +264,14 @@ defmodule AshA2A.Verifiers.VerifySkills do
   defp on_cancel_result(%{on_cancel: on_cancel} = skill, dsl_state) do
     {module, function, arity} =
       case on_cancel do
-        {m, f, extra} when is_list(extra) -> {m, f, 3 + length(extra)}
-        m when is_atom(m) -> {m, :on_cancel, 3}
-        _ -> {nil, nil, nil}
+        {m, f, extra} when is_atom(m) and is_atom(f) and is_list(extra) ->
+          {m, f, 3 + length(extra)}
+
+        m when is_atom(m) ->
+          {m, :on_cancel, 3}
+
+        _ ->
+          {nil, nil, nil}
       end
 
     on_cancel_check(skill, dsl_state, module, function, arity)
@@ -369,6 +370,62 @@ defmodule AshA2A.Verifiers.VerifySkills do
     _ -> nil
   end
 
+  # SEC-04 re-check against the FINAL action: the transformer cannot resolve
+  # the action type when Ash has not yet materialized `defaults` actions.
+  defp consequence_floor_result(%{consequence: :observe} = skill, %{type: type}, dsl_state)
+       when type in [:create, :update, :destroy] do
+    [
+      {:error,
+       Spark.Error.DslError.exception(
+         module: Verifier.get_persisted(dsl_state, :module),
+         path: [:a2a, skill.name, :consequence],
+         message:
+           "observe_on_mutating_action: skill #{inspect(skill.name)} declares " <>
+             "`consequence: :observe` on #{inspect(type)} action `#{skill.action}`. " <>
+             "A mutating action may be raised to :external_do or :unknown but never " <>
+             "lowered to :observe, which would skip authority, CommandBus admission, " <>
+             "receipts and the BRCE anchor.",
+         location: Spark.Dsl.Entity.anno(skill)
+       )}
+    ]
+  end
+
+  defp consequence_floor_result(_skill, _action, _dsl_state), do: []
+
+  defp deprecated_argument_result(%{arguments: [_ | _]} = skill) do
+    [
+      {:warn,
+       "skill #{inspect(skill.name)} uses the deprecated nested `argument` entity; it is " <>
+         "ignored by capability compilation (arguments are derived from the Ash action). " <>
+         "Remove it."}
+    ]
+  end
+
+  defp deprecated_argument_result(_skill), do: []
+
+  defp duplicate_mapping_result(skill, dsl_state) do
+    targets = skill |> Map.get(:argument_mapping, %{}) |> Map.values()
+
+    case targets -- Enum.uniq(targets) do
+      [] ->
+        []
+
+      [dup | _] ->
+        [
+          {:error,
+           Spark.Error.DslError.exception(
+             module: Verifier.get_persisted(dsl_state, :module),
+             path: [:a2a, skill.name, :argument_mapping],
+             message:
+               "refused_argument_mapping_duplicate_target: skill #{inspect(skill.name)} " <>
+                 "maps more than one wire argument to #{inspect(dup)}; each action " <>
+                 "argument may be the target of at most one wire name",
+             location: Spark.Dsl.Entity.anno(skill)
+           )}
+        ]
+    end
+  end
+
   defp argument_mapping_result(skill, action, dsl_state) do
     targets = skill |> Map.get(:argument_mapping, %{}) |> Map.values()
     real_names = real_argument_names(action)
@@ -399,6 +456,7 @@ defmodule AshA2A.Verifiers.VerifySkills do
     argument_names =
       action
       |> Map.get(:arguments, [])
+      |> Enum.filter(&Map.get(&1, :public?, true))
       |> Enum.map(& &1.name)
 
     accept_names =
@@ -533,9 +591,26 @@ defmodule AshA2A.Verifiers.VerifySkills do
   defp classify_type(Ash.Type.Struct), do: :serializable
   defp classify_type(Ash.Type.Atom), do: :serializable
   defp classify_type(Ash.Type.NewBase), do: :serializable
+  defp classify_type(Ash.Type.UtcDatetime), do: :serializable
+  defp classify_type(Ash.Type.UtcDatetimeUsec), do: :serializable
+  defp classify_type(Ash.Type.NaiveDatetime), do: :serializable
+  defp classify_type(Ash.Type.Duration), do: :serializable
+  defp classify_type(Ash.Type.Keyword), do: :serializable
 
   defp classify_type(Ash.Type.Term),
     do: {:unserializable, "Ash.Type.Term values have no JSON representation"}
+
+  defp classify_type(Ash.Type.Module),
+    do: {:unserializable, "Ash.Type.Module values have no JSON representation"}
+
+  defp classify_type(Ash.Type.Function),
+    do: {:unserializable, "Ash.Type.Function values have no JSON representation"}
+
+  defp classify_type(Ash.Type.Tuple),
+    do: {:unserializable, "Ash.Type.Tuple values have no JSON representation"}
+
+  defp classify_type(Ash.Type.Regex),
+    do: {:unserializable, "Ash.Type.Regex values have no JSON representation"}
 
   # map/keyword with structured values: serializable.
   defp classify_type({container, _inner}) when container in [:map, :keyword, :keyword_list] do
@@ -608,16 +683,5 @@ defmodule AshA2A.Verifiers.VerifySkills do
            location: first.location
          )}
     end
-  end
-
-  defp first_override_location(dsl_state, [first | _]) do
-    case Spark.Dsl.Entity.anno(first) do
-      nil -> Spark.Dsl.Transformer.get_section_anno(dsl_state, [:a2a])
-      anno -> anno
-    end
-  end
-
-  defp first_override_location(dsl_state, []) do
-    Spark.Dsl.Transformer.get_section_anno(dsl_state, [:a2a])
   end
 end

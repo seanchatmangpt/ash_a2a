@@ -303,6 +303,31 @@ defmodule AshA2A.Semantic.Envelope do
   def to_json(%__MODULE__{} = envelope), do: envelope |> to_map() |> Jason.encode!()
 
   @doc """
+  Non-raising serialization to a JSON binary.
+
+  Returns `{:ok, json}` (byte-identical to `to_json/1`) or
+  `{:error, :envelope_not_encodable}` when the envelope carries a term Jason
+  cannot encode (tuples, pids, invalid UTF-8, ...).
+
+      iex> env = %AshA2A.Semantic.Envelope{envelope_id: "urn:uuid:1", kind: "k", standing: :candidate, standing_history: []}
+      iex> {:ok, json} = AshA2A.Semantic.Envelope.encode_json(env)
+      iex> json == AshA2A.Semantic.Envelope.to_json(env)
+      true
+      iex> bad = %{env | subjects: [self()]}
+      iex> AshA2A.Semantic.Envelope.encode_json(bad)
+      {:error, :envelope_not_encodable}
+  """
+  @spec encode_json(t()) :: {:ok, String.t()} | {:error, :envelope_not_encodable}
+  def encode_json(%__MODULE__{} = envelope) do
+    case envelope |> to_map() |> Jason.encode() do
+      {:ok, json} -> {:ok, json}
+      {:error, _} -> {:error, :envelope_not_encodable}
+    end
+  rescue
+    _ -> {:error, :envelope_not_encodable}
+  end
+
+  @doc """
   Builds one evidenced standing-history entry.
 
   This is a **pure entry constructor**: it returns a map, it does not touch an
@@ -324,7 +349,7 @@ defmodule AshA2A.Semantic.Envelope do
       from: from,
       to: to,
       at: DateTime.utc_now() |> DateTime.to_iso8601(),
-      evidence_keys: evidence |> Map.keys() |> Enum.map(&to_string/1) |> Enum.sort(),
+      evidence_keys: evidence |> Map.keys() |> Enum.map(&key_string/1) |> Enum.sort(),
       evidence_digest: evidence_digest(evidence)
     }
   end
@@ -346,13 +371,18 @@ defmodule AshA2A.Semantic.Envelope do
     payload =
       evidence
       |> Enum.map(fn {key, value} ->
-        "#{key}=#{inspect(value, limit: :infinity, printable_limit: :infinity)}"
+        "#{key_string(key)}=#{inspect(value, limit: 50, printable_limit: 4096)}"
       end)
       |> Enum.sort()
       |> Enum.join("\n")
 
     "sha256:" <> Base.encode16(:crypto.hash(:sha256, payload), case: :lower)
   end
+
+  # Total key stringifier: String.Chars types pass through, others are inspected.
+  defp key_string(key) when is_binary(key), do: key
+  defp key_string(key) when is_atom(key) or is_number(key), do: to_string(key)
+  defp key_string(key), do: inspect(key, limit: 50, printable_limit: 4096)
 
   # --- validation ---------------------------------------------------------
 

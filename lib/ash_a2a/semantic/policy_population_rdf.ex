@@ -44,9 +44,37 @@ defmodule AshA2A.Semantic.PolicyPopulationRDF do
     "urn:sa2a:policy-population:" <> digest_hex(PolicyPopulation.digest(population))
   end
 
-  @doc "Project the population into lossless public-vocabulary triples."
+  @doc """
+  Project the population into lossless public-vocabulary triples.
+
+  Non-raising form: returns `{:error, :policy_population_not_encodable}` when the
+  canonical transport map cannot be JSON-encoded.
+  """
+  @spec project(PolicyPopulation.t()) ::
+          {:ok, [triple()]} | {:error, :policy_population_not_encodable}
+  def project(%PolicyPopulation{} = population) do
+    case Jason.encode(PolicyPopulation.to_map(population)) do
+      {:ok, json} -> {:ok, build_triples(population, json)}
+      {:error, _} -> {:error, :policy_population_not_encodable}
+    end
+  end
+
+  @doc """
+  Project the population into lossless public-vocabulary triples.
+
+  Public signature is a bare list (existing callers cannot take an error tuple), so an
+  unencodable population raises `ArgumentError`; use `project/1` or `to_turtle/1` for the
+  typed `{:error, :policy_population_not_encodable}` path.
+  """
   @spec to_triples(PolicyPopulation.t()) :: [triple()]
   def to_triples(%PolicyPopulation{} = population) do
+    case project(population) do
+      {:ok, triples} -> triples
+      {:error, reason} -> raise ArgumentError, "policy population: #{reason}"
+    end
+  end
+
+  defp build_triples(population, json) do
     root = population_iri(population)
     population_digest = PolicyPopulation.digest(population)
 
@@ -54,7 +82,7 @@ defmodule AshA2A.Semantic.PolicyPopulationRDF do
       triple(root, @rdf_type, iri(@prov_entity)),
       triple(root, @dct_type, literal("policy_population")),
       triple(root, @dct_identifier, literal(population_digest)),
-      triple(root, @rdf_value, literal(Jason.encode!(PolicyPopulation.to_map(population))))
+      triple(root, @rdf_value, literal(json))
     ]
 
     evidence =
@@ -114,11 +142,11 @@ defmodule AshA2A.Semantic.PolicyPopulationRDF do
   end
 
   @doc "Serialize and independently parse-back verify the Turtle document."
-  @spec to_turtle(PolicyPopulation.t()) :: {:ok, String.t()} | {:error, map()}
+  @spec to_turtle(PolicyPopulation.t()) ::
+          {:ok, String.t()} | {:error, map() | :policy_population_not_encodable}
   def to_turtle(%PolicyPopulation{} = population) do
-    triples = to_triples(population)
-
-    with {:ok, document} <- Serialize.to_turtle(triples, compact: false),
+    with {:ok, triples} <- project(population),
+         {:ok, document} <- Serialize.to_turtle(triples, compact: false),
          {:ok, _count} <- Serialize.verify(triples, document, format: :turtle) do
       {:ok, document}
     end

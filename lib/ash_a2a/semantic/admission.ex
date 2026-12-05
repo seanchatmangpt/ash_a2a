@@ -27,10 +27,10 @@ defmodule AshA2A.Semantic.Admission do
   # own "Activist-Pressured" framing or "working group" language).
   @real_entity_suffix_pattern ~r/\b(Inc\.?|Corp\.?|Corporation|LLC|L\.L\.C\.|Ltd\.?|PLC|N\.V\.|S\.A\.|AG|GmbH)\b/
 
-  defp real_named_entity_suffix?(label) when is_binary(label),
-    do: Regex.match?(@real_entity_suffix_pattern, label)
+  defp real_named_entity_suffix?(label, %Regex{} = pattern) when is_binary(label),
+    do: Regex.match?(pattern, label)
 
-  defp real_named_entity_suffix?(_), do: false
+  defp real_named_entity_suffix?(_, _), do: false
 
   @required %{
     entities: ~w(id kind type label source_quote),
@@ -44,12 +44,15 @@ defmodule AshA2A.Semantic.Admission do
     exclusions: ~w(id kind description source_quote)
   }
 
-  def admit(%Source{} = source, %IR{} = ir) do
+  def admit(%Source{} = source, %IR{} = ir, opts \\ []) do
+    entity_label_pattern =
+      Keyword.get(opts, :entity_label_denylist_pattern, @real_entity_suffix_pattern)
+
     with :ok <- fence(ir),
          :ok <- source_match(source, ir),
          :ok <- require_goal(ir),
          :ok <- unique_ids(ir),
-         :ok <- validate_items(source, ir) do
+         :ok <- validate_items(source, ir, entity_label_pattern) do
       {:ok, IrAdmissionSeal.mint(%{ir | standing: :admitted})}
     end
     |> emit_admission(source, ir)
@@ -118,16 +121,16 @@ defmodule AshA2A.Semantic.Admission do
     end
   end
 
-  defp validate_items(source, ir) do
+  defp validate_items(source, ir, entity_label_pattern) do
     Enum.reduce_while(IR.items(ir), :ok, fn {field, item}, :ok ->
-      case validate_item(source, field, item) do
+      case validate_item(source, field, item, entity_label_pattern) do
         :ok -> {:cont, :ok}
         {:error, _} = result -> {:halt, result}
       end
     end)
   end
 
-  defp validate_item(%Source{text: text}, field, item) when is_map(item) do
+  defp validate_item(%Source{text: text}, field, item, entity_label_pattern) when is_map(item) do
     required = Map.get(@required, field, ~w(id kind source_quote))
     missing = Enum.reject(required, &(is_binary(Map.get(item, &1)) and Map.get(item, &1) != ""))
     quote = Map.get(item, "source_quote", "")
@@ -142,7 +145,8 @@ defmodule AshA2A.Semantic.Admission do
       field == :authorities and Map.get(item, "mode") not in ["described", "denied", "unknown"] ->
         error(:authority_grant_not_admissible)
 
-      field == :entities and real_named_entity_suffix?(Map.get(item, "label")) ->
+      field == :entities and
+          real_named_entity_suffix?(Map.get(item, "label"), entity_label_pattern) ->
         error(:real_named_entity_not_admissible, Map.get(item, "id"))
 
       invented = invented_namespace_term(field, item) ->
@@ -153,7 +157,7 @@ defmodule AshA2A.Semantic.Admission do
     end
   end
 
-  defp validate_item(_, field, _), do: error(:semantic_item_invalid, field)
+  defp validate_item(_, field, _, _), do: error(:semantic_item_invalid, field)
 
   # RFC-SA2A-002 §81 (SA2A-LLM-003): the ontology terms `Ontology.from_ir/1`
   # expands -- an entity `type` and a relation `predicate` -- must not name a

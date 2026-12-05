@@ -73,7 +73,15 @@ defmodule AshA2A.Semantic.RootManifest.LawCorpus do
     absolute = Path.join(root, relative)
 
     File.mkdir_p!(Path.dirname(absolute))
-    File.write!(absolute, bytes)
+    # Atomic: a content-addressed doc must never exist truncated under its hash name.
+    tmp = "#{absolute}.tmp-#{System.unique_integer([:positive])}"
+
+    try do
+      File.write!(tmp, bytes)
+      File.rename!(tmp, absolute)
+    after
+      File.rm(tmp)
+    end
 
     [id: id || "urn:ash-a2a:law:#{kind}:#{short}", kind: kind, path: relative]
   end

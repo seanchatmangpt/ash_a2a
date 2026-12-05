@@ -4,6 +4,11 @@
 
 ExUnit.start(exclude: [:external_api, :benchmark])
 
+# Suite-wide egress opt-out: ~47 existing tests fetch cards/JWKS/discovery from
+# real loopback servers. `test/ash_a2a/protocol/fetch_egress_test.exs` sets the
+# strict policy per test (Application.put_env + on_exit).
+Application.put_env(:ash_a2a, :fetch_policy, require_https: false, block_private_ips: false)
+
 # A real, run-wide `AshA2A.Authority.Broker.InMemory` process, started once
 # here and configured in `config/test.exs` as this suite's
 # `:authority_broker`.

@@ -52,7 +52,7 @@ defmodule AshA2A.Domain.Verifiers.VerifyConfig do
     dsl_state
     |> Spark.Dsl.Verifier.get_entities([:security])
     |> Enum.reduce_while(:ok, fn
-      %AshA2A.Domain.SecurityScheme{name: name, kind: kind}, :ok ->
+      %AshA2A.Domain.SecurityScheme{name: name, kind: kind} = scheme, :ok ->
         if is_atom(kind) and kind in Domain.scheme_kinds() do
           {:cont, :ok}
         else
@@ -63,7 +63,8 @@ defmodule AshA2A.Domain.Verifiers.VerifyConfig do
               path: [:security, name, :kind],
               message:
                 "invalid security scheme kind `#{inspect(kind)}` -- expected one of " <>
-                  inspect(Domain.scheme_kinds())
+                  inspect(Domain.scheme_kinds()),
+              location: Spark.Dsl.Entity.anno(scheme)
             )}}
         end
 
@@ -78,24 +79,33 @@ defmodule AshA2A.Domain.Verifiers.VerifyConfig do
     |> Enum.filter(&match?(%AshA2A.Domain.SecurityScheme{}, &1))
   end
 
-  defp config_error(module, path, message) do
-    {:error, Spark.Error.DslError.exception(module: module, path: path, message: message)}
+  # `location` is the declaring entity's anno when the error is about one entity;
+  # when nil, `Location.locate/2` falls back to the section anno from the path.
+  defp config_error(module, path, message, location \\ nil) do
+    {:error,
+     Spark.Error.DslError.exception(
+       module: module,
+       path: path,
+       message: message,
+       location: location
+     )}
   end
 
   defp verify_unique_scheme_names(dsl_state, module) do
     dsl_state
     |> schemes()
-    |> Enum.frequencies_by(& &1.name)
-    |> Enum.find(fn {_name, count} -> count > 1 end)
+    |> Enum.group_by(& &1.name)
+    |> Enum.find(fn {_name, group} -> length(group) > 1 end)
     |> case do
       nil ->
         :ok
 
-      {name, count} ->
+      {name, [_first, duplicate | _] = group} ->
         config_error(
           module,
           [:security, name],
-          "security scheme `#{inspect(name)}` is declared #{count} times; scheme names must be unique"
+          "security scheme `#{inspect(name)}` is declared #{length(group)} times; scheme names must be unique",
+          Spark.Dsl.Entity.anno(duplicate)
         )
     end
   end
@@ -138,7 +148,8 @@ defmodule AshA2A.Domain.Verifiers.VerifyConfig do
          config_error(
            module,
            [:security, name, field],
-           "security scheme `#{inspect(name)}` of kind `#{inspect(kind)}` requires `#{field}`"
+           "security scheme `#{inspect(name)}` of kind `#{inspect(kind)}` requires `#{field}`",
+           Spark.Dsl.Entity.anno(scheme)
          )}
       end
     end)

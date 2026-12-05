@@ -42,11 +42,16 @@ defmodule AshA2A.Semantic.Episode.Ledger do
   unreadable ledger is never read as headroom. A restarted ledger knows no
   envelope, so every previously issued handle fails closed as
   `:episode_envelope_unknown`.
+
+  Entries are capped at `config :ash_a2a, :max_entries` (default 100_000);
+  the oldest by insertion order are evicted, and an evicted handle fails
+  closed as `:episode_envelope_unknown`.
   """
 
   use GenServer
 
   @call_timeout 30_000
+  @default_max_entries 100_000
 
   @doc false
   def __sa2a_refusal_codes__, do: %{episode_ledger_unavailable: :blocked_resource}
@@ -101,43 +106,77 @@ defmodule AshA2A.Semantic.Episode.Ledger do
        %{code: :episode_ledger_unavailable, detail: inspect(reason, limit: 10), resource: nil}}
 
   @impl true
-  def init(:ok), do: {:ok, %{}}
+  def init(:ok) do
+    max =
+      case Application.get_env(:ash_a2a, :max_entries, @default_max_entries) do
+        n when is_integer(n) and n > 0 -> n
+        _ -> @default_max_entries
+      end
+
+    {:ok, %{entries: %{}, order: :queue.new(), max: max}}
+  end
 
   @impl true
-  def handle_call({:fetch, id}, _from, entries) do
+  def handle_call({:fetch, id}, _from, %{entries: entries} = state) do
     case Map.fetch(entries, id) do
-      {:ok, entry} -> {:reply, {:ok, entry}, entries}
-      :error -> {:reply, unknown(id), entries}
+      {:ok, entry} -> {:reply, {:ok, entry}, state}
+      :error -> {:reply, unknown(id), state}
     end
   end
 
-  def handle_call({:register, %{id: id} = entry}, _from, entries) do
+  def handle_call({:register, %{id: id} = entry}, _from, %{entries: entries} = state) do
     if Map.has_key?(entries, id),
-      do:
-        {:reply, {:error, %{code: :episode_envelope_unknown, detail: {:duplicate, id}}}, entries},
-      else: {:reply, :ok, Map.put(entries, id, entry)}
+      do: {:reply, {:error, %{code: :episode_envelope_unknown, detail: {:duplicate, id}}}, state},
+      else: {:reply, :ok, put_entries(state, %{id => entry})}
   end
 
-  def handle_call({:transact, ids, fun}, _from, entries) do
+  def handle_call({:transact, ids, fun}, _from, %{entries: entries} = state) do
     case Enum.reject(ids, &Map.has_key?(entries, &1)) do
       [] ->
         try do
           case fun.(Map.take(entries, ids)) do
             {:ok, writes, reply} when is_map(writes) ->
-              {:reply, {:ok, reply}, Map.merge(entries, writes)}
+              {:reply, {:ok, reply}, put_entries(state, writes)}
 
             {:error, %{code: _} = refusal} ->
-              {:reply, {:error, refusal}, entries}
+              {:reply, {:error, refusal}, state}
 
             other ->
-              {:reply, unavailable({:malformed_transaction, other}), entries}
+              {:reply, unavailable({:malformed_transaction, other}), state}
           end
         rescue
-          exception -> {:reply, unavailable(Exception.message(exception)), entries}
+          exception ->
+            {:reply, unavailable(AshA2A.Transport.SafeError.redact(exception)), state}
         end
 
       [missing | _] ->
-        {:reply, unknown(missing), entries}
+        {:reply, unknown(missing), state}
+    end
+  end
+
+  # Writes entries, enqueueing new ids by insertion order, then evicts the
+  # oldest ids while the ledger exceeds `max`.
+  defp put_entries(%{entries: entries, order: order, max: max}, writes) do
+    order =
+      writes
+      |> Map.keys()
+      |> Enum.reject(&Map.has_key?(entries, &1))
+      |> Enum.reduce(order, &:queue.in/2)
+
+    evict(%{entries: Map.merge(entries, writes), order: order, max: max})
+  end
+
+  defp evict(%{entries: entries, order: order, max: max} = state) do
+    if map_size(entries) > max do
+      case :queue.out(order) do
+        {{:value, oldest}, rest} ->
+          evict(%{state | entries: Map.delete(entries, oldest), order: rest})
+
+        {:empty, _} ->
+          state
+      end
+    else
+      state
     end
   end
 

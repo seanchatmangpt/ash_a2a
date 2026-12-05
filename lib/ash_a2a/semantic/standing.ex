@@ -1096,7 +1096,16 @@ defmodule AshA2A.Semantic.Standing.Ledger do
         at: System.monotonic_time()
       }
 
-      Agent.update(ledger, fn entries -> entries ++ [entry] end)
+      max = max_entries()
+
+      # Bounded growth: the ledger keeps only the newest `max` entries; the
+      # oldest are dropped first.
+      Agent.update(ledger, fn entries ->
+        entries = entries ++ [entry]
+        drop = length(entries) - max
+        if drop > 0, do: Enum.drop(entries, drop), else: entries
+      end)
+
       {:ok, to}
     else
       {:error, :illegal_standing_transition}
@@ -1133,6 +1142,15 @@ defmodule AshA2A.Semantic.Standing.Ledger do
   defp legal_ledger_edge?(:candidate, :admitted), do: true
 
   defp legal_ledger_edge?(from, to), do: Standing.legal_edge?(from, to)
+
+  @default_max_entries 10_000
+
+  defp max_entries do
+    AshA2A.Semantic.Compiler.bound_or_default(
+      Application.get_env(:ash_a2a, :semantic_standing_ledger_max_entries),
+      @default_max_entries
+    )
+  end
 
   @doc "All recorded transitions, oldest first."
   @spec entries(Agent.agent()) :: [entry()]

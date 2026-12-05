@@ -84,6 +84,29 @@ defmodule AshA2A.Planning.RequestRouterLLMNeverCalledTest do
     AshA2A.Protocol.Message.new_user(text)
   end
 
+  # Loud skip (typed reason :hddl_cli_not_built) when the real solver binary is
+  # absent; ASH_A2A_REQUIRE_HDDL=1 turns absence into a hard FAIL.
+  defp with_hddl(label, fun) do
+    path = AshA2A.Planning.HddlSolver.cli_path()
+
+    cond do
+      File.exists?(path) ->
+        fun.()
+
+      System.get_env("ASH_A2A_REQUIRE_HDDL") == "1" ->
+        flunk(
+          "hddl_cli_not_built: real hddl_cli missing at #{path} and " <>
+            "ASH_A2A_REQUIRE_HDDL=1 (#{label})"
+        )
+
+      true ->
+        IO.puts(
+          "\n  SKIPPED (hddl_cli_not_built: real hddl_cli not built at #{path}): #{label}. " <>
+            "Build with: cd native/hddl_cli && cargo build --release"
+        )
+    end
+  end
+
   defp raise_on_call(label) do
     fn _model_spec, _prompt, _schema, _llm_opts ->
       raise "structural non-invocation proof violated: #{label} was invoked"
@@ -91,14 +114,20 @@ defmodule AshA2A.Planning.RequestRouterLLMNeverCalledTest do
   end
 
   test "a real typed-facts request through the router never invokes the LLM path, by default" do
-    envelope = goal_facts_envelope()
+    with_hddl("typed-facts real-solver routing test", fn ->
+      envelope = goal_facts_envelope()
 
-    assert {:ok, %ExecutionPackage{} = package} =
-             RequestRouter.route(HddlDeterministicFixture, facts_message(envelope),
-               generate_object: raise_on_call("generate_object"),
-               plan_generate_object: raise_on_call("plan_generate_object")
-             )
+      assert {:ok, %ExecutionPackage{} = package} =
+               RequestRouter.route(HddlDeterministicFixture, facts_message(envelope),
+                 generate_object: raise_on_call("generate_object"),
+                 plan_generate_object: raise_on_call("plan_generate_object")
+               )
 
+      assert_facts_package(package)
+    end)
+  end
+
+  defp assert_facts_package(package) do
     # Real success, real solver-produced plan -- not a stub, not an
     # inspection claim. If the facts tier had reached
     # `Compiler.compile_source/3` (the LLM path's sole entry point) via

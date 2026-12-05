@@ -415,7 +415,16 @@ defmodule AshA2A.Semantic.RootManifest do
   @spec write!(t(), Path.t()) :: :ok
   def write!(%__MODULE__{} = manifest, path) do
     File.mkdir_p!(Path.dirname(path))
-    File.write!(path, to_json(manifest))
+    tmp = "#{path}.tmp-#{System.unique_integer([:positive])}"
+
+    try do
+      File.write!(tmp, to_json(manifest))
+      File.rename!(tmp, path)
+    after
+      File.rm(tmp)
+    end
+
+    :ok
   end
 
   @doc """

@@ -203,23 +203,44 @@ defmodule AshA2A.GraphLaw.WasmDriver do
       })
 
     tmp_dir = Keyword.get(opts, :tmp_dir, System.tmp_dir!())
-    unique = System.unique_integer([:positive, :monotonic])
-    request_path = Path.join(tmp_dir, "ash_a2a_graphlaw_req_#{unique}.json")
-    File.write!(request_path, payload)
 
-    try do
-      # stdin is fed from a real file rather than an argv string: turtle
-      # documents routinely exceed argv limits and contain shell metachars.
-      case AshA2A.GraphLaw.Subprocess.run(
-             "sh",
-             ["-c", "exec node #{esc(driver)} < #{esc(request_path)}"],
-             opts
-           ) do
-        {:ok, {stdout, exit_code}} -> decode(stdout, exit_code, length(calls))
-        {:error, _} = error -> error
-      end
-    after
-      File.rm(request_path)
+    case write_exclusive(tmp_dir, "ash_a2a_graphlaw_req_", payload, 3) do
+      {:ok, request_path} ->
+        try do
+          # stdin is fed from a real file rather than an argv string: turtle
+          # documents routinely exceed argv limits and contain shell metachars.
+          case AshA2A.GraphLaw.Subprocess.run(
+                 "sh",
+                 ["-c", "exec node #{esc(driver)} < #{esc(request_path)}"],
+                 opts
+               ) do
+            {:ok, {stdout, exit_code}} -> decode(stdout, exit_code, length(calls))
+            {:error, _} = error -> error
+          end
+        after
+          File.rm(request_path)
+        end
+
+      {:error, reason, request_path} ->
+        {:error, %{code: :graphlaw_request_write_failed, path: request_path, reason: reason}}
+    end
+  end
+
+  # Name = prefix + OS pid + 8 random bytes: unique across VM restarts and
+  # across BEAMs sharing a tmp dir. Retries with a fresh name on :eexist.
+  defp write_exclusive(tmp_dir, prefix, content, attempts) do
+    suffix = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    path = Path.join(tmp_dir, prefix <> System.pid() <> "_" <> suffix <> ".json")
+
+    case File.write(path, content, [:exclusive]) do
+      :ok ->
+        {:ok, path}
+
+      {:error, :eexist} when attempts > 1 ->
+        write_exclusive(tmp_dir, prefix, content, attempts - 1)
+
+      {:error, reason} ->
+        {:error, reason, path}
     end
   end
 

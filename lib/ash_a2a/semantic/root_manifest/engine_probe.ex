@@ -199,10 +199,30 @@ defmodule AshA2A.Semantic.RootManifest.EngineProbe do
     end
   end
 
-  defp exec(node, host, wasm, op, args) do
-    {stdout, exit_code} =
-      System.cmd(node, [host, op | args], env: [{"GRAPHLAW_WASM", wasm}], stderr_to_stdout: false)
+  @exec_timeout_ms 60_000
 
+  defp exec(node, host, wasm, op, args) do
+    task =
+      Task.async(fn ->
+        System.cmd(node, [host, op | args],
+          env: [{"GRAPHLAW_WASM", wasm}],
+          stderr_to_stdout: false
+        )
+      end)
+
+    case Task.yield(task, @exec_timeout_ms) || Task.shutdown(task, :brutal_kill) do
+      {:ok, {stdout, exit_code}} ->
+        decode_host_output(stdout, exit_code)
+
+      {:exit, reason} ->
+        {:error, %{code: :graphlaw_host_error, detail: %{exit: inspect(reason)}}}
+
+      nil ->
+        {:error, %{code: :graphlaw_host_error, detail: %{timeout_ms: @exec_timeout_ms, op: op}}}
+    end
+  end
+
+  defp decode_host_output(stdout, exit_code) do
     case JSON.decode(stdout) do
       {:ok, %{"ok" => true, "result" => result}} ->
         {:ok, result}

@@ -7,8 +7,9 @@ defmodule AshA2A.Domain.Verifiers.VerifyExecution do
   `use AshA2A.Agent` (and `config :ash_a2a, :execution`). `validate/1` is the
   pure check for that keyword and returns a typed `Spark.Error.DslError`.
 
-  As a `Spark.Dsl.Verifier` it additionally re-asserts, at verify time, that a
-  domain's `transport.user_artifacts` is a boolean.
+  `validate!/2` runs at compile time from `use AshA2A.Agent`. As a
+  `Spark.Dsl.Verifier` this module is a no-op: `transport.user_artifacts` is
+  type-checked by the Spark option schema itself.
 
   Rules:
 
@@ -26,25 +27,7 @@ defmodule AshA2A.Domain.Verifiers.VerifyExecution do
   @cancel_values [:refuse, :interrupt, :default, nil]
 
   @impl true
-  def verify(dsl_state) do
-    module = Spark.Dsl.Verifier.get_persisted(dsl_state, :module)
-
-    result =
-      case Spark.Dsl.Verifier.get_option(dsl_state, [:transport], :user_artifacts, false) do
-        v when is_boolean(v) ->
-          :ok
-
-        other ->
-          {:error,
-           error(
-             module,
-             [:transport, :user_artifacts],
-             "`user_artifacts` must be a boolean, got #{inspect(other)}"
-           )}
-      end
-
-    AshA2A.Domain.Verifiers.Location.locate(result, dsl_state)
-  end
+  def verify(_dsl_state), do: :ok
 
   @doc """
   Validates an `execution:` keyword. Returns `:ok` or

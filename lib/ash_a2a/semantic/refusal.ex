@@ -186,6 +186,9 @@ defmodule AshA2A.Semantic.Refusal do
     invalid_attested_identity: :refused_identity,
     invalid_decision: :refused_structure,
     invalid_dfcm_court: :refused_structure,
+    agent_exit: :blocked_resource,
+    agent_unavailable: :blocked_resource,
+    invalid_max_tasks: :refused_structure,
     invalid_dfcm_court_json: :refused_structure,
     invalid_dfcm_donor: :refused_structure,
     invalid_endpoint: :refused_structure,
@@ -229,6 +232,38 @@ defmodule AshA2A.Semantic.Refusal do
     # --- merged C1/C2 consequence-kernel + replan-port codes (v26.9.28) ----
     # --- v26.9.29 hardening codes (authority/actuator/strict JSON) ----------
     duplicate_json_key: :refused_structure,
+    # --- framing / parse / field codes ---
+    bad_magic: :refused_structure,
+    crc_mismatch: :refused_structure,
+    invalid_last_seen_generation: :refused_structure,
+    invalid_load_avg: :refused_structure,
+    invalid_p28_fields: :refused_structure,
+    invalid_pccf_fields: :refused_structure,
+    invalid_plane: :refused_structure,
+    invalid_receipt_header: :refused_structure,
+    invalid_target_binary: :refused_structure,
+    invalid_utc: :refused_structure,
+    invalid_wire_frame_args: :refused_structure,
+    json: :refused_structure,
+    llm_output_not_a_string: :refused_structure,
+    malformed_receipt_header: :refused_structure,
+    missing_entries: :refused_structure,
+    truncated_frame: :refused_structure,
+    truncated_gzip: :refused_structure,
+    pccf_len_export_not_found: :refused_structure,
+    pccf_wasm_refused: :refused_structure,
+    graphlaw_out_of_corpus: :refused_structure,
+    payload_too_large: :refused_bounds,
+    # --- claim / session identity ---
+    claim_lost: :refused_identity,
+    not_claim_owner: :refused_identity,
+    no_such_session: :refused_identity,
+    already_complete: :refused_identity,
+    # --- resource-blocked ---
+    cores_unavailable: :blocked_resource,
+    effect_claim_store_full: :blocked_resource,
+    prepared_store_full: :blocked_resource,
+    git_identity_missing: :blocked_resource,
     audience_not_registered: :refused_authority,
     audience_unconfigured: :refused_authority,
     email_token_key_missing: :refused_authority,
@@ -301,6 +336,8 @@ defmodule AshA2A.Semantic.Refusal do
     prepared_transition_refused: :refused_receipt,
     principal_mismatch: :refused_identity,
     unknown_refusal_code: :blocked_unknown,
+    resume_timeout: :blocked_resource,
+    too_late: :blocked_resource,
     canonical_float_forbidden: :refused_structure,
     canonical_key_collision: :refused_structure,
     canonical_key_type_forbidden: :refused_structure,
@@ -643,6 +680,9 @@ defmodule AshA2A.Semantic.Refusal do
     not_compiled: :blocked_resource,
     missing_opt: :blocked_resource,
     enoent: :blocked_resource,
+    eexist: :blocked_resource,
+    no_kill_binary: :blocked_resource,
+    invalid_pid: :refused_structure,
     semantic_worker_exit: :blocked_resource,
     receipt_store_unavailable: :blocked_resource,
     actuation_store_unavailable: :blocked_resource,
@@ -972,6 +1012,84 @@ defmodule AshA2A.Semantic.Refusal do
     safe_exec_output_too_large: :blocked_resource,
     hddl_timeout: :blocked_resource,
     hddl_output_too_large: :blocked_resource,
+    hddl_input_write_failed: :blocked_resource,
+    hddl_cli_not_executable: :blocked_resource,
+    actuation_already_committed: :refused_consequence,
+    receipt_conflict: :refused_receipt,
+    stale_claimant: :refused_authority,
+    claims_corrupt: :blocked_resource,
+    dlp_body_not_json: :refused_structure,
+    frame_too_large: :refused_bounds,
+    dlp_body_too_complex: :refused_bounds,
+    dlp_body_timeout: :blocked_resource,
+    missing_producer_repository: :refused_identity,
+    missing_producer_sha: :refused_identity,
+    missing_idempotency_key: :refused_structure,
+    graphlaw_request_unwritable: :blocked_resource,
+    claim_outcome_unrecorded: :refused_consequence,
+    pipeline_refused: :refused_consequence,
+    invalid_ferroplan_request: :refused_structure,
+    reply_sender_raised: :blocked_resource,
+    fresh_reader_timeout: :blocked_resource,
+    receipts_full: :refused_bounds,
+    cache_full: :refused_bounds,
+    pin_store_full: :refused_bounds,
+    authority_broker_unavailable: :blocked_resource,
+    broker_unavailable: :blocked_resource,
+    broker_invalid_return: :refused_structure,
+    pin_store_unavailable: :blocked_resource,
+    store_raised: :blocked_resource,
+    store_exit: :blocked_resource,
+    revoked_set_full: :refused_bounds,
+    unexpected_result: :refused_structure,
+    stream_too_large: :refused_bounds,
+    token_refresh_raised: :blocked_resource,
+    policy_population_not_encodable: :refused_structure,
+    envelope_not_encodable: :refused_structure,
+    token_refresh_failed: :blocked_resource,
+    token_refresh_invalid: :refused_structure,
+    ledger_key_missing: :refused_structure,
+    escalate_without_challenge: :refused_structure,
+    effect_claim_attrs_incomplete: :refused_consequence,
+    card_not_encodable: :refused_structure,
+    wasm_unreadable: :blocked_resource,
+    sa2a_corpus_unreadable: :blocked_resource,
+    sa2a_vector_metadata_invalid: :refused_structure,
+    missing_plan_iri: :refused_structure,
+    unexpected_command_bus_result: :refused_consequence,
+    invalid_effect: :refused_structure,
+    spiffe_path_invalid: :refused_identity,
+    too_many_certificates: :refused_bounds,
+    llm_profile_unavailable: :blocked_resource,
+    observation_not_encodable: :refused_structure,
+    llm_timeout: :blocked_resource,
+    llm_raised: :blocked_resource,
+    semantic_plan_too_large: :refused_bounds,
+    agent_crashed: :blocked_resource,
+    invalid_agent_reply: :refused_structure,
+    cancel_crashed: :blocked_resource,
+    journal_head_mismatch: :refused_receipt,
+    prepared_record_unreplayable: :refused_receipt,
+    dlp_streaming_refused: :refused_structure,
+    invalid_digest: :refused_structure,
+    push_config_limit_exceeded: :refused_bounds,
+    claims_full: :refused_bounds,
+    effect_claim_state_mismatch: :refused_consequence,
+    claim_result_corrupt: :refused_receipt,
+    invalid_generation: :refused_structure,
+    invalid_result: :refused_structure,
+    ttl_not_positive: :refused_structure,
+    pool_unavailable: :blocked_resource,
+    result_unrecorded: :refused_receipt,
+    missing_actuation_id: :refused_structure,
+    missing_command_id: :refused_structure,
+    outcome_unrecorded: :refused_consequence,
+    reply_send_failed: :blocked_resource,
+    result_record_unavailable: :blocked_resource,
+    graphlaw_job_write_failed: :blocked_resource,
+    graphlaw_request_write_failed: :blocked_resource,
+    svid_san_missing: :refused_identity,
+    svid_san_mismatch: :refused_identity,
     missing_postcondition: :refused_consequence,
     false_admission: :refused_consequence,
     missing_compatibility: :refused_profile,
@@ -1071,11 +1189,15 @@ defmodule AshA2A.Semantic.Refusal do
     incomplete: :refused_structure,
     invalid_base64: :refused_structure,
     invalid_card_body: :refused_structure,
+    # REFUSED_RECEIPT
+    duplicate_receipts: :refused_receipt,
     # BLOCKED_RESOURCE
     ash_affidavit_unavailable: :blocked_resource,
     closed: :blocked_resource,
+    get_task_unavailable: :blocked_resource,
     no_signal_waiter: :blocked_resource,
     opentelemetry_not_loaded: :blocked_resource,
+    owner_fetch_unavailable: :blocked_resource,
     # REFUSED_AUTHORITY
     authority_gate_disabled: :refused_authority,
     forbidden: :refused_authority,
@@ -1090,6 +1212,18 @@ defmodule AshA2A.Semantic.Refusal do
     invalid_artifact_update: :refused_structure,
     message_required: :refused_structure,
     version_conflict: :refused_structure,
+    # Protocol.Agent subscribe opts (agent.ex), concurrent-writer CAS loss
+    # (agent/state.ex `{:error, :stale}`, same shape as `version_conflict`),
+    # and HTTP/JSON content-type refusal (transport/http_json.ex; sibling of
+    # `payload_profile`/`unsupported_input`).
+    invalid_subscribe_opts: :refused_structure,
+    stale: :refused_structure,
+    unsupported_media_type: :refused_structure,
+    # REFUSED_BOUNDS: declared ceilings (max subscribers, handover max_pages,
+    # client artifact-update cap) exceeded -- same class as `max_children`.
+    too_many_artifact_updates: :refused_bounds,
+    too_many_pages: :refused_bounds,
+    too_many_subscribers: :refused_bounds,
     # DKIM (AshA2A.Email.DKIM), agent-card JWS (Protocol.AgentCardSignature),
     # agent-card truthfulness (Protocol.AgentCard), C2 transport, journals/ledger.
     # Signature/key standing: absent, uncovered, stale, revoked or too weak.
@@ -1131,6 +1265,8 @@ defmodule AshA2A.Semantic.Refusal do
     journal_failed: :blocked_resource,
     key_unavailable: :blocked_resource,
     ledger_unavailable: :blocked_resource,
+    # `:global.trans` lock could not be acquired (cluster handover / event journal).
+    lock_unavailable: :blocked_resource,
     not_stored: :blocked_resource,
     # UNSUPPORTED_PROFILE
     crit_unsupported: :unsupported_profile,
@@ -1187,7 +1323,7 @@ defmodule AshA2A.Semantic.Refusal do
   # :authority_admitted}}`). Giving them a refusal class would be false; they
   # are listed so the drift test can tell them apart from unclassified codes.
   # `:x` is the SafeError.redact/1 doctest's placeholder code, not a refusal.
-  @non_refusal_codes [:authority_admitted, :x, :normal]
+  @non_refusal_codes [:authority_admitted, :x, :normal, :shutdown]
 
   @doc "Outcome codes that are not refusals and therefore carry no S42 class."
   @spec non_refusal_codes() :: [atom()]
@@ -1219,16 +1355,13 @@ defmodule AshA2A.Semantic.Refusal do
   # Provider codes, cached per compiled module set (a recompile that adds or
   # removes modules changes the key and refreshes the cache).
   defp provided_mapping do
-    modules = List.wrap(Application.spec(:ash_a2a, :modules))
+    modules = AshA2A.BeamFile.modules_exporting(:ash_a2a, :__sa2a_refusal_codes__, 0)
     key = {__MODULE__, :provided_mapping, :erlang.phash2(modules)}
 
     case :persistent_term.get(key, nil) do
       nil ->
         provided =
           modules
-          |> Enum.filter(
-            &(Code.ensure_loaded?(&1) and function_exported?(&1, :__sa2a_refusal_codes__, 0))
-          )
           |> Enum.flat_map(&Map.to_list(&1.__sa2a_refusal_codes__()))
           |> Enum.filter(fn {code, class} -> is_atom(code) and class in @classes end)
           |> Map.new()

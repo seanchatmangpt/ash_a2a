@@ -43,7 +43,10 @@ defmodule AshA2A.Domain.Info do
           url: String.t() | nil,
           provider: String.t() | nil,
           documentation_url: String.t() | nil,
-          icon_url: String.t() | nil
+          icon_url: String.t() | nil,
+          default_input_modes: [String.t()] | nil,
+          default_output_modes: [String.t()] | nil,
+          sign_card: String.t() | atom() | nil
         }
   def agent(domain), do: Extension.get_persisted(domain, :ash_a2a_domain_agent, @default_agent)
 
@@ -92,7 +95,11 @@ defmodule AshA2A.Domain.Info do
           base_url: String.t() | nil,
           mount: String.t(),
           streaming: boolean(),
-          push_notifications: boolean()
+          push_notifications: boolean(),
+          extended_agent_card: boolean(),
+          user_artifacts: boolean(),
+          push_allowed_hosts: [String.t()],
+          push_retry: keyword()
         }
   def transport(domain),
     do: Extension.get_persisted(domain, :ash_a2a_domain_transport, @default_transport)
@@ -166,6 +173,10 @@ defmodule AshA2A.Domain.Info do
   @spec extended_agent_card?(module()) :: boolean()
   def extended_agent_card?(domain), do: Map.get(transport(domain), :extended_agent_card, false)
 
+  @doc "Whether the card advertises `capabilities.userArtifacts` (default `false`)."
+  @spec user_artifacts?(module()) :: boolean()
+  def user_artifacts?(domain), do: Map.get(transport(domain), :user_artifacts, false)
+
   @doc "Declared push webhook host allowlist (default `[]`; wiring lives in the push modules)."
   @spec push_allowed_hosts(module()) :: [String.t()]
   def push_allowed_hosts(domain), do: Map.get(transport(domain), :push_allowed_hosts, [])
@@ -222,7 +233,9 @@ defmodule AshA2A.Domain.Info do
   defp put_if(map, key, value), do: Map.put(map, key, value)
 
   defp join_url(nil, path), do: path
-  defp join_url(base, path), do: Path.join(base, path)
+
+  defp join_url(base, path),
+    do: String.trim_trailing(base, "/") <> "/" <> String.trim_leading(path, "/")
 
   @doc """
   The derived agent-card identity (%{name, url, version, endpoint, mount}),

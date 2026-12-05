@@ -151,9 +151,27 @@ defmodule AshA2A.SemanticCrossPeerTest do
       :post
       |> Plug.Test.conn("/", body)
       |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> authenticate()
       |> AshA2A.Protocol.Plug.call(plug_opts)
 
     {conn.status, Jason.decode!(conn.resp_body)}
+  end
+
+  # Explicit transport authentication (`allow_anonymous` is false suite-wide): a
+  # real Bearer credential verified by a real AshA2A.Protocol.Plug.Auth pass.
+  defp authenticate(conn) do
+    opts =
+      AshA2A.Protocol.Plug.Auth.init(
+        schemes: %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}},
+        verify: fn
+          "bearer_auth", "w06-valid-token", _conn -> {:ok, %{id: "w06-user"}}
+          _scheme, _credential, _conn -> {:error, "invalid token"}
+        end
+      )
+
+    conn
+    |> Plug.Conn.put_req_header("authorization", "Bearer w06-valid-token")
+    |> AshA2A.Protocol.Plug.Auth.call(opts)
   end
 
   # The real JSON-RPC `message/send` result shape produced by the in-repo

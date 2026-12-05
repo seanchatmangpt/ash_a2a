@@ -6,7 +6,7 @@ specification/a2a.proto (SHA-256: 8d9c363f8654205780654306af307355a7a34dcf96a8e2
 
 Runs outside the BEAM in an independent Python + C++ protobuf/gRPC process:
 1. Validates HTTP /.well-known/agent-card.json against lf.a2a.v1.AgentCard
-2. Validates JSON-RPC POST / SendMessage & ListTasks against SendMessageResponse & ListTasksResponse
+2. Validates JSON-RPC POST / SendMessage against lf.a2a.v1.SendMessageResponse
 3. Validates HTTP+JSON REST GET /tasks/:id against lf.a2a.v1.Task
 4. Calls gRPC HTTP/2 lf.a2a.v1.A2AService/{SendMessage,GetTask,ListTasks} over real TCP
    (strictly using upstream v1.1.0-rc generated stubs and descriptors).

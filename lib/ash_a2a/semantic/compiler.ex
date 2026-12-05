@@ -84,9 +84,15 @@ defmodule AshA2A.Semantic.Compiler do
   end
 
   def compile_source(resource_or_domain, %Source{} = source, opts \\ []) do
-    case check_text_size(source.text || "", opts) do
-      :ok -> do_compile_source(resource_or_domain, source, opts)
-      refusal -> refusal
+    case source.text do
+      text when is_binary(text) or is_nil(text) ->
+        case check_text_size(text || "", opts) do
+          :ok -> do_compile_source(resource_or_domain, source, opts)
+          refusal -> refusal
+        end
+
+      other ->
+        {:error, %{code: :semantic_compilation_failed, detail: {:invalid_source_text, other}}}
     end
   end
 
@@ -169,12 +175,25 @@ defmodule AshA2A.Semantic.Compiler do
     |> Task.async_stream(&isolated_compile(resource_or_domain, &1, opts),
       max_concurrency: concurrency,
       ordered: true,
-      timeout: :infinity
+      timeout: worker_timeout(opts),
+      on_timeout: :kill_task,
+      zip_input_on_exit: true
     )
     |> Enum.map(fn
       {:ok, result} -> result
+      {:exit, {_text, reason}} -> {:error, %{code: :semantic_worker_exit, detail: reason}}
       {:exit, reason} -> {:error, %{code: :semantic_worker_exit, detail: reason}}
     end)
+  end
+
+  @default_worker_timeout_ms 120_000
+
+  @doc "The effective per-text worker timeout in ms (`opts[:worker_timeout]`)."
+  @spec worker_timeout(keyword()) :: pos_integer()
+  def worker_timeout(opts \\ []) do
+    opts
+    |> Keyword.get(:worker_timeout, Application.get_env(:ash_a2a, :semantic_worker_timeout_ms))
+    |> bound_or_default(@default_worker_timeout_ms)
   end
 
   # `Task.async_stream/3` links each worker to the calling process, so a raised
@@ -188,8 +207,7 @@ defmodule AshA2A.Semantic.Compiler do
     compile(resource_or_domain, text, opts)
   rescue
     error ->
-      {:error,
-       %{code: :semantic_worker_exit, detail: Exception.format(:error, error, __STACKTRACE__)}}
+      {:error, %{code: :semantic_worker_exit, detail: Exception.format_banner(:error, error)}}
   end
 
   def replan(resource_or_domain, %ExecutionPackage{} = package, receipt, opts \\ []) do

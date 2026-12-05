@@ -48,6 +48,44 @@ defmodule AshA2A.Verifiers.VerifyHddlOperators do
         fn field -> Enum.map(Map.get(operator, field) || [], &{field, &1}) end
       )
 
+    duplicate_params = (operator.parameters || []) -- Enum.uniq(operator.parameters || [])
+
+    dup_param_errors =
+      case duplicate_params do
+        [] ->
+          []
+
+        dups ->
+          [
+            error(
+              skill,
+              dsl_state,
+              "refused_hddl_duplicate_parameters: skill #{inspect(skill.name)} operator " <>
+                "declares duplicate parameters #{inspect(Enum.uniq(dups))}"
+            )
+          ]
+      end
+
+    added = MapSet.new(operator.add_effects || [])
+
+    contradictions =
+      (operator.delete_effects || [])
+      |> Enum.filter(&MapSet.member?(added, &1))
+      |> Enum.uniq()
+      |> Enum.map(fn {predicate, args} ->
+        error(
+          skill,
+          dsl_state,
+          "refused_hddl_contradictory_effect: skill #{inspect(skill.name)} both adds and " <>
+            "deletes fact #{inspect(predicate)}#{inspect(args)}"
+        )
+      end)
+
+    dup_param_errors ++
+      contradictions ++ check_fact_args(skill, facts, operator, params, dsl_state)
+  end
+
+  defp check_fact_args(skill, facts, operator, params, dsl_state) do
     Enum.flat_map(facts, fn {field, {predicate, args}} ->
       case Enum.reject(args, &MapSet.member?(params, &1)) do
         [] ->

@@ -144,6 +144,10 @@ defmodule AshA2A.TaskStoreContract do
 
         other = %PushNotificationConfig{id: "c1", task_id: "tsk-2", url: "https://x.test/3"}
 
+        # Parent tasks must exist before push configs (Ash store fails closed).
+        :ok = @store.put(ref, contract_task("tsk-1", "ctx-1", :working, 1))
+        :ok = @store.put(ref, contract_task("tsk-2", "ctx-1", :working, 2))
+
         assert {:ok, ^c1} = @store.set_push_config(ref, c1)
         assert {:ok, ^c2} = @store.set_push_config(ref, c2)
         assert {:ok, ^other} = @store.set_push_config(ref, other)

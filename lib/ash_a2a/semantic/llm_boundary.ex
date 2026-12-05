@@ -198,6 +198,41 @@ defmodule AshA2A.Semantic.LlmBoundary do
   end
 
   @doc """
+  Stateless perimeter parser for raw LLM text output (JSON string or plain text).
+
+  Decodes `raw_text` into a plain map payload (JSON objects decode directly;
+  other valid JSON terms wrap under `"decoded"` so nested claims inside JSON
+  arrays are still scanned; non-JSON plain text wraps under `"text"`), then
+  routes the payload directly through `candidate/3` and `fence/1`.
+
+  Any prohibited standing, identity, authority, canonical state, rule
+  promotion, manifest, or execution claim is structurally refused at the
+  perimeter before it can enter the rest of `AshA2A`.
+  """
+  @spec parse_perimeter(Unknown.t(), Unknown.resolver_kind(), String.t()) ::
+          {:ok, Resolution.t()} | {:error, map()}
+  def parse_perimeter(%Unknown{} = unknown, resolver, raw_text) when is_binary(raw_text) do
+    payload = decode_perimeter_text(raw_text)
+
+    with {:ok, %Resolution{} = resolution} <- candidate(unknown, resolver, payload),
+         :ok <- fence(resolution) do
+      {:ok, resolution}
+    end
+  end
+
+  def parse_perimeter(%Unknown{}, _resolver, raw_text) do
+    {:error, %{code: :llm_output_not_a_string, payload: raw_text}}
+  end
+
+  defp decode_perimeter_text(raw_text) do
+    case Jason.decode(raw_text) do
+      {:ok, decoded} when is_map(decoded) -> decoded
+      {:ok, decoded} -> %{"decoded" => decoded}
+      {:error, _reason} -> %{"text" => raw_text}
+    end
+  end
+
+  @doc """
   Structural re-check of an already-built resolution. Returns `:ok` only
   for `standing: :candidate, authority: :none`; anything else is
   `:llm_authority_ceiling_violated`. Mirrors the `fence/1` idiom

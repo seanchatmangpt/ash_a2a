@@ -18,6 +18,8 @@ defmodule AshA2A.Planning.SemanticSynthesis do
   alias AshA2A.{Info, LLMProfiles, Planning}
 
   @default_role :surface_planner
+  @default_llm_timeout_ms 60_000
+  @max_artifact_bytes 1_000_000
 
   @type result :: {:ok, Planning.Candidate.t()} | {:error, map() | term()}
 
@@ -59,21 +61,21 @@ defmodule AshA2A.Planning.SemanticSynthesis do
         resource_or_domain: resource_or_domain
       })
 
-      model_spec = LLMProfiles.model_spec!(role)
-
-      llm_opts =
-        role
-        |> LLMProfiles.req_llm_opts!()
-        |> Keyword.merge(Keyword.get(opts, :req_llm_opts, []))
-
       generate_object = Keyword.get(opts, :generate_object, &default_generate_object/4)
       schema = output_schema(capability_ids)
 
-      prompt =
-        build_prompt(goal, observation, capability_ids, Keyword.get(opts, :persona_context))
-
-      with {:ok, proposed} <- generate_object.(model_spec, prompt, schema, llm_opts),
-           {:ok, envelope} <- normalize_proposal(proposed, role),
+      with {:ok, model_spec, llm_opts} <- resolve_profile(role, opts),
+           {:ok, observation_json} <- encode_observation(observation),
+           prompt =
+             build_prompt(
+               goal,
+               observation_json,
+               capability_ids,
+               Keyword.get(opts, :persona_context)
+             ),
+           {:ok, proposed} <-
+             bounded_generate(generate_object, model_spec, prompt, schema, llm_opts, opts),
+           {:ok, envelope} <- normalize_proposal(proposed, role, capability_ids),
            {:ok, candidate} <-
              Planning.from_envelope(resource_or_domain, envelope,
                planner: :semantic_synthesis,
@@ -86,6 +88,52 @@ defmodule AshA2A.Planning.SemanticSynthesis do
       end
     end
   end
+
+  defp resolve_profile(role, opts) do
+    model_spec = LLMProfiles.model_spec!(role)
+
+    llm_opts =
+      role
+      |> LLMProfiles.req_llm_opts!()
+      |> Keyword.merge(Keyword.get(opts, :req_llm_opts, []))
+
+    {:ok, model_spec, llm_opts}
+  rescue
+    error -> {:error, refusal(:llm_profile_unavailable, Exception.message(error))}
+  end
+
+  defp encode_observation(observation) do
+    case Jason.encode(observation) do
+      {:ok, json} -> {:ok, json}
+      {:error, reason} -> {:error, refusal(:observation_not_encodable, reason)}
+    end
+  rescue
+    error -> {:error, refusal(:observation_not_encodable, Exception.message(error))}
+  end
+
+  # Wall-clock deadline on the model call; a raise/throw/exit inside it becomes
+  # a typed refusal instead of crashing the caller.
+  defp bounded_generate(generate_object, model_spec, prompt, schema, llm_opts, opts) do
+    timeout = positive(Keyword.get(opts, :llm_timeout_ms), @default_llm_timeout_ms)
+
+    task =
+      Task.async(fn ->
+        try do
+          generate_object.(model_spec, prompt, schema, llm_opts)
+        catch
+          kind, reason -> {:error, refusal(:llm_raised, {kind, reason})}
+        end
+      end)
+
+    case Task.yield(task, timeout) || Task.shutdown(task, :brutal_kill) do
+      {:ok, result} -> result
+      {:exit, reason} -> {:error, refusal(:llm_raised, {:exit, reason})}
+      nil -> {:error, refusal(:llm_timeout, timeout)}
+    end
+  end
+
+  defp positive(n, _default) when is_integer(n) and n > 0, do: n
+  defp positive(_other, default), do: default
 
   # Optional dep guard: :req_llm may be absent in a consumer build. Return a
   # typed error instead of raising UndefinedFunctionError.
@@ -135,37 +183,52 @@ defmodule AshA2A.Planning.SemanticSynthesis do
     |> Enum.sort()
   end
 
-  defp normalize_proposal(proposed, role) when is_map(proposed) do
+  defp normalize_proposal(proposed, role, allowed) when is_map(proposed) do
     authority = field(proposed, "authority")
 
     if authority == "none" do
       capability_ids = field(proposed, "capability_ids")
       request_id = field(proposed, "request_id")
 
-      if is_list(capability_ids) and capability_ids != [] and
-           Enum.all?(capability_ids, &is_binary/1) and is_binary(request_id) do
-        {:ok,
-         %{
-           "request_id" => request_id,
-           "capability_ids" => capability_ids,
-           "authority" => "none",
-           "synthesis" => %{
-             "role" => to_string(role),
-             "hddl" => field(proposed, "hddl"),
-             "fond" => field(proposed, "fond"),
-             "rationale" => field(proposed, "rationale")
-           }
-         }}
-      else
-        {:error, refusal(:invalid_semantic_plan_shape)}
+      cond do
+        oversized?(field(proposed, "hddl")) or oversized?(field(proposed, "fond")) or
+          oversized?(field(proposed, "rationale")) or
+            (is_list(capability_ids) and length(capability_ids) > 4 * length(allowed)) ->
+          {:error, refusal(:semantic_plan_too_large, @max_artifact_bytes)}
+
+        true ->
+          shape_checked(capability_ids, request_id, proposed, role)
       end
     else
       {:error, refusal(:planner_authority_ceiling_violated, authority)}
     end
   end
 
-  defp normalize_proposal(other, _role),
+  defp normalize_proposal(other, _role, _allowed),
     do: {:error, refusal(:invalid_semantic_plan_shape, other)}
+
+  defp oversized?(text) when is_binary(text), do: byte_size(text) > @max_artifact_bytes
+  defp oversized?(_), do: false
+
+  defp shape_checked(capability_ids, request_id, proposed, role) do
+    if is_list(capability_ids) and capability_ids != [] and
+         Enum.all?(capability_ids, &is_binary/1) and is_binary(request_id) do
+      {:ok,
+       %{
+         "request_id" => request_id,
+         "capability_ids" => capability_ids,
+         "authority" => "none",
+         "synthesis" => %{
+           "role" => to_string(role),
+           "hddl" => field(proposed, "hddl"),
+           "fond" => field(proposed, "fond"),
+           "rationale" => field(proposed, "rationale")
+         }
+       }}
+    else
+      {:error, refusal(:invalid_semantic_plan_shape)}
+    end
+  end
 
   # `persona_context`, when present, is a caller-supplied decision-making lens
   # (real, cited governance framing -- see AshA2A.BoardPersona.*) that shapes
@@ -183,7 +246,7 @@ defmodule AshA2A.Planning.SemanticSynthesis do
     #{goal}
 
     Observation JSON:
-    #{Jason.encode!(observation)}
+    #{observation}
 
     Canonical capability ids (choose only from this closed set):
     #{Enum.join(capability_ids, "\n")}
@@ -218,6 +281,7 @@ defmodule AshA2A.Planning.SemanticSynthesis do
   end
 
   defp persona_context_block(nil), do: ""
+  defp persona_context_block(other) when not is_binary(other), do: ""
 
   defp persona_context_block(persona_context) when is_binary(persona_context) do
     """
@@ -229,7 +293,20 @@ defmodule AshA2A.Planning.SemanticSynthesis do
     """
   end
 
-  defp field(map, key), do: Map.get(map, key) || Map.get(map, String.to_atom(key))
+  @field_atoms %{
+    "authority" => :authority,
+    "capability_ids" => :capability_ids,
+    "request_id" => :request_id,
+    "hddl" => :hddl,
+    "fond" => :fond,
+    "rationale" => :rationale
+  }
+
+  # Closed key set: no atom is ever minted from input.
+  @spec field(map(), String.t()) :: term()
+  defp field(map, key) do
+    Map.get(map, key) || Map.get(map, Map.fetch!(@field_atoms, key))
+  end
 
   defp refusal(code, detail \\ nil), do: %{code: code, detail: detail}
 end

@@ -472,52 +472,189 @@ defmodule AshA2A.GraphLaw.WasmtimeRuntime do
   defp spawn_host(binary, wasm, job, opts) do
     timeout = Keyword.get(opts, :timeout, @default_timeout)
     tmp_dir = Keyword.get(opts, :tmp_dir, System.tmp_dir!())
-    unique = System.unique_integer([:positive, :monotonic])
-    job_path = Path.join(tmp_dir, "ash_a2a_graphlaw_job_#{unique}.json")
 
-    File.write!(job_path, JSON.encode!(job))
+    case write_exclusive(tmp_dir, "ash_a2a_graphlaw_job_", JSON.encode!(job), 3) do
+      {:ok, job_path} ->
+        try do
+          guardian = start_guardian()
 
-    try do
-      port =
-        Port.open({:spawn_executable, binary}, [
-          :binary,
-          :exit_status,
-          :hide,
-          args: [wasm, job_path]
-        ])
+          port =
+            try do
+              Port.open({:spawn_executable, binary}, [
+                :binary,
+                :exit_status,
+                :hide,
+                args: [wasm, job_path]
+              ])
+            catch
+              kind, reason ->
+                stop_guardian(guardian)
+                :erlang.raise(kind, reason, __STACKTRACE__)
+            end
 
-      os_pid =
-        case Port.info(port, :os_pid) do
-          {:os_pid, pid} -> pid
-          _ -> nil
+          os_pid =
+            case Port.info(port, :os_pid) do
+              {:os_pid, pid} -> pid
+              _ -> nil
+            end
+
+          announce_pid(guardian, os_pid)
+          deadline = System.monotonic_time(:millisecond) + timeout
+
+          try do
+            collect(port, os_pid, guardian, deadline, timeout, [])
+          catch
+            kind, reason ->
+              stop_guardian(guardian)
+              terminate(port, os_pid)
+              :erlang.raise(kind, reason, __STACKTRACE__)
+          after
+            stop_guardian(guardian)
+          end
+        after
+          File.rm(job_path)
         end
 
-      deadline = System.monotonic_time(:millisecond) + timeout
-      collect(port, os_pid, deadline, timeout, [])
-    after
-      File.rm(job_path)
+      {:error, reason, job_path} ->
+        {:error, %{code: :graphlaw_job_write_failed, path: job_path, reason: reason}}
     end
   end
 
-  defp collect(port, os_pid, deadline, timeout, acc) do
+  # Name = prefix + OS pid + 8 random bytes: unique across VM restarts and
+  # across BEAMs sharing a tmp dir. Retries with a fresh name on :eexist.
+  defp write_exclusive(tmp_dir, prefix, content, attempts) do
+    suffix = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    path = Path.join(tmp_dir, prefix <> System.pid() <> "_" <> suffix <> ".json")
+
+    case File.write(path, content, [:exclusive]) do
+      :ok ->
+        {:ok, path}
+
+      {:error, :eexist} when attempts > 1 ->
+        write_exclusive(tmp_dir, prefix, content, attempts - 1)
+
+      {:error, reason} ->
+        {:error, reason, path}
+    end
+  end
+
+  # No subprocess watcher exists in lib/ash_a2a, so each host gets an unlinked
+  # guardian that monitors the caller and kills the OS pid if the caller dies
+  # without reaching the normal-exit `stop_guardian/1` (e.g. an untrappable
+  # `:kill`, where no `after` block runs). Normal exit unregisters it.
+  #
+  # The guardian is started BEFORE `Port.open/2` and learns the pid by message
+  # (`{:os_pid, pid}`). It snapshots `ps` identity (process start time; stable across `exec`) at that
+  # moment and only kills if the pid still has the same identity, so a reused
+  # pid is never signalled. The collector sends `:host_done` before any
+  # terminate/exit handling, and `stop_guardian/1` waits (bounded) for the
+  # guardian to exit.
+  defp start_guardian do
+    caller = self()
+
+    spawn(fn ->
+      ref = Process.monitor(caller)
+
+      receive do
+        :host_done ->
+          :ok
+
+        {:DOWN, ^ref, :process, ^caller, _reason} ->
+          :ok
+
+        {:os_pid, os_pid} ->
+          snapshot = ps_identity(os_pid)
+          guard_wait(ref, caller, os_pid, snapshot)
+      end
+    end)
+  end
+
+  defp guard_wait(ref, caller, os_pid, snapshot) do
+    receive do
+      :host_done ->
+        :ok
+
+      {:DOWN, ^ref, :process, ^caller, _reason} ->
+        if snapshot != nil and ps_identity(os_pid) == snapshot, do: safe_kill(os_pid)
+        :ok
+    end
+  end
+
+  defp announce_pid(guardian, os_pid) when is_pid(guardian) and is_integer(os_pid),
+    do: send(guardian, {:os_pid, os_pid})
+
+  defp announce_pid(_, _), do: :ok
+
+  defp stop_guardian(pid) when is_pid(pid) do
+    mref = Process.monitor(pid)
+    send(pid, :host_done)
+
+    receive do
+      {:DOWN, ^mref, :process, ^pid, _} -> :ok
+    after
+      1_000 ->
+        Process.demonitor(mref, [:flush])
+        :ok
+    end
+  end
+
+  defp stop_guardian(_), do: :ok
+
+  defp ps_identity(os_pid) do
+    case safe_cmd("ps", ["-o", "lstart=", "-p", Integer.to_string(os_pid)]) do
+      {:ok, out} ->
+        case String.trim(out) do
+          "" -> nil
+          trimmed -> trimmed
+        end
+
+      :error ->
+        nil
+    end
+  end
+
+  defp safe_kill(os_pid) do
+    case safe_cmd("kill", ["-9", Integer.to_string(os_pid)]) do
+      {:ok, _} -> :ok
+      :error -> :error
+    end
+  end
+
+  defp safe_cmd(cmd, args) do
+    case System.cmd(cmd, args, stderr_to_stdout: true) do
+      {out, 0} -> {:ok, out}
+      _ -> :error
+    end
+  rescue
+    _ -> :error
+  end
+
+  defp collect(port, os_pid, guardian, deadline, timeout, acc) do
     remaining = max(deadline - System.monotonic_time(:millisecond), 0)
 
     receive do
       {^port, {:data, chunk}} ->
-        collect(port, os_pid, deadline, timeout, [acc, chunk])
+        collect(port, os_pid, guardian, deadline, timeout, [acc, chunk])
 
       {^port, {:exit_status, status}} ->
+        stop_guardian(guardian)
         {:ok, IO.iodata_to_binary(acc), status}
     after
       remaining ->
+        stop_guardian(guardian)
         terminate(port, os_pid)
         {:error, %{code: :timeout, timeout_ms: timeout}}
     end
   end
 
+  # Only signals while the port is still open (host not yet reaped), so the
+  # pid cannot have been reused by an unrelated process.
   defp terminate(port, os_pid) do
-    if is_integer(os_pid), do: System.cmd("kill", ["-9", Integer.to_string(os_pid)])
-    if Port.info(port) != nil, do: Port.close(port)
+    if Port.info(port) != nil do
+      if is_integer(os_pid), do: safe_kill(os_pid)
+      Port.close(port)
+    end
+
     :ok
   end
 

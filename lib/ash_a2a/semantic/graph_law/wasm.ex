@@ -201,33 +201,57 @@ defmodule AshA2A.Semantic.GraphLaw.Wasm do
 
   defp run(node, script, wasm, fn_name, args) do
     request = Jason.encode!(%{"fn" => fn_name, "args" => args})
-    request_path = Path.join(System.tmp_dir!(), "ash_a2a_graphlaw_#{unique()}.json")
+    # Request goes via a real temp file rather than stdin: `System.cmd/3`
+    # has no stdin plumbing, and graphs are routinely larger than an argv
+    # slot can hold.
+    case write_exclusive(System.tmp_dir!(), "ash_a2a_graphlaw_", request, 3) do
+      {:ok, request_path} ->
+        try do
+          # stderr is NOT merged into stdout (PERF-12): a node warning on stderr
+          # must not turn a successful envelope into a JSON decode failure.
+          case AshA2A.GraphLaw.Subprocess.run(node, [script, "--request-file", request_path],
+                 env: [{"GRAPHLAW_WASM", wasm}],
+                 timeout_ms: timeout()
+               ) do
+            {:ok, {stdout, 0}} ->
+              decode_envelope(stdout)
 
-    try do
-      File.write!(request_path, request)
+            {:ok, {stdout, status}} ->
+              {:error, refusal(:graphlaw_host_failed, "exit #{status}: #{stdout}")}
 
-      # Request goes via a real temp file rather than stdin: `System.cmd/3`
-      # has no stdin plumbing, and graphs are routinely larger than an argv
-      # slot can hold.
-      # stderr is NOT merged into stdout (PERF-12): a node warning on stderr
-      # must not turn a successful envelope into a JSON decode failure.
-      case AshA2A.GraphLaw.Subprocess.run(node, [script, "--request-file", request_path],
-             env: [{"GRAPHLAW_WASM", wasm}],
-             timeout_ms: timeout()
-           ) do
-        {:ok, {stdout, 0}} ->
-          decode_envelope(stdout)
+            {:error, %{code: code} = error} ->
+              {:error, refusal(code, inspect(Map.delete(error, :code)))}
+          end
+        rescue
+          error -> {:error, refusal(:graphlaw_host_failed, Exception.message(error))}
+        after
+          File.rm(request_path)
+        end
 
-        {:ok, {stdout, status}} ->
-          {:error, refusal(:graphlaw_host_failed, "exit #{status}: #{stdout}")}
+      {:error, reason, request_path} ->
+        {:error,
+         refusal(
+           :graphlaw_request_write_failed,
+           "request file #{request_path}: #{inspect(reason)}"
+         )}
+    end
+  end
 
-        {:error, %{code: code} = error} ->
-          {:error, refusal(code, inspect(Map.delete(error, :code)))}
-      end
-    rescue
-      error -> {:error, refusal(:graphlaw_host_failed, Exception.message(error))}
-    after
-      File.rm(request_path)
+  # Name = prefix + OS pid + 8 random bytes: unique across VM restarts and
+  # across BEAMs sharing a tmp dir. Retries with a fresh name on :eexist.
+  defp write_exclusive(tmp_dir, prefix, content, attempts) do
+    suffix = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    path = Path.join(tmp_dir, prefix <> System.pid() <> "_" <> suffix <> ".json")
+
+    case File.write(path, content, [:exclusive]) do
+      :ok ->
+        {:ok, path}
+
+      {:error, :eexist} when attempts > 1 ->
+        write_exclusive(tmp_dir, prefix, content, attempts - 1)
+
+      {:error, reason} ->
+        {:error, reason, path}
     end
   end
 
@@ -279,8 +303,6 @@ defmodule AshA2A.Semantic.GraphLaw.Wasm do
   end
 
   defp timeout, do: config(:timeout) || @default_timeout
-
-  defp unique, do: "#{System.unique_integer([:positive])}_#{:erlang.phash2(self(), 1_000_000)}"
 
   defp refusal(code, detail), do: %{code: code, detail: to_string(detail)}
 

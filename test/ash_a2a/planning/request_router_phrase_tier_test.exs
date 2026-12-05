@@ -77,6 +77,29 @@ defmodule AshA2A.Planning.RequestRouterPhraseTierTest do
 
   defp text_message(text), do: AshA2A.Protocol.Message.new_user(text)
 
+  # Loud skip (typed reason :hddl_cli_not_built) when the real solver binary is
+  # absent; ASH_A2A_REQUIRE_HDDL=1 turns absence into a hard FAIL.
+  defp with_hddl(label, fun) do
+    path = AshA2A.Planning.HddlSolver.cli_path()
+
+    cond do
+      File.exists?(path) ->
+        fun.()
+
+      System.get_env("ASH_A2A_REQUIRE_HDDL") == "1" ->
+        flunk(
+          "hddl_cli_not_built: real hddl_cli missing at #{path} and " <>
+            "ASH_A2A_REQUIRE_HDDL=1 (#{label})"
+        )
+
+      true ->
+        IO.puts(
+          "\n  SKIPPED (hddl_cli_not_built: real hddl_cli not built at #{path}): #{label}. " <>
+            "Build with: cd native/hddl_cli && cargo build --release"
+        )
+    end
+  end
+
   defp raise_on_call(label) do
     fn _model_spec, _prompt, _schema, _llm_opts ->
       raise "structural non-invocation proof violated: #{label} was invoked"
@@ -93,39 +116,49 @@ defmodule AshA2A.Planning.RequestRouterPhraseTierTest do
 
   describe "phrase tier -- positive: a real structured phrase parses deterministically, zero LLM call" do
     test "the plain phrase (no variant clause) routes through the real solver, LLM never invoked" do
-      assert {:ok, %ExecutionPackage{} = package} =
-               route_with_phrase_templates_and_llm_guard("create a labeled item")
+      with_hddl("plain phrase real-solver test", fn ->
+        assert {:ok, %ExecutionPackage{} = package} =
+                 route_with_phrase_templates_and_llm_guard("create a labeled item")
 
-      # Real success from the real deterministic solver -- not a stub. If
-      # this had instead fallen through to the LLM tier, one of the two
-      # raise_on_call functions above would have raised and this test
-      # would have failed loudly instead.
-      assert package.standing == :candidate
-      assert package.authority == :none
-      assert package.plan_candidate.capability_ids == [@advance_id, @unlock_id]
+        # Real success from the real deterministic solver -- not a stub. If
+        # this had instead fallen through to the LLM tier, one of the two
+        # raise_on_call functions above would have raised and this test
+        # would have failed loudly instead.
+        assert package.standing == :candidate
+        assert package.authority == :none
+        assert package.plan_candidate.capability_ids == [@advance_id, @unlock_id]
+      end)
     end
 
     test "a real variant-clause phrase's named capture reaches the built envelope, LLM never invoked" do
-      assert {:ok, %ExecutionPackage{} = package} =
-               route_with_phrase_templates_and_llm_guard(
-                 "create a labeled item, forbidden variant"
-               )
+      with_hddl("forbidden-variant real-solver test", fn ->
+        assert {:ok, %ExecutionPackage{} = package} =
+                 route_with_phrase_templates_and_llm_guard(
+                   "create a labeled item, forbidden variant"
+                 )
 
-      assert package.standing == :candidate
-      assert package.plan_candidate.capability_ids == [@advance_id, @unlock_id]
+        assert package.standing == :candidate
+        assert package.plan_candidate.capability_ids == [@advance_id, @unlock_id]
+      end)
     end
 
     test "a real two-word variant clause (direct replan) parses the same way, LLM never invoked" do
-      assert {:ok, %ExecutionPackage{} = package} =
-               route_with_phrase_templates_and_llm_guard(
-                 "create a labeled item, direct replan variant"
-               )
+      with_hddl("direct-replan-variant real-solver test", fn ->
+        assert {:ok, %ExecutionPackage{} = package} =
+                 route_with_phrase_templates_and_llm_guard(
+                   "create a labeled item, direct replan variant"
+                 )
 
-      assert package.standing == :candidate
-      assert package.plan_candidate.capability_ids == [@advance_id, @unlock_id]
+        assert package.standing == :candidate
+        assert package.plan_candidate.capability_ids == [@advance_id, @unlock_id]
+      end)
     end
 
     test "telemetry reports tier: :phrase for a real phrase-tier dispatch" do
+      with_hddl("phrase-tier telemetry test", &phrase_telemetry_body/0)
+    end
+
+    defp phrase_telemetry_body do
       handler_id = {__MODULE__, make_ref()}
       test_pid = self()
 
@@ -156,6 +189,10 @@ defmodule AshA2A.Planning.RequestRouterPhraseTierTest do
     end
 
     test "the caller pin rejects a concurrent process's :tier_selected event (TQ-02 isolation)" do
+      with_hddl("caller-pin isolation test", &caller_pin_body/0)
+    end
+
+    defp caller_pin_body do
       handler_id = {__MODULE__, make_ref()}
       test_pid = self()
 

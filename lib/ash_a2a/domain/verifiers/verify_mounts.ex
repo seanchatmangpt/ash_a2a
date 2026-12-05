@@ -31,25 +31,35 @@ defmodule AshA2A.Domain.Verifiers.VerifyMounts do
   end
 
   defp run_checks(mounts, module) do
-    with :ok <- verify_agents_exist(mounts, module),
+    with {:ok, unavailable_warnings} <- verify_agents_exist(mounts, module),
          :ok <- verify_agent_modules(mounts, module),
          :ok <- verify_path_shape(mounts, module),
          :ok <- verify_unique_paths(mounts, module),
          :ok <- verify_no_prefix_overlap(mounts, module),
          :ok <- verify_unique_agent_bindings(mounts, module) do
-      warn_grpc(mounts)
+      case unavailable_warnings ++ grpc_warnings(mounts) do
+        [] -> :ok
+        warnings -> {:warn, warnings}
+      end
     end
   end
 
   defp verify_agents_exist(mounts, module) do
-    Enum.reduce_while(mounts, :ok, fn
-      %Mount{agent: nil}, :ok ->
-        {:cont, :ok}
+    Enum.reduce_while(mounts, {:ok, []}, fn
+      %Mount{agent: nil}, {:ok, warnings} ->
+        {:cont, {:ok, warnings}}
 
-      %Mount{agent: agent, path: path}, :ok ->
+      %Mount{agent: agent, path: path} = mount, {:ok, warnings} ->
         case Code.ensure_compiled(agent) do
           {:module, _} ->
-            {:cont, :ok}
+            {:cont, {:ok, warnings}}
+
+          {:error, :unavailable} ->
+            warning =
+              "mount `#{path}` references agent `#{inspect(agent)}`, which is not yet compiled; " <>
+                "cannot verify it is an AshA2A.Agent at compile time."
+
+            {:cont, {:ok, warnings ++ [warning]}}
 
           {:error, _} ->
             {:halt,
@@ -57,6 +67,7 @@ defmodule AshA2A.Domain.Verifiers.VerifyMounts do
               Spark.Error.DslError.exception(
                 module: module,
                 path: [:transport, :mount],
+                location: Spark.Dsl.Entity.anno(mount),
                 message:
                   "mount `#{path}` references agent `#{inspect(agent)}`, which does not exist " <>
                     "-- mounted agents must be compiled before the domain that mounts them"
@@ -72,19 +83,26 @@ defmodule AshA2A.Domain.Verifiers.VerifyMounts do
       %Mount{agent: nil}, :ok ->
         {:cont, :ok}
 
-      %Mount{agent: agent, path: path}, :ok ->
-        if agent_module?(agent) do
-          {:cont, :ok}
-        else
-          {:halt,
-           {:error,
-            Spark.Error.DslError.exception(
-              module: module,
-              path: [:transport, :mount],
-              message:
-                "mount `#{path}` references `#{inspect(agent)}`, which is not an AshA2A.Agent " <>
-                  "(expected a module defined with `use AshA2A.Agent`)"
-            )}}
+      %Mount{agent: agent, path: path} = mount, :ok ->
+        cond do
+          not Code.ensure_loaded?(agent) ->
+            # Already warned as `:unavailable` in `verify_agents_exist/2`.
+            {:cont, :ok}
+
+          agent_module?(agent) ->
+            {:cont, :ok}
+
+          true ->
+            {:halt,
+             {:error,
+              Spark.Error.DslError.exception(
+                module: module,
+                path: [:transport, :mount],
+                location: Spark.Dsl.Entity.anno(mount),
+                message:
+                  "mount `#{path}` references `#{inspect(agent)}`, which is not an AshA2A.Agent " <>
+                    "(expected a module defined with `use AshA2A.Agent`)"
+              )}}
         end
     end)
   end
@@ -95,42 +113,51 @@ defmodule AshA2A.Domain.Verifiers.VerifyMounts do
   end
 
   defp verify_path_shape(mounts, module) do
-    case Enum.find(mounts, fn %Mount{path: path} -> not match?("/" <> _, path) end) do
+    case Enum.find(mounts, fn %Mount{path: path} -> not valid_path?(path) end) do
       nil ->
         :ok
 
-      %Mount{path: path} ->
+      %Mount{path: path} = mount ->
         {:error,
          Spark.Error.DslError.exception(
            module: module,
            path: [:transport, :mount],
-           message: "mount path #{inspect(path)} must start with \"/\""
+           location: Spark.Dsl.Entity.anno(mount),
+           message:
+             "mount path #{inspect(path)} must start with \"/\" and consist of one or more " <>
+               "non-empty segments of letters, digits, \"_\" or \"-\" (no whitespace, \"?\", " <>
+               "\"#\", \"%\", \".\" or trailing slash; \"/\", \"//\", \"/a/\" and \"/a//b\" are refused)"
          )}
     end
   end
 
+  # `"/a"`, `"/a/b"`: one or more non-empty segments of `[A-Za-z0-9_-]` only.
+  # `?`, `#`, `%`, `.` (so `.`/`..` segments) and whitespace are refused.
+  defp valid_path?(path) when is_binary(path), do: Regex.match?(~r{\A(/[A-Za-z0-9_\-]+)+\z}, path)
+  defp valid_path?(_), do: false
+
   # `/a` and `/a/b` overlap: the router would match the shorter prefix first
   # and shadow the longer mount.
   defp verify_no_prefix_overlap(mounts, module) do
-    segments = Enum.map(mounts, fn %Mount{path: path} -> {path, split(path)} end)
+    segments = Enum.map(mounts, fn %Mount{path: path} = mount -> {path, split(path), mount} end)
 
     overlap =
-      for {p1, s1} <- segments,
-          {p2, s2} <- segments,
+      for {p1, s1, m1} <- segments,
+          {p2, s2, _m2} <- segments,
           p1 != p2,
-          s1 != [],
           List.starts_with?(s2, s1),
-          do: {p1, p2}
+          do: {p1, p2, m1}
 
     case overlap do
       [] ->
         :ok
 
-      [{short, long} | _] ->
+      [{short, long, mount} | _] ->
         {:error,
          Spark.Error.DslError.exception(
            module: module,
            path: [:transport, :mount],
+           location: Spark.Dsl.Entity.anno(mount),
            message:
              "mount path `#{short}` is a prefix of mount path `#{long}`; mounts must not overlap"
          )}
@@ -139,19 +166,18 @@ defmodule AshA2A.Domain.Verifiers.VerifyMounts do
 
   defp split(path), do: String.split(path, "/", trim: true)
 
-  defp warn_grpc(mounts) do
+  defp grpc_warnings(mounts) do
     case Enum.filter(mounts, &(&1.binding == :grpc)) do
       [] ->
-        :ok
+        []
 
       grpc ->
         paths = Enum.map_join(grpc, ", ", &"`#{&1.path}`")
 
-        {:warn,
-         [
-           "mount(s) #{paths} use the :grpc binding, which AshA2A.Domain.Router does not serve " <>
-             "(it answers a typed 501); serve them with AshA2A.Transport.GRPC.Server.Endpoint"
-         ]}
+        [
+          "mount(s) #{paths} use the :grpc binding, which AshA2A.Domain.Router does not serve " <>
+            "(it answers a typed 501); serve them with AshA2A.Transport.GRPC.Server.Endpoint"
+        ]
     end
   end
 
@@ -163,11 +189,12 @@ defmodule AshA2A.Domain.Verifiers.VerifyMounts do
       nil ->
         :ok
 
-      {path, _group} ->
+      {path, [_first, duplicate | _]} ->
         {:error,
          Spark.Error.DslError.exception(
            module: module,
            path: [:transport, :mount],
+           location: Spark.Dsl.Entity.anno(duplicate),
            message: "mount path `#{path}` is declared more than once"
          )}
     end
@@ -182,11 +209,12 @@ defmodule AshA2A.Domain.Verifiers.VerifyMounts do
       nil ->
         :ok
 
-      {{agent, binding}, _group} ->
+      {{agent, binding}, [_first, duplicate | _]} ->
         {:error,
          Spark.Error.DslError.exception(
            module: module,
            path: [:transport, :mount],
+           location: Spark.Dsl.Entity.anno(duplicate),
            message:
              "agent `#{inspect(agent)}` is mounted more than once over the `#{binding}` binding"
          )}
