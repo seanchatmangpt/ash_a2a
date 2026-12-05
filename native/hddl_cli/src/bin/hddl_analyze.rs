@@ -165,7 +165,7 @@ fn main() {
                 .collect();
             let matched: Vec<String> = markers
                 .iter()
-                .filter(|m| predicate_names.iter().any(|p| *p == m.as_str()))
+                .filter(|m| predicate_names.contains(&m.as_str()))
                 .cloned()
                 .collect();
             let entry = TerminalState {
