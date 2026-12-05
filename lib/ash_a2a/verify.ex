@@ -16,10 +16,13 @@ defmodule AshA2A.Verify do
 
   @impl true
   def verify(dsl) do
+    module = Verifier.get_persisted(dsl, :module)
+
     case Verifier.get_persisted(dsl, :ash_a2a_skill_overrides, nil) do
       nil ->
         {:error,
          Spark.Error.DslError.exception(
+           module: module,
            path: [:a2a],
            message: "AshA2A residual override compilation did not complete",
            location: Spark.Dsl.Transformer.get_section_anno(dsl, [:a2a])
@@ -37,6 +40,7 @@ defmodule AshA2A.Verify do
           {:error, refusals} ->
             {:error,
              Spark.Error.DslError.exception(
+               module: module,
                path: [:a2a],
                message: Enum.map_join(refusals, "; ", &"#{&1.code}: #{&1.detail}"),
                location: override_location(dsl, overrides)
@@ -84,7 +88,7 @@ defmodule AshA2A.Verify do
   end
 
   defp verify_consequence_topology(dsl, overrides) do
-    gate = Spark.Dsl.Transformer.get_option(dsl, [:authority], :gate, :two_port)
+    gate = Verifier.get_option(dsl, [:authority], :gate, :two_port)
 
     if gate in [:open, :disabled] do
       offenders =
@@ -104,6 +108,7 @@ defmodule AshA2A.Verify do
 
           {:error,
            Spark.Error.DslError.exception(
+             module: Verifier.get_persisted(dsl, :module),
              path: [:authority, :gate],
              message:
                "authority gate is #{inspect(gate)} but #{length(offenders)} exposed action(s) " <>
@@ -161,6 +166,7 @@ defmodule AshA2A.Verify do
 
           {:error,
            Spark.Error.DslError.exception(
+             module: Verifier.get_persisted(dsl, :module),
              path: [:a2a],
              message:
                "ambiguous skill name across resources (would be a runtime ambiguity): #{detail}",
@@ -184,8 +190,8 @@ defmodule AshA2A.Verify do
   # non-default there must not be silently inert: it is surfaced as a
   # compile-time warning.
   defp inert_section_warnings(dsl) do
-    lease_ms = Spark.Dsl.Transformer.get_option(dsl, [:authority], :lease_duration_ms, 60_000)
-    gate = Spark.Dsl.Transformer.get_option(dsl, [:authority], :gate, :two_port)
+    lease_ms = Verifier.get_option(dsl, [:authority], :lease_duration_ms, 60_000)
+    gate = Verifier.get_option(dsl, [:authority], :gate, :two_port)
 
     [
       if(gate == :open,

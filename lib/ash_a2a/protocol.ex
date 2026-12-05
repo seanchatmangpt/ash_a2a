@@ -87,7 +87,7 @@ defmodule AshA2A.Protocol do
     meta = %{agent: agent, streaming: false}
 
     :telemetry.span([:a2a, :agent, :call], meta, fn ->
-      case GenServer.call(agent, {:message, message, opts}, timeout) do
+      case safe_call(agent, {:message, message, opts}, timeout) do
         {:ok, %AshA2A.Protocol.Message{} = reply} = result ->
           {result,
            Map.merge(meta, %{
@@ -144,7 +144,7 @@ defmodule AshA2A.Protocol do
     meta = %{agent: agent, streaming: true}
 
     :telemetry.span([:a2a, :agent, :call], meta, fn ->
-      case GenServer.call(agent, {:message, message, opts}, timeout) do
+      case safe_call(agent, {:message, message, opts}, timeout) do
         {:ok, %AshA2A.Protocol.Task{metadata: %{stream: enum}} = task} ->
           result = {:ok, task, enum}
 
@@ -171,4 +171,27 @@ defmodule AshA2A.Protocol do
       end
     end)
   end
+
+  # GenServer.call exits of the form `{reason, {GenServer, :call, _}}` for
+  # timeout / noproc / normal / shutdown become `{:error, {:agent_exit, reason}}`.
+  # Any other exit (e.g. a handler crash inside the agent) propagates unchanged.
+  @doc false
+  @spec safe_call(GenServer.server(), term(), timeout()) :: term()
+  def safe_call(agent, request, timeout) do
+    GenServer.call(agent, request, timeout)
+  catch
+    :exit, {reason, {GenServer, :call, _}} = exit_reason ->
+      if lifecycle_exit?(reason) do
+        {:error, {:agent_exit, reason}}
+      else
+        exit(exit_reason)
+      end
+  end
+
+  defp lifecycle_exit?(:timeout), do: true
+  defp lifecycle_exit?(:noproc), do: true
+  defp lifecycle_exit?(:normal), do: true
+  defp lifecycle_exit?(:shutdown), do: true
+  defp lifecycle_exit?({:shutdown, _}), do: true
+  defp lifecycle_exit?(_), do: false
 end

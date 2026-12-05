@@ -387,10 +387,14 @@ defmodule AshA2A.Dispatcher do
     Enum.reduce_while(ids, :ok, fn id, :ok ->
       case Map.get(table, id) do
         {mod, fun} when is_atom(mod) and is_atom(fun) ->
-          case apply(mod, fun, [event]) do
-            :ok -> {:cont, :ok}
-            {:error, reason} -> {:halt, {:error, {id, reason}}}
-            other -> {:halt, {:error, {id, {:bad_hook_return, other}}}}
+          if Code.ensure_loaded?(mod) and function_exported?(mod, fun, 1) do
+            case apply(mod, fun, [event]) do
+              :ok -> {:cont, :ok}
+              {:error, reason} -> {:halt, {:error, {id, reason}}}
+              other -> {:halt, {:error, {id, {:bad_hook_return, other}}}}
+            end
+          else
+            {:halt, {:error, {id, :hook_unresolved}}}
           end
 
         _ ->

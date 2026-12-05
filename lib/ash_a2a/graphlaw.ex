@@ -90,4 +90,18 @@ defmodule AshA2A.GraphLaw do
   @doc "Basename of the vendored artifact, as recorded in the manifest."
   @spec artifact_name() :: String.t()
   def artifact_name, do: @artifact
+
+  @doc """
+  Fence: admits only exports that have a conformance vector for the vendored artifact; any other
+  export is refused with a typed `:graphlaw_out_of_corpus` error before dispatch.
+  """
+  @spec fence(String.t()) :: :ok | {:error, map()}
+  def fence(fun) when is_binary(fun) do
+    {:ok, jobs} = AshA2A.GraphLaw.ConformanceVectors.jobs()
+    corpus = jobs |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+
+    if fun in corpus,
+      do: :ok,
+      else: {:error, %{code: :graphlaw_out_of_corpus, function: fun, corpus: corpus}}
+  end
 end

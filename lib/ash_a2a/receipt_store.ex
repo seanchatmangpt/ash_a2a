@@ -75,8 +75,24 @@ defmodule AshA2A.ReceiptStore do
   @callback fetch(AshA2A.Identity.t(), keyword()) :: {:ok, Receipt.t()} | :error
 
   @callback claim_actuation(Actuation.t(), Command.t(), keyword()) :: actuation_claim_result()
-  @callback commit_actuation(Actuation.t(), Receipt.t(), keyword()) :: :ok | {:error, term()}
-  @callback release_actuation(Actuation.t(), keyword()) :: :ok
+  @doc """
+  Commit the finalized receipt against the actuation id. Besides store
+  unavailability, stores may answer `{:error, :stale_claimant}` (the claim is
+  held by another command id) or `{:error, :actuation_already_committed}` (a
+  different receipt is already committed); both are terminal, never retried.
+  """
+  @callback commit_actuation(Actuation.t(), Receipt.t(), keyword()) ::
+              :ok
+              | {:error, :stale_claimant | :actuation_already_committed | :unclaimed_actuation}
+              | {:error, term()}
+
+  @doc """
+  Release an unexecuted actuation claim. `opts[:command_id]` identifies the
+  caller; a store returns `{:error, :not_claim_owner}` when the claim is held
+  by a different command id.
+  """
+  @callback release_actuation(Actuation.t(), keyword()) ::
+              :ok | {:error, :not_claim_owner} | {:error, term()}
 
   @doc """
   Fencing check (finding R4): `:ok` when `execution_id` still holds the claim

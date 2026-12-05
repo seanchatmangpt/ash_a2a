@@ -431,8 +431,11 @@ defmodule AshA2A.Domain do
       name: agent[:name],
       url: url,
       version: agent[:version],
-      endpoint: url && Path.join(url, mount),
+      endpoint: url && join_url(url, mount),
       mount: mount
     }
   end
+
+  defp join_url(base, path),
+    do: String.trim_trailing(base, "/") <> "/" <> String.trim_leading(path, "/")
 end

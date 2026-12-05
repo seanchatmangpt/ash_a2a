@@ -32,6 +32,7 @@ defmodule AshA2A.Chicago do
   The full specification is `docs/archive/rfc/RFC-SA2A-002-v26.9.16.md`.
   """
 
+  alias AshA2A.BeamFile
   alias AshA2A.Chicago.{Court, Profile, Runner}
 
   @doc """
@@ -40,11 +41,8 @@ defmodule AshA2A.Chicago do
   """
   @spec courts() :: [module()]
   def courts do
-    _ = Application.load(:ash_a2a)
-
     :ash_a2a
-    |> Application.spec(:modules)
-    |> List.wrap()
+    |> BeamFile.modules_exporting(:__chicago_court__, 0)
     |> Enum.filter(&Court.discoverable?/1)
     |> Enum.sort_by(&{&1.gate() || 99, &1.id()})
   end
@@ -64,14 +62,8 @@ defmodule AshA2A.Chicago do
   """
   @spec refusal_codes() :: %{atom() => atom()}
   def refusal_codes do
-    _ = Application.load(:ash_a2a)
-
     :ash_a2a
-    |> Application.spec(:modules)
-    |> List.wrap()
-    |> Enum.filter(
-      &(Code.ensure_loaded?(&1) and function_exported?(&1, :__sa2a_refusal_codes__, 0))
-    )
+    |> BeamFile.modules_exporting(:__sa2a_refusal_codes__, 0)
     |> Enum.reduce(%{}, fn module, acc -> Map.merge(acc, module.__sa2a_refusal_codes__()) end)
   end
 end

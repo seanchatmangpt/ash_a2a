@@ -40,6 +40,7 @@ defmodule AshA2A.Health do
   @type check :: %{required(:status) => status(), optional(atom()) => term()}
 
   @default_outbox_ready_max 1_000
+  @check_timeout_ms 1_500
 
   @doc "Whether the `:ash_a2a` supervision tree is running."
   @spec liveness() :: {:ok | :down, map()}
@@ -55,14 +56,35 @@ defmodule AshA2A.Health do
   def readiness do
     started = System.monotonic_time()
 
-    checks = %{
-      supervisor: guarded(&supervisor_check/0),
-      receipt_store: guarded(&receipt_store_check/0),
-      receipt_outbox: guarded(&receipt_outbox_check/0),
-      graph_law: guarded(&graph_law_check/0),
-      kill_switch: guarded(&kill_switch_check/0),
-      ocel: guarded(&ocel_check/0)
-    }
+    check_specs = [
+      {:supervisor, &supervisor_check/0},
+      {:receipt_store, &receipt_store_check/0},
+      {:receipt_outbox, &receipt_outbox_check/0},
+      {:graph_law, &graph_law_check/0},
+      {:kill_switch, &kill_switch_check/0},
+      {:ocel, &ocel_check/0}
+    ]
+
+    checks =
+      check_specs
+      |> Task.async_stream(
+        fn {name, fun} -> {name, guarded(fun)} end,
+        max_concurrency: length(check_specs),
+        timeout: @check_timeout_ms,
+        on_timeout: :kill_task,
+        ordered: true
+      )
+      |> Enum.zip(check_specs)
+      |> Map.new(fn
+        {{:ok, {name, result}}, _spec} ->
+          {name, result}
+
+        {{:exit, :timeout}, {name, _fun}} ->
+          {name, %{status: :down, reason: :check_timeout}}
+
+        {{:exit, _reason}, {name, _fun}} ->
+          {name, %{status: :down, reason: :check_failed, error: :exit}}
+      end)
 
     status = aggregate(checks)
 

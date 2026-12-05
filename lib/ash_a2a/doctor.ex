@@ -270,6 +270,18 @@ defmodule AshA2A.Doctor do
         ],
         else: []
 
+    anonymous_open =
+      if ctx.env.(:allow_anonymous) == true,
+        do: [
+          finding(
+            :error,
+            :anonymous_allowed,
+            "Application config :allow_anonymous is true; unauthenticated callers are admitted.",
+            "Remove the setting or set `config :ash_a2a, allow_anonymous: false`."
+          )
+        ],
+        else: []
+
     mounts_open =
       for domain <- domains,
           AshA2A.Domain.Info.mounts(domain) != [],
@@ -282,7 +294,7 @@ defmodule AshA2A.Doctor do
         )
       end
 
-    caller_open ++ mounts_open
+    caller_open ++ anonymous_open ++ mounts_open
   end
 
   defp dep_findings(ctx) do

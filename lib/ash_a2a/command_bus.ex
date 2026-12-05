@@ -154,6 +154,7 @@ defmodule AshA2A.CommandBus do
     Identity,
     KillSwitch,
     Postcondition,
+    PQC.ChatmanConservation,
     Receipt,
     ReceiptOutbox,
     Authority.TwoPortGate
@@ -163,6 +164,7 @@ defmodule AshA2A.CommandBus do
 
   @ocel_pending_key :ash_a2a_ocel_pending_dispatch
   @default_dispatch_timeout_ms 30_000
+  @terminal_actuation_commit_errors [:stale_claimant, :actuation_already_committed]
 
   @doc false
   # S42 totality for the typed codes this module introduces.
@@ -174,6 +176,7 @@ defmodule AshA2A.CommandBus do
       authority_constraint_mismatch: :refused_authority,
       authority_revalidation_unavailable: :blocked_resource,
       refused_lease: :refused_authority,
+      conservation_refused: :refused_authority,
       stale_execution: :refused_identity,
       dispatch_timeout: :blocked_resource,
       dispatch_lost: :blocked_resource
@@ -212,6 +215,7 @@ defmodule AshA2A.CommandBus do
          :ok <- observe_admission(command, consequence, admit(command, consequence)),
          :ok <- observe_kill_switch(command, check_kill_switch(opts)),
          :ok <- observe_lease_gate(command, check_lease_gate(command, opts)),
+         :ok <- observe_conservation_gate(command, check_conservation_gate(command, opts)),
          claim <- observe_claim(command, claim_receipt(store, command, store_opts)) do
       case claim do
         {:replay, receipt} ->
@@ -379,12 +383,12 @@ defmodule AshA2A.CommandBus do
             # consequence boundary, so the anchor and the actuation claim
             # are released and the command is refused.
             ReceiptOutbox.remove(anchor)
-            release_actuation(store, actuation, consequence, store_opts, opts)
+            release_actuation(store, actuation, command, consequence, store_opts, opts)
             refuse_unconfirmed_execution(command, execution_id, anchor, reason)
         end
 
       {:error, reason} ->
-        release_actuation(store, actuation, consequence, store_opts, opts)
+        release_actuation(store, actuation, command, consequence, store_opts, opts)
 
         refuse_unanchored_execution(
           store,
@@ -436,11 +440,18 @@ defmodule AshA2A.CommandBus do
           |> Postcondition.apply_to_receipt(postcondition)
           |> mark_standing(store)
 
-        _ = commit_actuation(store, actuation, receipt, consequence, store_opts, opts)
+        # V2611-343: a failed actuation commit is telemetry-visible
+        # (commit_actuation/6 emits [:actuation_commit]) and is carried on the
+        # error detail when the caller receives an error; a committed primary
+        # receipt keeps `{:ok, receipt}` because stores answer later claims of
+        # the effect from that receipt (R1).
+        actuation_commit =
+          commit_actuation(store, actuation, receipt, consequence, store_opts, opts)
 
         store
         |> commit_receipt(receipt, store_opts)
         |> Postcondition.consequence_result(postcondition)
+        |> attach_actuation_commit(actuation_commit)
     end
   end
 
@@ -711,6 +722,7 @@ defmodule AshA2A.CommandBus do
       if result != :ok do
         emit_boundary([:actuation_commit], receipt, %{
           outcome: :failed,
+          terminal: match?({:error, r} when r in @terminal_actuation_commit_errors, result),
           reason: inspect(result),
           receipt_id: identity_value(receipt.receipt_id)
         })
@@ -724,10 +736,20 @@ defmodule AshA2A.CommandBus do
 
   defp commit_actuation(_store, _actuation, _receipt, _consequence, _store_opts, _opts), do: :ok
 
+  defp attach_actuation_commit({:error, %{} = detail}, {:error, _} = failed),
+    do: {:error, Map.put(detail, :actuation_commit, failed)}
+
+  defp attach_actuation_commit(result, _actuation_commit), do: result
+
   defp commit_actuation_with_retries(store, actuation, receipt, store_opts, delays) do
     case commit_actuation_once(store, actuation, receipt, store_opts) do
       :ok ->
         :ok
+
+      # Terminal: fenced out (another claimant owns the effect) or the effect
+      # already carries a different committed receipt. Retrying cannot succeed.
+      {:error, reason} = terminal when reason in @terminal_actuation_commit_errors ->
+        terminal
 
       error ->
         case delays do
@@ -758,11 +780,20 @@ defmodule AshA2A.CommandBus do
       {:error, :actuation_store_unavailable}
   end
 
-  defp release_actuation(store, actuation, consequence, store_opts, opts)
+  defp release_actuation(store, actuation, command, consequence, store_opts, opts)
        when consequence in [:change, :external_do] do
-    if enforce_actuation?(store, actuation, opts),
-      do: store.release_actuation(actuation, store_opts),
-      else: :ok
+    if enforce_actuation?(store, actuation, opts) do
+      # Ownership: the store only releases a claim held by this command id.
+      release_opts = Keyword.put(store_opts, :command_id, command.command_id)
+
+      case store.release_actuation(actuation, release_opts) do
+        :ok -> :ok
+        {:error, reason} -> {:error, reason}
+        other -> {:error, {:unexpected, other}}
+      end
+    else
+      :ok
+    end
   rescue
     error ->
       note_failure(:rescue_4, error)
@@ -773,7 +804,8 @@ defmodule AshA2A.CommandBus do
       {:error, :actuation_release_failed}
   end
 
-  defp release_actuation(_store, _actuation, _consequence, _store_opts, _opts), do: :ok
+  defp release_actuation(_store, _actuation, _command, _consequence, _store_opts, _opts),
+    do: :ok
 
   defp actuation_aware?(store) do
     Code.ensure_loaded?(store) and function_exported?(store, :claim_actuation, 3) and
@@ -1088,6 +1120,37 @@ defmodule AshA2A.CommandBus do
     end
   end
 
+  defp check_conservation_gate(_command, opts) do
+    case Keyword.get(opts, :conservation) do
+      nil ->
+        :skip
+
+      conservation_input when is_map(conservation_input) ->
+        case ChatmanConservation.verify(conservation_input) do
+          {:ok, verification_receipt} ->
+            {:admitted, verification_receipt}
+
+          {:error, {:refused, reason, details}} ->
+            {:error,
+             %{
+               code: :conservation_refused,
+               reason: reason,
+               details: details,
+               detail: "command refused by ChatmanConservation gate: #{reason}"
+             }}
+        end
+
+      _other ->
+        {:error,
+         %{
+           code: :conservation_refused,
+           reason: :invalid_conservation_input,
+           details: %{reason: "conservation option must be a map"},
+           detail: "command refused by ChatmanConservation gate: invalid_conservation_input"
+         }}
+    end
+  end
+
   # RFC-SA2A-004 S10/S11: AUTHORITY_REVALIDATED. Immediately before DO --
   # after the anchor is persisted and the claim confirmed -- authority is
   # re-checked against the authoritative broker (when one is configured) and
@@ -1273,7 +1336,7 @@ defmodule AshA2A.CommandBus do
          %{code: code} = error
        ) do
     if anchor, do: ReceiptOutbox.remove(anchor)
-    release_actuation(store, actuation, consequence, store_opts, opts)
+    release_actuation(store, actuation, command, consequence, store_opts, opts)
 
     # §40/§41: once an anchor was persisted, its receipt identity is law.
     # The pre-DO refusal receipt must FINALIZE that anchor -- preserving its
@@ -1293,10 +1356,16 @@ defmodule AshA2A.CommandBus do
       |> mark_standing(store)
 
     delays = receipt_commit_retry_delays_ms()
-    _ = commit_with_retries(store, receipt, store_opts, delays)
-    emit_boundary([:pre_do_gate], command, %{outcome: :refused, code: code})
+    commit_result = commit_with_retries(store, receipt, store_opts, delays)
 
-    {:error, Map.put(error, :receipt, receipt)}
+    emit_boundary([:pre_do_gate], command, %{
+      outcome: :refused,
+      code: code,
+      primary_receipt_commit: commit_result
+    })
+
+    {:error,
+     error |> Map.put(:receipt, receipt) |> Map.put(:primary_receipt_commit, commit_result)}
   end
 
   defp kill_switch_unavailable do
@@ -1429,6 +1498,27 @@ defmodule AshA2A.CommandBus do
 
   defp observe_lease_gate(command, {:error, %{code: code, mask: mask} = error}) do
     emit_boundary([:lease_gate], command, %{outcome: :refused, code: code, mask: mask})
+    {:error, error}
+  end
+
+  defp observe_conservation_gate(_command, :skip), do: :ok
+
+  defp observe_conservation_gate(command, {:admitted, verification_receipt}) do
+    emit_boundary([:conservation_gate], command, %{
+      outcome: :admitted,
+      tenant_id: verification_receipt.tenant_id
+    })
+
+    :ok
+  end
+
+  defp observe_conservation_gate(command, {:error, %{code: code, reason: reason} = error}) do
+    emit_boundary([:conservation_gate], command, %{
+      outcome: :refused,
+      code: code,
+      reason: reason
+    })
+
     {:error, error}
   end
 

@@ -116,37 +116,81 @@ defmodule AshA2A.Application do
     # RFC-SA2A-007: profile enforcement runs before any child (or hook) starts.
     :ok = AshA2A.SecurityProfile.Boot.run!()
 
-    agents = agents()
+    boot(agents(), &start_supervisor/1)
+  end
 
-    # `AshA2A.Telemetry.OcelForwarder.attach!/0` is real and correct
-    # (`ocel_forwarder.ex`) but was never called from anywhere in `lib/` --
-    # only 3 test files attached it directly, so a host app got no OCEL
-    # forwarding for `[:ash_a2a, :dispatch, :stop]`/`[:ash_a2a, :receipt,
-    # :committed]` events by default, silently. Attaching here is a real
-    # no-op cost when unconfigured: `attach/2` is idempotent
-    # (`{:error, :already_exists} -> :ok`) and `handle_event/4` only ever
-    # POSTs when `Application.get_env(:ash_a2a, :ocel_ingest_url)` is set --
-    # otherwise every event handler short-circuits to `:ok`. This makes the
-    # forwarder live-by-default the moment a host configures an ingest URL,
-    # instead of requiring every host to remember to call `attach!/0` itself.
-    :ok = AshA2A.Telemetry.OcelForwarder.attach!()
-    _ = AshA2A.Telemetry.OcelForwarder.warn_if_unconfigured()
-    _ = attach_otel()
-
+  @doc false
+  # Boot sequence with an injectable supervisor start function so the
+  # failure paths are exercisable against real telemetry state.
+  @spec boot([module()], (list() -> Supervisor.on_start())) :: Supervisor.on_start()
+  def boot(agents, start_fun) when is_function(start_fun, 1) do
     # Seeds this runtime's standing-ledger key before any envelope can be
     # sealed, so two concurrent first-transitions cannot race on generating it.
     # `AshA2A.Semantic.Standing` seals every standing transition under this key
     # and re-verifies the seal on the next one -- that chain is what makes
     # `%AshA2A.Semantic.Envelope{standing: :admitted}` a refusal rather than a
     # standing. See that module's "Standing cannot be forged" section.
-    :ok = AshA2A.Semantic.Standing.ensure_ledger_key()
-
     facts = AshA2A.Health.runtime_facts()
     :ok = report_runtime(facts)
 
-    with :ok <- enforce_durability(facts) do
-      start_supervisor(agents)
+    with :ok <- enforce_durability(facts),
+         # The ledger key is written only once durability enforcement passed,
+         # so a refused boot leaves no key behind.
+         :ok <- AshA2A.Semantic.Standing.ensure_ledger_key(),
+         {:ok, pid} = started <- start_fun.(agents) do
+      # `AshA2A.Telemetry.OcelForwarder.attach!/0` makes OCEL forwarding
+      # live-by-default (idempotent; handlers only POST when
+      # `:ocel_ingest_url` is set). Handlers are global, so they are attached
+      # only AFTER a successful supervisor start: a refused durability check
+      # or failed start must not leave them attached with no tree behind them.
+      # A raise mid-attach detaches everything and stops the supervisor.
+      try do
+        :ok = AshA2A.Telemetry.OcelForwarder.attach!()
+        _ = AshA2A.Telemetry.OcelForwarder.warn_if_unconfigured()
+        _ = attach_otel()
+        started
+      rescue
+        e -> attach_failed(pid, e)
+      catch
+        kind, reason -> attach_failed(pid, {kind, reason})
+      end
     end
+  end
+
+  @handler_ids [
+    {AshA2A.Telemetry.OcelForwarder, :dispatch_stop},
+    {AshA2A.Telemetry.OcelForwarder, :dispatch_exception},
+    {AshA2A.Telemetry.OcelForwarder, :receipt_committed},
+    {AshA2A.Telemetry.OcelForwarder, :receipt_outboxed},
+    "ash-a2a-otel"
+  ]
+
+  @impl true
+  def stop(_state) do
+    detach_all()
+    :ok
+  end
+
+  @doc false
+  # Detaches every telemetry handler id this application attaches;
+  # `{:error, :not_found}` is ignored.
+  @spec detach_all() :: :ok
+  def detach_all do
+    Enum.each(@handler_ids, fn id ->
+      _ = :telemetry.detach(id)
+    end)
+  end
+
+  defp attach_failed(pid, reason) do
+    detach_all()
+
+    try do
+      Supervisor.stop(pid)
+    catch
+      _, _ -> :ok
+    end
+
+    {:error, {:attach_failed, reason}}
   end
 
   @doc "Configured agent modules: `config :ash_a2a, :agents` (default `[]`)."
@@ -172,13 +216,33 @@ defmodule AshA2A.Application do
   def outbox_reconciler?, do: Application.get_env(:ash_a2a, :outbox_reconciler, true)
 
   defp start_supervisor(agents) do
+    # Core stores and authority brokers share a `:rest_for_one` subtree so a
+    # store restart propagates to dependent brokers without tearing down
+    # independent transports, agents, or the Wasmtime host.
+    core_children = receipt_store_children() ++ authority_broker_children()
+
+    core_store_subtree =
+      if core_children == [] do
+        []
+      else
+        [
+          %{
+            id: AshA2A.CoreStoreSupervisor,
+            type: :supervisor,
+            shutdown: :infinity,
+            start:
+              {Supervisor, :start_link,
+               [core_children, [strategy: :rest_for_one, name: AshA2A.CoreStoreSupervisor]]}
+          }
+        ]
+      end
+
     # ARD v26.10.4 §2: the enterprise subtree is listed unconditionally;
     # with no enterprise key configured (dev/test default) it starts as
     # `:ignore` and the boot is unchanged. See
     # `AshA2A.Enterprise.Supervisor` for the per-key gate table.
     children =
-      receipt_store_children() ++
-        authority_broker_children() ++
+      core_store_subtree ++
         outbox_reconciler_children() ++
         [
           # A2A-2602: the OCEL forwarder's per-event supervised tasks are
@@ -191,10 +255,16 @@ defmodule AshA2A.Application do
           {Task.Supervisor,
            name: AshA2A.Telemetry.TaskSupervisor,
            max_children: AshA2A.Telemetry.OcelForwarder.max_in_flight()},
-          # Supervised, unbounded-by-default home for push-notification
-          # webhook deliveries (`AshA2A.Protocol.PushNotification`).
-          {Task.Supervisor, name: AshA2A.Protocol.PushTaskSupervisor},
+          # Supervised, bounded home for push-notification webhook deliveries
+          # (`AshA2A.Protocol.PushNotification`). Default 256 concurrent
+          # deliveries; tune per host via `config :ash_a2a, :push_max_in_flight, n`.
+          {Task.Supervisor,
+           name: AshA2A.Protocol.PushTaskSupervisor,
+           max_children: Application.get_env(:ash_a2a, :push_max_in_flight, 256)},
           {AshA2A.Semantic.PackageStore, []},
+          # Supervised owner of the `:a2a_jwks_cache` ETS table, so the lazy
+          # unlinked `JwksCacheOwner.ensure_started/0` is a no-op.
+          {AshA2A.Protocol.Plug.SecurityValidators.JwksCacheOwner, []},
           # `AshA2A.KillSwitch`: a real, standalone class-level halt
           # primitive (see its moduledoc). Started here as a node-wide
           # singleton, the same idiom as `AshA2A.Semantic.PackageStore`
@@ -223,16 +293,41 @@ defmodule AshA2A.Application do
         [{AshA2A.Enterprise.Supervisor, []}, {AshA2A.Transport.Live.Supervisor, []}] ++
         grpc_children()
 
-    # `:rest_for_one`: the stores/broker/reconciler are listed first, so when one
-    # restarts every dependent child after it restarts too (no stale handles);
-    # a crash of a later child never touches the stores before it.
+    # `:one_for_one` at the root isolates independent services (reconciler,
+    # task supervisors, package store, kill switch, WasmexHost, transports)
+    # while `AshA2A.CoreStoreSupervisor` handles `:rest_for_one` ordering for
+    # the core stores and brokers.
+    #
+    # L1: the flat child list is pinned by callers (`Supervisor.terminate_child(
+    # AshA2A.Supervisor, WasmexHost)` in bench/), so children keep their ids;
+    # optional/heavy children get an explicit `:shutdown` and the root restart
+    # budget is widened (20 per 30 s) so one crash-looping optional child is
+    # less likely to exhaust it and take unrelated agents down.
+    # L2 (note): core store restarts are `:rest_for_one` inside
+    # `AshA2A.CoreStoreSupervisor`; an in-memory store loses its state on
+    # restart by design -- durable stores (Ekv) are the recovery path.
+    children = Enum.map(children, &with_shutdown/1)
+
     Supervisor.start_link(children,
-      strategy: :rest_for_one,
-      max_restarts: 10,
+      strategy: :one_for_one,
+      max_restarts: 20,
       max_seconds: 30,
       name: AshA2A.Supervisor
     )
   end
+
+  # Explicit `:shutdown` for optional worker children (Wasmtime host gets
+  # longer to release the instance); supervisors and others are untouched.
+  defp with_shutdown({AshA2A.GraphLaw.WasmexHost, _} = child),
+    do: Supervisor.child_spec(child, shutdown: 10_000)
+
+  defp with_shutdown({AshA2A.KillSwitch, _} = child),
+    do: Supervisor.child_spec(child, shutdown: 5_000)
+
+  defp with_shutdown({AshA2A.Semantic.PackageStore, _} = child),
+    do: Supervisor.child_spec(child, shutdown: 5_000)
+
+  defp with_shutdown(other), do: other
 
   @doc false
   # Config-driven gRPC listener child. Empty unless `config :ash_a2a, :grpc`
@@ -252,14 +347,10 @@ defmodule AshA2A.Application do
   end
 
   @doc false
-  # Never crashes boot: OTel absent returns `{:error, :opentelemetry_not_loaded}`.
-  def attach_otel do
-    AshA2A.Protocol.Telemetry.OTel.attach()
-  rescue
-    _ -> :ok
-  catch
-    _, _ -> :ok
-  end
+  # The only expected failure is the optional OTel API being absent, which
+  # `OTel.attach/0` reports as `{:error, :opentelemetry_not_loaded}` (guarded
+  # by `Code.ensure_loaded?`). Any other error is a bug and must surface.
+  def attach_otel, do: AshA2A.Protocol.Telemetry.OTel.attach()
 
   @doc false
   # Public (undocumented) so the default and the opt-out can be exercised

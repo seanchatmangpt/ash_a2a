@@ -58,6 +58,73 @@ defmodule AshA2A.BeamFile do
   end
 
   @doc """
+  Returns compiled `app` modules that export `fun_name/arity`, cached in
+  `:persistent_term` per compiled module list and built single-flight.
+
+  Uses `:prim_file.read_file/1` + `FOR1` atom-table prefiltering for unloaded
+  modules so non-matching modules never contend on `:code_server` or
+  `:file_server_2`.
+  """
+  @spec modules_exporting(atom(), atom(), non_neg_integer()) :: [module()]
+  def modules_exporting(app, fun_name, arity)
+      when is_atom(app) and is_atom(fun_name) and is_integer(arity) and arity >= 0 do
+    _ = Application.load(app)
+    modules = List.wrap(Application.spec(app, :modules))
+    key = {__MODULE__, :modules_exporting, app, fun_name, arity, :erlang.phash2(modules)}
+
+    case :persistent_term.get(key, nil) do
+      nil ->
+        :global.trans({key, self()}, fn ->
+          case :persistent_term.get(key, nil) do
+            nil ->
+              found = scan_modules_exporting(app, modules, fun_name, arity)
+              :persistent_term.put(key, found)
+              found
+
+            found ->
+              found
+          end
+        end)
+
+      found ->
+        found
+    end
+  end
+
+  defp scan_modules_exporting(app, modules, fun_name, arity) do
+    ebin = Application.app_dir(app, "ebin")
+    fun_bin = Atom.to_string(fun_name)
+    Enum.filter(modules, &exports_function?(&1, ebin, fun_name, fun_bin, arity))
+  end
+
+  defp exports_function?(mod, ebin, fun_name, fun_bin, arity) do
+    case :code.is_loaded(mod) do
+      {:file, _} ->
+        function_exported?(mod, fun_name, arity)
+
+      false ->
+        # Uncompressed BEAM files store every exported function name in their
+        # uncompressed atom table; skip non-matching modules without loading
+        # ~1,250 modules through :code_server or going through :file_server_2.
+        beam_path = Path.join(ebin, "#{mod}.beam")
+
+        maybe_match? =
+          case :prim_file.read_file(beam_path) do
+            {:ok, <<"FOR1", _::binary>> = bin} ->
+              :binary.match(bin, fun_bin) != :nomatch
+
+            {:ok, _compressed_or_other} ->
+              true
+
+            {:error, _} ->
+              true
+          end
+
+        maybe_match? and Code.ensure_loaded?(mod) and function_exported?(mod, fun_name, arity)
+    end
+  end
+
+  @doc """
   Interns every atom `module`'s compiled BEAM names -- its atom table and its
   literal table -- WITHOUT loading or running the module.
 

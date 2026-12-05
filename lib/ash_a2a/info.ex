@@ -55,14 +55,18 @@ defmodule AshA2A.Info do
     end
   end
 
+  @doc "Returns `true` when `resource_or_domain` has compiled `AshA2A` extension state."
   @spec capability_index?(module()) :: boolean()
   def capability_index?(resource_or_domain) do
-    match?({:ok, _}, capability_index_result(resource_or_domain))
+    kind = Extension.get_persisted(resource_or_domain, :ash_a2a_subject_kind, nil)
+    overrides = Extension.get_persisted(resource_or_domain, :ash_a2a_skill_overrides, nil)
+    kind in [:resource, :domain] and is_list(overrides)
   end
 
   @doc "Looks up one projected skill by A2A id or residual display/selector name."
   @spec skill(module(), atom() | String.t()) ::
-          {:ok, AshA2A.CapabilityIndex.skill()} | {:error, :skill_not_found}
+          {:ok, AshA2A.CapabilityIndex.skill()}
+          | {:error, :skill_not_found | {:ambiguous_skill, atom() | String.t()}}
   def skill(resource_or_domain, selector) do
     resource_or_domain
     |> capability_index()
@@ -187,7 +191,7 @@ defmodule AshA2A.Info do
   end
 
   @doc "The compiled authority admission gate (:two_port, :open, or :disabled)."
-  @spec authority_gate(module()) :: atom()
+  @spec authority_gate(module()) :: :two_port | :open | :disabled
   def authority_gate(resource_or_domain) do
     Extension.get_persisted(resource_or_domain, :ash_a2a_authority_gate, :two_port)
   end

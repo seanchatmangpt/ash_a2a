@@ -128,7 +128,7 @@ defmodule AshA2A.Bidi do
   def ensure_started(name \\ @default_name) do
     case Process.whereis(name) do
       nil ->
-        case Supervisor.start_link(__MODULE__, name: name, name: name) do
+        case start_link(name: name) do
           {:ok, _pid} -> name
           {:error, {:already_started, _pid}} -> name
         end
