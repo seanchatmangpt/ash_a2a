@@ -4,8 +4,10 @@
 
 defmodule AshA2A.C2.MemoryClaimStore do
   @behaviour AshA2A.C2.ClaimStore
+  @spec start_link() :: Agent.on_start()
   def start_link, do: Agent.start_link(fn -> %{} end, name: __MODULE__)
 
+  @impl true
   def claim(d, g),
     do:
       Agent.get_and_update(__MODULE__, fn s ->
@@ -14,10 +16,14 @@ defmodule AshA2A.C2.MemoryClaimStore do
           else: {:ok, Map.put(s, d, {g, :claimed})}
       end)
 
+  @impl true
   def complete(d, r),
     do:
-      Agent.update(
-        __MODULE__,
-        &Map.update(&1, d, {0, {:completed, r}}, fn {g, _} -> {g, {:completed, r}} end)
-      )
+      Agent.get_and_update(__MODULE__, fn s ->
+        case Map.get(s, d) do
+          {_, {:completed, prior}} -> {{:error, {:already_complete, prior}}, s}
+          {g, _} -> {:ok, Map.put(s, d, {g, {:completed, r}})}
+          nil -> {:ok, Map.put(s, d, {0, {:completed, r}})}
+        end
+      end)
 end

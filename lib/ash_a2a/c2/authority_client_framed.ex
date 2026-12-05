@@ -27,8 +27,8 @@ defmodule AshA2A.C2.AuthorityClient.Framed do
   def authorize(request, ctx) do
     with {:ok, path} <- socket(ctx),
          {:ok, eff} <- ActuatorProfile.effect(request.effect, request.policy_epoch),
-         body =
-           Jason.encode!(%{
+         {:ok, body} <-
+           Jason.encode(%{
              "op" => "issue",
              "effect" => Base.url_encode64(eff.bytes, padding: false),
              "effect_digest" => eff.digest,

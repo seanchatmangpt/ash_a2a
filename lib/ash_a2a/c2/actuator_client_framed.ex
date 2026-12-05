@@ -32,8 +32,8 @@ defmodule AshA2A.C2.ActuatorClient.Framed do
          {:ok, eff} <- ActuatorProfile.effect(effect, Map.get(ctx, :policy_epoch, -1)),
          true <- cert.effect_digest == eff.digest or {:error, :effect_digest_mismatch},
          {:ok, cert_json} <- ActuatorProfile.certificate_json(cert),
-         frame =
-           Jason.encode!(%{
+         {:ok, frame} <-
+           Jason.encode(%{
              "op" => "execute",
              "effect" => Base.url_encode64(eff.bytes, padding: false),
              "certificate" => Base.url_encode64(cert_json, padding: false)
@@ -70,7 +70,12 @@ defmodule AshA2A.C2.ActuatorClient.Framed do
   end
 
   defp call(path, ctx, frame, timeout) do
-    case Transport.connect(path, ctx, [:binary, packet: 4, active: false], timeout) do
+    case Transport.connect(
+           path,
+           ctx,
+           [:binary, packet: 4, packet_size: 1_048_576, active: false],
+           timeout
+         ) do
       {:ok, s} ->
         try do
           with :ok <- Transport.send(s, frame),
