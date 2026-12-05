@@ -19,30 +19,36 @@ defmodule AshA2A.Telemetry.OcelForwarderBoundedTest do
 
   @max_children 2
   @burst 12
-  @slow_ms 400
 
   defmodule SlowOcelIngest do
     use Plug.Router
-
-    @slow_ms 400
 
     plug(:match)
     plug(:dispatch)
 
     post "/ocel/events" do
-      Agent.update(SlowOcelIngest.Store, fn %{active: active, max: max} = state ->
-        %{state | active: active + 1, max: max(max, active + 1)}
-      end)
+      should_wait? =
+        Agent.get_and_update(SlowOcelIngest.Store, fn state ->
+          active = state.active + 1
+          next = %{state | active: active, max: max(state.max, active)}
 
-      # SLEEP-CLASS: SIMULATED-SLOW-HANDLER (slow ingest collaborator; models real latency)
-      Process.sleep(@slow_ms)
+          if state.released do
+            {false, next}
+          else
+            {true, %{next | waiters: [self() | state.waiters]}}
+          end
+        end)
 
-      Agent.update(SlowOcelIngest.Store, fn %{active: active} = state ->
-        %{state | active: active - 1}
-      end)
+      if should_wait? do
+        receive do
+          :release -> :ok
+        after
+          5_000 -> :ok
+        end
+      end
 
-      Agent.update(SlowOcelIngest.Store, fn %{served: served} = state ->
-        %{state | served: served + 1}
+      Agent.update(SlowOcelIngest.Store, fn %{active: active, served: served} = state ->
+        %{state | active: active - 1, served: served + 1}
       end)
 
       conn
@@ -57,7 +63,10 @@ defmodule AshA2A.Telemetry.OcelForwarderBoundedTest do
 
   setup do
     {:ok, _} =
-      Agent.start_link(fn -> %{active: 0, max: 0, served: 0} end, name: SlowOcelIngest.Store)
+      Agent.start_link(
+        fn -> %{active: 0, max: 0, served: 0, released: false, waiters: []} end,
+        name: SlowOcelIngest.Store
+      )
 
     %{port: port} = AshA2A.Test.EphemeralHttp.start!(SlowOcelIngest)
 
@@ -71,16 +80,20 @@ defmodule AshA2A.Telemetry.OcelForwarderBoundedTest do
     :ok =
       :telemetry.attach_many(
         {__MODULE__, :shed_probe},
-        [[:ash_a2a, :ocel, :shed]],
-        fn _event, _measurements, metadata, _config ->
-          send(parent, {:shed_telemetry, metadata})
+        [[:ash_a2a, :ocel, :shed], [:ash_a2a, :ocel, :delivered]],
+        fn
+          [:ash_a2a, :ocel, :shed], _measurements, metadata, _config ->
+            send(parent, {:shed_telemetry, metadata})
+
+          [:ash_a2a, :ocel, :delivered], _measurements, metadata, _config ->
+            send(parent, {:delivered_telemetry, metadata})
         end,
         nil
       )
 
     Application.put_env(:ash_a2a, :ocel_ingest_url, "http://127.0.0.1:#{port}")
     Application.put_env(:ash_a2a, :ocel_task_supervisor, supervisor_name)
-    Application.put_env(:ash_a2a, :ocel_ingest_timeout_ms, @slow_ms * 3)
+    Application.put_env(:ash_a2a, :ocel_ingest_timeout_ms, 5_000)
     :ok = AshA2A.Telemetry.OcelForwarder.attach!()
 
     on_exit(fn ->
@@ -115,9 +128,13 @@ defmodule AshA2A.Telemetry.OcelForwarderBoundedTest do
     assert shed_delta > 0
     assert_receive {:shed_telemetry, %{reason: :max_children}}, 1_000
 
-    wait_until(fn ->
-      Agent.get(SlowOcelIngest.Store, & &1).served + shed_delta == @burst
-    end)
+    release_ingest!()
+
+    admitted = @burst - shed_delta
+
+    for _ <- 1..admitted do
+      assert_receive {:delivered_telemetry, _metadata}, 2_000
+    end
 
     final = Agent.get(SlowOcelIngest.Store, & &1)
     assert final.max <= @max_children
@@ -139,12 +156,12 @@ defmodule AshA2A.Telemetry.OcelForwarderBoundedTest do
     assert_receive {:shed_telemetry, %{reason: {:task_supervisor_exit, _reason}}}, 1_000
   end
 
-  defp wait_until(fun) do
-    deadline = System.monotonic_time(:millisecond) + 5_000
+  defp release_ingest! do
+    waiters =
+      Agent.get_and_update(SlowOcelIngest.Store, fn state ->
+        {state.waiters, %{state | released: true, waiters: []}}
+      end)
 
-    unless fun.() or System.monotonic_time(:millisecond) > deadline do
-      AshA2A.TestSupport.Eventually.pause(50)
-      wait_until(fun)
-    end
+    Enum.each(waiters, &send(&1, :release))
   end
 end

@@ -1,7 +1,7 @@
 defmodule AshA2A.TransportFollow.Note do
   @moduledoc """
-  Real ETS fixture resource: `:slow` sleeps `delay_ms` before answering, so a
-  stream's handler is quiet for a known time.
+  Real ETS fixture resource: `:slow` blocks on an explicit test gate before
+  answering, so a stream's handler is quiet until released.
   """
 
   use Ash.Resource,
@@ -11,17 +11,15 @@ defmodule AshA2A.TransportFollow.Note do
 
   actions do
     action :slow, :map do
-      argument(:delay_ms, :integer, allow_nil?: false)
       argument(:gate, :string)
 
       run(fn input, _context ->
+        # Blocked on a message the test controls: no clock decides when it returns.
         case input.arguments[:gate] do
           nil ->
-            # SLEEP-CLASS: SIMULATED-SLOW-HANDLER (a handler that is quiet while it works)
-            Process.sleep(input.arguments.delay_ms)
+            :ok
 
           gate ->
-            # Blocked on a message the test controls: no clock decides when it returns.
             case Process.whereis(String.to_existing_atom(gate)) do
               nil ->
                 :ok
@@ -95,28 +93,60 @@ defmodule AshA2A.Transport.FollowTest do
     %{agent: name}
   end
 
-  defp admit(agent, delay_ms) do
-    message = Message.new_user([Part.Data.new(%{"delay_ms" => delay_ms})])
-    started = System.monotonic_time(:millisecond)
-    assert {:ok, %T{} = task} = AshA2A.Protocol.call(agent, message, Follow.admit_opts([]))
-    {task, System.monotonic_time(:millisecond) - started}
+  defmodule TickReleaseProxy do
+    use GenServer
+
+    def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
+
+    @impl GenServer
+    def init(opts) do
+      {:ok,
+       %{
+         agent: Keyword.fetch!(opts, :agent),
+         handler: Keyword.fetch!(opts, :handler),
+         release_after_ticks: Keyword.get(opts, :release_after_ticks, 2),
+         ticks: 0
+       }}
+    end
+
+    @impl GenServer
+    def handle_call({:get_task, _task_id} = req, _from, state) do
+      reply = GenServer.call(state.agent, req, 5_000)
+      ticks = state.ticks + 1
+
+      if ticks == state.release_after_ticks do
+        send(state.handler, :release)
+      end
+
+      {:reply, reply, %{state | ticks: ticks}}
+    end
+
+    def handle_call(req, _from, state) do
+      {:reply, GenServer.call(state.agent, req, 5_000), state}
+    end
   end
 
-  test "the task is answered before the handler returns, and is working", %{agent: agent} do
+  defp admit_gated(agent) do
     gate = :"follow_gate_#{System.unique_integer([:positive])}"
     Process.register(self(), gate)
 
-    message =
-      Message.new_user([Part.Data.new(%{"delay_ms" => 0, "gate" => Atom.to_string(gate)})])
+    try do
+      message = Message.new_user([Part.Data.new(%{"gate" => Atom.to_string(gate)})])
+      assert {:ok, %T{} = task} = AshA2A.Protocol.call(agent, message, Follow.admit_opts([]))
+      assert_receive {:handler_started, handler}, 2_000
+      {task, handler}
+    after
+      if Process.whereis(gate) == self(), do: Process.unregister(gate)
+    end
+  end
 
+  test "the task is answered before the handler returns, and is working", %{agent: agent} do
     # The handler is blocked until this test releases it, after the reply:
     # the Task can only have been answered before the handler returned.
-    assert {:ok, %T{} = task} = AshA2A.Protocol.call(agent, message, Follow.admit_opts([]))
+    {task, handler} = admit_gated(agent)
     assert task.status.state == :working
 
     assert :ok = poll_state(agent, task.id, :working, 2_000)
-
-    assert_receive {:handler_started, handler}, 2_000
     assert {:ok, %T{status: %{state: :working}}} = GenServer.call(agent, {:get_task, task.id})
 
     send(handler, :release)
@@ -135,22 +165,38 @@ defmodule AshA2A.Transport.FollowTest do
         :ok
 
       other ->
-        if System.monotonic_time(:millisecond) > deadline,
-          do: {:timeout, other},
-          else: do_poll(agent, task_id, state, deadline)
+        if System.monotonic_time(:millisecond) > deadline do
+          {:timeout, other}
+        else
+          :erlang.yield()
+          do_poll(agent, task_id, state, deadline)
+        end
     end
   end
 
   test "a handler quiet for many ticks does not end the stream", %{agent: agent} do
-    {task, _elapsed} = admit(agent, 400)
+    {task, handler} = admit_gated(agent)
     wired = Follow.wire(task)
 
     events =
       agent
-      |> Follow.events(wired, [wired], :send, subscribed?: true, tick_ms: 20, keepalive: true)
+      |> Follow.events(wired, [wired], :send, subscribed?: true, tick_ms: 10, keepalive: true)
+      |> Stream.transform({0, false}, fn event, {keepalives, released?} ->
+        keepalives = if event == :keepalive, do: keepalives + 1, else: keepalives
+
+        released? =
+          if not released? and keepalives >= 5 do
+            send(handler, :release)
+            true
+          else
+            released?
+          end
+
+        {[event], {keepalives, released?}}
+      end)
       |> Enum.to_list()
 
-    # One keepalive per silent tick while the handler slept.
+    # One keepalive per silent tick while the handler was gated.
     assert Enum.count(events, &(&1 == :keepalive)) >= 5
 
     assert [%T{id: id} | _] = events
@@ -167,12 +213,23 @@ defmodule AshA2A.Transport.FollowTest do
   end
 
   test "without keepalive the same stream yields only the task's events", %{agent: agent} do
-    {task, _elapsed} = admit(agent, 200)
+    {task, handler} = admit_gated(agent)
     wired = Follow.wire(task)
 
+    {:ok, proxy} =
+      TickReleaseProxy.start_link(agent: agent, handler: handler, release_after_ticks: 2)
+
+    on_exit(fn ->
+      try do
+        AshA2A.TestSupport.SafeStop.stop(proxy)
+      catch
+        :exit, _ -> :ok
+      end
+    end)
+
     events =
-      agent
-      |> Follow.events(wired, [wired], :send, subscribed?: true, tick_ms: 20)
+      proxy
+      |> Follow.events(wired, [wired], :send, subscribed?: true, tick_ms: 10)
       |> Enum.to_list()
 
     refute :keepalive in events
@@ -180,37 +237,35 @@ defmodule AshA2A.Transport.FollowTest do
   end
 
   test "a missed notification is recovered at the next tick", %{agent: agent} do
-    {task, _elapsed} = admit(agent, 100)
+    {task, handler} = admit_gated(agent)
     wired = Follow.wire(task)
+    task_id = task.id
 
-    # Not subscribed at all: this process is shown nothing. The stream still
-    # converges, because every tick reads the task again.
+    # Release the handler, consume the admission-time notification it produces,
+    # and verify the stream still converges by reading the task on the next tick.
     stream = Follow.events(agent, wired, [wired], :send, subscribed?: true, tick_ms: 20)
+    send(handler, :release)
 
-    receive do
-      {:a2a_task_event, _id, _task} -> :ok
-    after
-      1_000 -> flunk("the admission-time subscription delivered nothing")
-    end
+    assert_receive {:a2a_task_event, ^task_id, %T{status: %{state: :completed}}}, 2_000
+    drain_task_events(task_id)
 
-    flush_task_events()
     assert %StatusUpdate{status: %{state: :completed}} = stream |> Enum.to_list() |> List.last()
   end
 
   test "a configured idle bound ends a silent stream; the task keeps running", %{agent: agent} do
-    {task, _elapsed} = admit(agent, 600)
+    {task, handler} = admit_gated(agent)
     wired = Follow.wire(task)
-    started = System.monotonic_time(:millisecond)
 
     events =
       agent
-      |> Follow.events(wired, [wired], :send, subscribed?: true, tick_ms: 20, max_idle_ms: 100)
+      |> Follow.events(wired, [wired], :send, subscribed?: true, tick_ms: 10, max_idle_ms: 30)
       |> Enum.to_list()
 
-    elapsed = System.monotonic_time(:millisecond) - started
-    assert elapsed < 600
     assert events == [wired]
     assert Follow.running?(agent, task.id)
+
+    send(handler, :release)
+    assert :ok = poll_state(agent, task.id, :completed, 2_000)
   end
 
   test "stream options are read from a transport context" do
@@ -223,11 +278,11 @@ defmodule AshA2A.Transport.FollowTest do
     assert Follow.stream_opts([]) == []
   end
 
-  defp flush_task_events do
+  defp drain_task_events(task_id) do
     receive do
-      {:a2a_task_event, _id, _task} -> flush_task_events()
+      {:a2a_task_event, ^task_id, _task} -> drain_task_events(task_id)
     after
-      150 -> :ok
+      0 -> :ok
     end
   end
 end

@@ -1,7 +1,7 @@
 defmodule AshA2A.Attention.BrokerCourtTest do
   @moduledoc """
   Article-14 attention broker court. Clock injection only — zero
-  `Process.sleep`. Exercises window expiry, supervised override
+  fixed sleeps. Exercises window expiry, supervised override
   semantics, override short-circuit, founder escalation, and the
   GPM-floor signature invariant on cards built from the landed
   CEO/COO stack.

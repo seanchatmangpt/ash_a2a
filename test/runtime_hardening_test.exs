@@ -81,7 +81,7 @@ defmodule AshA2A.RuntimeHardeningTest do
   end
 
   describe "sleep gate" do
-    test "owned lib files carry no unannotated Process.sleep" do
+    test "owned lib files carry no unannotated sleep calls" do
       owned = ~w(command_bus.ex a2a_transport/push_delivery.ex
                  protocol/push_notification_sender/http.ex
                  consequence_kernel/prepared_effect_store/journal.ex
