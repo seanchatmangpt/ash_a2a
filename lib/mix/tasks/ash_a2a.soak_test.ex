@@ -20,7 +20,8 @@ defmodule Mix.Tasks.AshA2a.SoakTest do
 
   # ash_pplan is an optional (test-only) dep; every call is behind
   # `Code.ensure_loaded?/1`.
-  @compile {:no_warn_undefined, [AshPPlan.Capability, AshPPlan.Workflow.CapabilityCatalog]}
+  @compile {:no_warn_undefined,
+            [AshPPlan.Capability, AshPPlan.Workflow.CapabilityCatalog, AshPPlan.FrontierEvidence]}
 
   @shortdoc "Runs high-scale capability cross-product soak test (ash_a2a × ash_pplan)"
 
@@ -50,14 +51,19 @@ defmodule Mix.Tasks.AshA2a.SoakTest do
     # 2. Discover ash_pplan capabilities
     pplan_caps = discover_pplan_capabilities()
 
-    # 3. Compute Cartesian Cross-Product Space (ash_a2a × ash_pplan)
+    # 3. Derive each side's authority ceiling independently from its own module.
+    a2a_ceiling = derive_a2a_ceiling()
+    pplan_ceiling = derive_pplan_ceiling()
+
+    # Compute Cartesian Cross-Product Space (ash_a2a × ash_pplan)
     cross_product =
       for a <- a2a_skills, p <- pplan_caps do
         %{
           a2a_skill: a,
           pplan_cap: p,
           pair_id: "#{a.id}:#{p.id}",
-          authority_ceiling: :construct
+          authority_ceiling: a2a_ceiling,
+          pplan_ceiling: pplan_ceiling
         }
       end
 
@@ -91,14 +97,20 @@ defmodule Mix.Tasks.AshA2a.SoakTest do
     evaluation_stream
     |> Stream.chunk_every(batch_size)
     |> Stream.with_index(1)
-    |> Enum.each(fn {chunk, batch_num} ->
+    |> Enum.reduce(%{admitted: 0, refused: 0, crashed: 0, refused_ids: []}, fn {chunk, batch_num}, acc ->
       batch_start = System.monotonic_time(:millisecond)
       chunk_count = length(chunk)
 
       # Deterministic pure evaluation across workers
       chunk
       |> Task.async_stream(
-        fn %{a2a_skill: a, pplan_cap: p, pair_id: pair_id, authority_ceiling: ceiling} ->
+        fn %{
+             a2a_skill: a,
+             pplan_cap: p,
+             pair_id: pair_id,
+             authority_ceiling: ceiling,
+             pplan_ceiling: pplan_ceiling
+           } ->
           # Formulate composite semantic triple: <a2a_cap> <composedWith> <pplan_cap>
           interaction_ntriple =
             "<urn:sa2a:cap:#{a.id}> <http://example.org/ns#composedWith> <urn:pplan:cap:#{p.id}> .\n"
@@ -106,7 +118,8 @@ defmodule Mix.Tasks.AshA2a.SoakTest do
           # Verify authority ceiling invariant
           auth_ok? =
             if verify_auth? do
-              ceiling == :construct and
+              # Both independently derived ceilings must agree and never be :do.
+              ceiling == pplan_ceiling and ceiling != :do and
                 if Code.ensure_loaded?(AshPPlan.Capability),
                   do: match?({:ok, _}, AshPPlan.Capability.parse(p.id)),
                   else: true
@@ -120,27 +133,63 @@ defmodule Mix.Tasks.AshA2a.SoakTest do
             |> Base.encode16(case: :lower)
 
           if auth_ok? do
-            {:admitted, hash}
+            {:admitted, hash, pair_id}
           else
-            {:refused, hash}
+            {:refused, hash, pair_id}
           end
         end,
         max_concurrency: parallelism,
-        timeout: 30_000
+        timeout: 30_000,
+        on_timeout: :kill_task
       )
-      |> Stream.run()
+      |> Enum.reduce(acc, fn
+        {:ok, {:admitted, _hash, _id}}, a ->
+          %{a | admitted: a.admitted + 1}
 
-      :erlang.garbage_collect()
+        {:ok, {:refused, _hash, id}}, a ->
+          %{a | refused: a.refused + 1, refused_ids: Enum.take([id | a.refused_ids], 10)}
 
-      batch_elapsed_ms = System.monotonic_time(:millisecond) - batch_start
-      rate = Float.round(chunk_count / max(batch_elapsed_ms / 1000, 0.001), 1)
-      current_mem_mb = Float.round(:erlang.memory(:total) / (1024 * 1024), 2)
+        {:exit, _reason}, a ->
+          %{a | crashed: a.crashed + 1}
+      end)
+      |> then(fn acc2 ->
+        :erlang.garbage_collect()
 
-      IO.puts(
-        "Batch #{batch_num}/#{batches} (#{chunk_count} evals) completed in #{batch_elapsed_ms}ms (#{rate} evals/sec) | Memory: #{current_mem_mb} MB"
-      )
+        batch_elapsed_ms = System.monotonic_time(:millisecond) - batch_start
+        rate = Float.round(chunk_count / max(batch_elapsed_ms / 1000, 0.001), 1)
+        current_mem_mb = Float.round(:erlang.memory(:total) / (1024 * 1024), 2)
+
+        IO.puts(
+          "Batch #{batch_num}/#{batches} (#{chunk_count} evals) completed in #{batch_elapsed_ms}ms (#{rate} evals/sec) | Memory: #{current_mem_mb} MB"
+        )
+
+        acc2
+      end)
     end)
+    |> finish(total_evals, start_mem, start_time)
+  end
 
+  defp finish(results, total_evals, start_mem, start_time) do
+    %{admitted: admitted, refused: refused, crashed: crashed} = results
+    counted = admitted + refused + crashed
+
+    failures =
+      [
+        refused > 0 &&
+          "#{refused} evaluation(s) refused (sample pair ids: #{Enum.join(results.refused_ids, ", ")})",
+        crashed > 0 && "#{crashed} evaluation(s) crashed or timed out",
+        counted != total_evals && "evaluated #{counted} of #{total_evals} expected"
+      ]
+      |> Enum.filter(& &1)
+
+    if failures != [] do
+      Mix.raise("CROSS-PRODUCT SOAK TEST FAILED:\n  - " <> Enum.join(failures, "\n  - "))
+    end
+
+    report(total_evals, start_mem, start_time)
+  end
+
+  defp report(total_evals, start_mem, start_time) do
     total_elapsed_s = Float.round((System.monotonic_time(:millisecond) - start_time) / 1000, 2)
     end_mem_mb = Float.round(:erlang.memory(:total) / (1024 * 1024), 2)
     start_mem_mb = Float.round(start_mem / (1024 * 1024), 2)
@@ -157,6 +206,24 @@ defmodule Mix.Tasks.AshA2a.SoakTest do
     Memory drift:      #{Float.round(end_mem_mb - start_mem_mb, 2)} MB
     ======================================================================
     """)
+  end
+
+  # ash_a2a side: the intake module's declared ceiling.
+  defp derive_a2a_ceiling do
+    AshA2A.CastleCapabilityIntake.authority_ceiling()
+  end
+
+  # ash_pplan side: the ceiling stamped on a real FrontierEvidence envelope
+  # ("CONSTRUCT" string, normalised to an atom). Unavailable -> raise (fail closed).
+  defp derive_pplan_ceiling do
+    unless Code.ensure_loaded?(AshPPlan.FrontierEvidence) do
+      Mix.raise("CROSS-PRODUCT SOAK TEST FAILED: AshPPlan.FrontierEvidence unavailable; cannot derive ash_pplan ceiling")
+    end
+
+    %{authority_ceiling: ceiling} =
+      apply(AshPPlan.FrontierEvidence, :from_control_plane, [%{}, :ok, [producer_head: "soak"]])
+
+    ceiling |> to_string() |> String.downcase() |> String.to_existing_atom()
   end
 
   def discover_a2a_skills do

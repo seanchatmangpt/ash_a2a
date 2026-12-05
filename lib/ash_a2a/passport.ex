@@ -184,7 +184,7 @@ defmodule AshA2A.Passport do
   @spec sign(Document.t(), binary()) :: Document.t()
   def sign(%Document{} = passport, key) when is_binary(key) do
     jcs_bytes = canonical_bytes(passport)
-    digest = sha256_hex(jcs_bytes)
+    digest = AshA2A.GraphLaw.Manifest.sha256_hex(jcs_bytes)
 
     protected = Jason.encode!(%{"alg" => @alg, "typ" => @typ, @digest_member => digest})
     protected_b64 = Base.url_encode64(protected, padding: false)
@@ -342,32 +342,70 @@ defmodule AshA2A.Passport do
   # the audit path over the claimed-signed leaves — the proof that the
   # signed tree pinned the OLD value at this position.
   defp check_merkle_leaves(%Document{attestations: atts, evidence: ev, merkle: merkle} = p) do
-    signed_leaves = signed_leaves(merkle)
-    current = leaf_hashes(atts, ev)
+    with :ok <- check_root_member(merkle),
+         {:ok, signed_bins} <- decode_leaves(signed_leaves(merkle)) do
+      signed_leaves = signed_leaves(merkle)
+      current = leaf_hashes(atts, ev)
 
-    signed_leaves
-    |> Enum.with_index()
-    |> Enum.find_value(:ok, fn {signed_hex, position} ->
-      signed_bin = Base.decode16!(signed_hex, case: :mixed)
-      current_bin = Enum.at(current, position)
+      signed_bins
+      |> Enum.with_index()
+      |> Enum.find_value(:ok, fn {signed_bin, position} ->
+        current_bin = Enum.at(current, position)
 
-      if current_bin && :crypto.hash_equals(signed_bin, current_bin) do
-        nil
-      else
-        {:error,
-         {:capability_mutated, mutation_detail(p, position, signed_leaves, current_bin || <<>>)}}
-      end
-    end)
+        if current_bin && secure_equal?(signed_bin, current_bin) do
+          nil
+        else
+          {:error,
+           {:capability_mutated,
+            mutation_detail(p, position, signed_leaves, signed_bins, current_bin || <<>>)}}
+        end
+      end)
+    end
   end
 
-  defp mutation_detail(%Document{} = p, position, signed_leaves, current_bin) do
+  defp check_root_member(%{"root" => root}) when is_binary(root), do: :ok
+  defp check_root_member(_), do: {:error, {:malformed, :bad_merkle_root}}
+
+  @doc """
+  Decodes hex-encoded Merkle leaves to binaries without raising.
+
+  ## Examples
+
+      iex> AshA2A.Passport.decode_leaves(["0aFF"])
+      {:ok, [<<10, 255>>]}
+
+      iex> AshA2A.Passport.decode_leaves(["zz"])
+      {:error, {:malformed, {:bad_merkle_leaf, "zz"}}}
+
+      iex> AshA2A.Passport.decode_leaves([7])
+      {:error, {:malformed, {:bad_merkle_leaf, "7"}}}
+  """
+  @spec decode_leaves([term()]) ::
+          {:ok, [binary()]} | {:error, {:malformed, {:bad_merkle_leaf, String.t()}}}
+  def decode_leaves(leaves) when is_list(leaves) do
+    leaves
+    |> Enum.reduce_while({:ok, []}, fn leaf, {:ok, acc} ->
+      case is_binary(leaf) && Base.decode16(leaf, case: :mixed) do
+        {:ok, bin} -> {:cont, {:ok, [bin | acc]}}
+        _ -> {:halt, {:error, {:malformed, {:bad_merkle_leaf, leaf_label(leaf)}}}}
+      end
+    end)
+    |> case do
+      {:ok, acc} -> {:ok, Enum.reverse(acc)}
+      error -> error
+    end
+  end
+
+  defp leaf_label(leaf) when is_binary(leaf), do: leaf
+  defp leaf_label(leaf), do: inspect(leaf)
+
+  defp mutation_detail(%Document{} = p, position, signed_leaves, signed_bins, current_bin) do
     att_count = length(p.attestations)
 
     kind = if position < att_count, do: :attestation, else: :evidence
     index = if kind == :attestation, do: position, else: position - att_count
 
-    {:ok, proof} =
-      Merkle.proof(Enum.map(signed_leaves, &Base.decode16!(&1, case: :mixed)), position)
+    {:ok, proof} = Merkle.proof(signed_bins, position)
 
     entry =
       (kind == :attestation && Enum.at(p.attestations, index)) ||
@@ -386,18 +424,20 @@ defmodule AshA2A.Passport do
   end
 
   defp check_merkle_root(%Document{merkle: merkle}) do
-    leaves = Enum.map(signed_leaves(merkle), &Base.decode16!(&1, case: :mixed))
+    with :ok <- check_root_member(merkle),
+         {:ok, leaves} <- decode_leaves(signed_leaves(merkle)) do
+      case Merkle.root(leaves) do
+        {:ok, root} ->
+          if hex_encode(root) == String.downcase(merkle["root"]) do
+            :ok
+          else
+            {:error,
+             {:merkle_root_mismatch, %{expected: merkle["root"], actual: hex_encode(root)}}}
+          end
 
-    case Merkle.root(leaves) do
-      {:ok, root} ->
-        if hex_encode(root) == String.downcase(merkle["root"]) do
-          :ok
-        else
-          {:error, {:merkle_root_mismatch, %{expected: merkle["root"], actual: hex_encode(root)}}}
-        end
-
-      {:error, reason} ->
-        {:error, {:merkle_root_mismatch, reason}}
+        {:error, reason} ->
+          {:error, {:merkle_root_mismatch, reason}}
+      end
     end
   end
 
@@ -426,7 +466,7 @@ defmodule AshA2A.Passport do
 
       signatures ->
         jcs_bytes = canonical_bytes(passport)
-        digest = sha256_hex(jcs_bytes)
+        digest = AshA2A.GraphLaw.Manifest.sha256_hex(jcs_bytes)
 
         signatures
         |> Enum.with_index()
@@ -710,8 +750,6 @@ defmodule AshA2A.Passport do
       :error -> {:error, {:malformed, %{index: index, reason: :bad_base64url}}}
     end
   end
-
-  defp sha256_hex(bytes), do: Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
 
   defp hex_encode(bin), do: Base.encode16(bin, case: :lower)
 
