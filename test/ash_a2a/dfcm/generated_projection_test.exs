@@ -5,23 +5,23 @@
 defmodule AshA2A.DfCM.GeneratedProjectionTest do
   use ExUnit.Case, async: true
 
-  alias AshA2A.DfCM.Generated
+  alias AshA2A.DfCM.Donors
 
   @modules [
-    Generated.GraphLaw,
-    Generated.Affidavit,
-    Generated.AshR2RML,
-    Generated.GgenCreate,
-    Generated.Ferroplan,
-    Generated.GymAct,
-    Generated.GgenIgniter,
-    Generated.GgenEcosystem,
-    Generated.Wasm4pm,
-    Generated.Bcinr,
-    Generated.Castle,
-    Generated.Xaas,
-    Generated.GgenMarketplace,
-    Generated.ChatmanEcosystem
+    Donors.GraphLaw,
+    Donors.Affidavit,
+    Donors.AshR2RML,
+    Donors.GgenCreate,
+    Donors.Ferroplan,
+    Donors.GymAct,
+    Donors.GgenIgniter,
+    Donors.GgenEcosystem,
+    Donors.Wasm4pm,
+    Donors.Bcinr,
+    Donors.Castle,
+    Donors.Xaas,
+    Donors.GgenMarketplace,
+    Donors.ChatmanEcosystem
   ]
 
   test "all generated donor modules resolve through the shared DfCM membrane" do

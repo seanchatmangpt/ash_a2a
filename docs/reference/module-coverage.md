@@ -132,7 +132,7 @@ Existing coverage: partial: `docs/archive/dfcm/fleet-absorption-v26.9.30.md` (St
 |---|---|
 | `court.ex` | undocumented |
 | `fleet_intake.ex` | undocumented |
-| `generated` | undocumented |
+| `donors` | undocumented |
 
 ## Semantic (`lib/ash_a2a/semantic/`)
 

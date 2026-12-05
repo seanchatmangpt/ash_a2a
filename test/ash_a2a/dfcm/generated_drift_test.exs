@@ -13,7 +13,7 @@ defmodule AshA2A.DfCM.GeneratedDriftTest do
     for id <- FleetIntake.ids() do
       donor = FleetIntake.fetch!(id)
 
-      module_path = Path.join([@root, "lib", "ash_a2a", "dfcm", "generated", id <> ".ex"])
+      module_path = Path.join([@root, "lib", "ash_a2a", "dfcm", "donors", id <> ".ex"])
       court_path = Path.join([@root, "priv", "dfcm", "fleet", "courts", id <> ".json"])
 
       assert File.exists?(module_path), "missing generated module for #{id}"

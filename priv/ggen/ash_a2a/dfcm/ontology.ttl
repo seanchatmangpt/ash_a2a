@@ -3,7 +3,7 @@
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 
 # Canonical source for the v26.9.30 fleet absorption projection.
-# Generated files under lib/ash_a2a/dfcm/generated and priv/dfcm/fleet/courts
+# Generated files under lib/ash_a2a/dfcm/donors and priv/dfcm/fleet/courts
 # MUST be regenerated from this graph; they are not semantic owners.
 
 dfcm:FleetDonor a rdfs:Class .

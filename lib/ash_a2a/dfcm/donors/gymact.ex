@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: MIT
 
 # Generated from priv/ggen/ash_a2a/dfcm/ontology.ttl. NEVER HAND EDIT.
-defmodule AshA2A.DfCM.Generated.Castle do
+defmodule AshA2A.DfCM.Donors.GymAct do
   @moduledoc false
-  @donor_id "castle"
+  @donor_id "gymact"
   def donor_id, do: @donor_id
   def contract, do: AshA2A.DfCM.FleetIntake.fetch!(@donor_id)
   def envelope, do: AshA2A.DfCM.FleetIntake.envelope(@donor_id)

@@ -37,7 +37,7 @@ jobs:
       - name: Refuse projection drift
         run: |
           set -euo pipefail
-          cmp "$out_dir/graphlaw_standing_release.ex" lib/ash_a2a/dfcm/generated/graphlaw_standing_release.ex
+          cmp "$out_dir/graphlaw_standing_release.ex" lib/ash_a2a/dfcm/donors/graphlaw_standing_release.ex
           python3 - <<'PY'
           import json, os
           from pathlib import Path

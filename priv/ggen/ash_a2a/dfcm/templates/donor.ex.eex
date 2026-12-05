@@ -1,8 +1,12 @@
 ---
-to: "lib/ash_a2a/dfcm/generated/<%= @id %>.ex"
+to: "lib/ash_a2a/dfcm/donors/<%= @id %>.ex"
 ---
+# SPDX-FileCopyrightText: 2026 ash_a2a contributors <https://github.com/seanchatmangpt/ash_a2a/graphs/contributors>
+#
+# SPDX-License-Identifier: MIT
+
 # Generated from priv/ggen/ash_a2a/dfcm/ontology.ttl. NEVER HAND EDIT.
-defmodule AshA2A.DfCM.Generated.<%= @module_name %> do
+defmodule AshA2A.DfCM.Donors.<%= @module_name %> do
   @moduledoc false
   @donor_id "<%= @id %>"
   def donor_id, do: @donor_id
