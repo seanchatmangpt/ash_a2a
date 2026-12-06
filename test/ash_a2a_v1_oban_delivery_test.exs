@@ -485,6 +485,39 @@ defmodule AshA2A.V1.ObanDeliveryTest do
     assert length(live_command_jobs(a)) == 2
   end
 
+  test "falsifier: an anonymous message/send through the transport is refused 401 and publishes nothing",
+       %{suffix: suffix} do
+    agent = :"z4_oban_anon_reply_#{suffix}"
+    transport = start_transport(:"z4_transport_anon_#{suffix}", [])
+    start_supervised!({ReplyAgent, name: agent})
+
+    opts =
+      TransportPlug.init(
+        agent: agent,
+        base_url: "http://x/a2a",
+        transport: transport,
+        authorize_task: :allow_all,
+        allow_anonymous: false
+      )
+
+    body =
+      Jason.encode!(%{
+        "jsonrpc" => "2.0",
+        "id" => 1,
+        "method" => "message/send",
+        "params" => %{"message" => message()}
+      })
+
+    conn =
+      :post
+      |> Plug.Test.conn("/", body)
+      |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> TransportPlug.call(opts)
+
+    assert conn.halted
+    assert conn.status == 401
+  end
+
   # -- fixtures ------------------------------------------------------------------
 
   defp start_receiver do
@@ -527,7 +560,12 @@ defmodule AshA2A.V1.ObanDeliveryTest do
     hook = start_receiver()
 
     opts =
-      TransportPlug.init(agent: agent, base_url: "http://x/a2a", transport: transport)
+      TransportPlug.init(
+        agent: agent,
+        base_url: "http://x/a2a",
+        transport: transport,
+        authorize_task: :allow_all
+      )
 
     body =
       Jason.encode!(%{
@@ -541,6 +579,7 @@ defmodule AshA2A.V1.ObanDeliveryTest do
       :post
       |> Plug.Test.conn("/", body)
       |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> authenticate()
       |> TransportPlug.call(opts)
 
     assert conn.status == 200
@@ -557,6 +596,25 @@ defmodule AshA2A.V1.ObanDeliveryTest do
   defp message do
     {:ok, encoded} = AshA2A.Protocol.JSON.encode(AshA2A.Protocol.Message.new_user("hello"))
     encoded
+  end
+
+  @auth_schemes %{"bearer_auth" => %AshA2A.Protocol.SecurityScheme.HTTPAuth{scheme: "bearer"}}
+  @auth_token "valid-token-v1-oban-delivery"
+
+  # Real verify callback: accepts exactly @auth_token, rejects everything else.
+  defp verify_callback("bearer_auth", @auth_token, _conn),
+    do: {:ok, %{sub: "user-v1-oban-delivery"}}
+
+  defp verify_callback(_scheme, _credential, _conn), do: {:error, "invalid token"}
+
+  # Explicit authentication through the real `AshA2A.Protocol.Plug.Auth`.
+  defp authenticate(conn) do
+    auth_opts =
+      AshA2A.Protocol.Plug.Auth.init(schemes: @auth_schemes, verify: &verify_callback/3)
+
+    conn
+    |> Plug.Conn.put_req_header("authorization", "Bearer " <> @auth_token)
+    |> AshA2A.Protocol.Plug.Auth.call(auth_opts)
   end
 
   defp build_command(command_id, label) do

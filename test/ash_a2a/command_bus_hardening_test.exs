@@ -4,9 +4,10 @@
 
 defmodule AshA2A.Test.Fixture.BusSlowActuator do
   @moduledoc """
-  Real `:external_do` resource whose action sleeps `sleep_ms` and then
-  performs a real observable effect (a `KeyedActuationCounter` bump) -- the
-  subject for the R9 dispatch-deadline tests.
+  Real `:external_do` resource whose action optionally hangs in a mailbox wait
+  or dies before performing a real observable effect (a
+  `KeyedActuationCounter` bump) -- the subject for the R9 dispatch-deadline
+  tests.
   """
 
   use Ash.Resource,
@@ -21,15 +22,24 @@ defmodule AshA2A.Test.Fixture.BusSlowActuator do
   actions do
     action :actuate, :integer do
       argument(:effect_key, :string, allow_nil?: false)
-      argument(:sleep_ms, :integer, allow_nil?: false)
+      argument(:hang, :boolean, allow_nil?: false, default: false)
       argument(:die, :boolean, allow_nil?: false, default: false)
 
       run(fn input, _context ->
         # `die: true` kills the process running DO with an untrappable
         # signal before the effect -- a DO that vanishes without replying.
         if input.arguments.die, do: Process.exit(self(), :kill)
-        # SLEEP-CLASS: SIMULATED-SLOW-HANDLER (fixture models a slow collaborator)
-        Process.sleep(input.arguments.sleep_ms)
+
+        if notify = Process.get(:bus_slow_actuator_notify) do
+          send(notify, {:do_started, self()})
+        end
+
+        if input.arguments.hang do
+          receive do
+            :release -> :ok
+          end
+        end
+
         {:ok, AshA2A.Test.Fixture.KeyedActuationCounter.bump(input.arguments.effect_key)}
       end)
     end
@@ -168,7 +178,9 @@ defmodule AshA2A.CommandBusHardeningTest do
     %{store_opts: [name: store]}
   end
 
-  defp slow_command(key, sleep_ms, die \\ false) do
+  defp slow_command(key, opts \\ []) do
+    hang = Keyword.get(opts, :hang, false)
+    die = Keyword.get(opts, :die, false)
     principal = Identity.principal("bus-hardening-principal")
 
     Command.new(@capability,
@@ -176,7 +188,7 @@ defmodule AshA2A.CommandBusHardeningTest do
       agent_id: "bus-hardening-agent",
       principal_id: principal,
       authority: Authority.new(principal, @capability, token_id: "bus-hardening-auth"),
-      input: %{effect_key: key, sleep_ms: sleep_ms, die: die}
+      input: %{effect_key: key, hang: hang, die: die}
     )
   end
 
@@ -185,7 +197,7 @@ defmodule AshA2A.CommandBusHardeningTest do
       command,
       data_message(%{
         "effect_key" => command.input.effect_key,
-        "sleep_ms" => command.input.sleep_ms,
+        "hang" => command.input.hang,
         "die" => command.input.die
       }),
       BusSlowActuator,
@@ -197,33 +209,42 @@ defmodule AshA2A.CommandBusHardeningTest do
     test "a hung DO is killed at the deadline: unknown outcome, anchor kept, retry never re-executes",
          %{store_opts: store_opts} do
       key = "r9-#{System.unique_integer([:positive])}"
-      command = slow_command(key, 3_000)
+      command = slow_command(key, hang: true)
+      Process.put(:bus_slow_actuator_notify, self())
 
-      started = System.monotonic_time(:millisecond)
+      try do
+        started = System.monotonic_time(:millisecond)
 
-      assert {:error, %{code: :dispatch_timeout, receipt: %Receipt{} = receipt} = error} =
-               run(command, store_opts, dispatch_timeout_ms: 100)
+        assert {:error, %{code: :dispatch_timeout, receipt: %Receipt{} = receipt} = error} =
+                 run(command, store_opts, dispatch_timeout_ms: 100)
 
-      elapsed = System.monotonic_time(:millisecond) - started
-      assert elapsed < 2_500, "run/4 returned after #{elapsed}ms; the deadline did not bound DO"
+        elapsed = System.monotonic_time(:millisecond) - started
+        assert elapsed < 2_500, "run/4 returned after #{elapsed}ms; the deadline did not bound DO"
 
-      assert error.outcome_known? == false
-      assert receipt.terminal_status == :unknown_outcome
-      # The pending anchor is replay-blocking evidence: DO may have run.
-      assert ReceiptOutbox.anchored?(receipt)
+        assert error.outcome_known? == false
+        assert receipt.terminal_status == :unknown_outcome
+        # The pending anchor is replay-blocking evidence: DO may have run.
+        assert ReceiptOutbox.anchored?(receipt)
 
-      # The killed DO never completed its effect, even after its sleep.
-      # SLEEP-CLASS: REAL-INTERVAL (audited AshA2A.TestSupport.Eventually.pause)
-      AshA2A.TestSupport.Eventually.pause(3_100)
-      assert KeyedActuationCounter.count(key) == 0
+        # The killed DO actually started in the child process and was killed at
+        # the deadline, so it can never complete its effect.
+        assert_receive {:do_started, do_pid}, 1_000
+        ref = Process.monitor(do_pid)
+        assert_receive {:DOWN, ^ref, :process, ^do_pid, _reason}, 1_000
+        refute Process.alive?(do_pid)
+        assert KeyedActuationCounter.count(key) == 0
 
-      # A retry of the same command replays the unknown outcome; no second DO.
-      assert {:ok, %Receipt{replayed?: true} = replay} =
-               run(command, store_opts, dispatch_timeout_ms: 100)
+        # A retry of the same command replays the unknown outcome; no second DO.
+        assert {:ok, %Receipt{replayed?: true} = replay} =
+                 run(command, store_opts, dispatch_timeout_ms: 100)
 
-      assert replay.receipt_id == receipt.receipt_id
-      assert replay.terminal_status == :unknown_outcome
-      assert KeyedActuationCounter.count(key) == 0
+        assert replay.receipt_id == receipt.receipt_id
+        assert replay.terminal_status == :unknown_outcome
+        refute_received {:do_started, _}
+        assert KeyedActuationCounter.count(key) == 0
+      after
+        Process.delete(:bus_slow_actuator_notify)
+      end
     end
 
     test "within the deadline DO runs in the bounded child and completes normally",
@@ -231,7 +252,7 @@ defmodule AshA2A.CommandBusHardeningTest do
       key = "r9-ok-#{System.unique_integer([:positive])}"
 
       assert {:ok, %Receipt{status: :completed} = receipt} =
-               run(slow_command(key, 10), store_opts, dispatch_timeout_ms: 5_000)
+               run(slow_command(key), store_opts, dispatch_timeout_ms: 5_000)
 
       assert KeyedActuationCounter.count(key) == 1
       refute ReceiptOutbox.anchored?(receipt)
@@ -244,7 +265,7 @@ defmodule AshA2A.CommandBusHardeningTest do
 
       try do
         assert {:error, %{code: :dispatch_lost, receipt: %Receipt{} = receipt}} =
-                 run(slow_command(key, 0, true), store_opts, dispatch_timeout_ms: 5_000)
+                 run(slow_command(key, die: true), store_opts, dispatch_timeout_ms: 5_000)
 
         assert receipt.terminal_status == :unknown_outcome
         assert ReceiptOutbox.anchored?(receipt)
@@ -258,7 +279,7 @@ defmodule AshA2A.CommandBusHardeningTest do
     test "a non-trapping caller dies with a DO killed by a signal (pre-R9 crash semantics)",
          %{store_opts: store_opts} do
       key = "r9-linked-#{System.unique_integer([:positive])}"
-      command = slow_command(key, 0, true)
+      command = slow_command(key, die: true)
 
       {pid, monitor} =
         spawn_monitor(fn -> run(command, store_opts, dispatch_timeout_ms: 5_000) end)
@@ -272,7 +293,7 @@ defmodule AshA2A.CommandBusHardeningTest do
       key = "r9-inf-#{System.unique_integer([:positive])}"
 
       assert {:ok, %Receipt{status: :completed}} =
-               run(slow_command(key, 10), store_opts, dispatch_timeout_ms: :infinity)
+               run(slow_command(key), store_opts, dispatch_timeout_ms: :infinity)
 
       assert KeyedActuationCounter.count(key) == 1
     end
@@ -284,9 +305,7 @@ defmodule AshA2A.CommandBusHardeningTest do
       key = "r4-bus-#{System.unique_integer([:positive])}"
 
       assert {:error, %{code: :stale_execution}} =
-               run(slow_command(key, 0), store_opts,
-                 store: AshA2A.Test.Fixture.SupersededClaimStore
-               )
+               run(slow_command(key), store_opts, store: AshA2A.Test.Fixture.SupersededClaimStore)
 
       assert KeyedActuationCounter.count(key) == 0
       assert ReceiptOutbox.count() == 0
@@ -299,7 +318,7 @@ defmodule AshA2A.CommandBusHardeningTest do
       key = "r1-bus-#{System.unique_integer([:positive])}"
 
       assert {:ok, %Receipt{status: :completed} = first} =
-               run(slow_command(key, 0), store_opts,
+               run(slow_command(key), store_opts,
                  store: AshA2A.Test.Fixture.LostActuationIndexStore,
                  actuation_dedup: :strict
                )
@@ -310,7 +329,7 @@ defmodule AshA2A.CommandBusHardeningTest do
       # Memory store: answered from the claimant's committed primary receipt
       # (final state: deduplicated against first receipt, effect count still one).
       assert {:ok, %Receipt{} = second} =
-               run(slow_command(key, 0), store_opts,
+               run(slow_command(key), store_opts,
                  store: AshA2A.ReceiptStore.Memory,
                  actuation_dedup: :strict
                )
@@ -342,7 +361,7 @@ defmodule AshA2A.CommandBusHardeningTest do
       assert Process.get(:ash_a2a_ocel_pending_dispatch) == nil
 
       key = "obs04-do-#{System.unique_integer([:positive])}"
-      assert {:ok, _} = run(slow_command(key, 1), store_opts, [])
+      assert {:ok, _} = run(slow_command(key), store_opts, [])
       assert Process.get(:ash_a2a_ocel_pending_dispatch) == nil
     end
   end

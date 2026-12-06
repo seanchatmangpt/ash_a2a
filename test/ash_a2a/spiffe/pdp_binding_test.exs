@@ -62,8 +62,6 @@ defmodule AshA2A.SPIFFE.PDPBindingCourt.PDP do
   end
 
   defp answer(conn, "boom", _opts) do
-    # SLEEP-CLASS: SIMULATED-SLOW-HANDLER (fixture models a slow collaborator)
-    Process.sleep(50)
     respond(conn, {500, %{"error" => "internal"}})
   end
 
@@ -72,8 +70,20 @@ defmodule AshA2A.SPIFFE.PDPBindingCourt.PDP do
   end
 
   defp answer(conn, "hang", opts) do
-    # SLEEP-CLASS: SIMULATED-SLOW-HANDLER (fixture models a slow collaborator)
-    Process.sleep(Map.get(opts, :stall_ms, 5_000))
+    if notify = Map.get(opts, :notify) do
+      send(notify, {:pdp_stalled, self()})
+      ref = Process.monitor(notify)
+
+      receive do
+        :release -> :ok
+        {:DOWN, ^ref, :process, ^notify, _} -> :ok
+      end
+    else
+      receive do
+        :release -> :ok
+      end
+    end
+
     respond(conn, {200, %{"decision" => true, "context" => %{}}})
   end
 
@@ -391,7 +401,7 @@ defmodule AshA2A.SPIFFE.PDPBindingTest do
     :ets.insert(table, {:request_count, 0})
 
     %{pid: stalled_pid, base_url: stalled_base} =
-      EphemeralHttp.start!({PDP, %{table: table, stall_ms: 5_000}})
+      EphemeralHttp.start!({PDP, %{table: table, notify: self()}})
 
     client =
       real_client(
@@ -402,7 +412,9 @@ defmodule AshA2A.SPIFFE.PDPBindingTest do
     assert {:error, :pdp_unreachable} =
              Absorption.authorize(request, client, attested, binding, ctx)
 
+    assert_receive {:pdp_stalled, handler_pid}, 2_000
     assert request_count(table) == 1
+    send(handler_pid, :release)
 
     true = Process.unlink(stalled_pid)
     Process.exit(stalled_pid, :shutdown)

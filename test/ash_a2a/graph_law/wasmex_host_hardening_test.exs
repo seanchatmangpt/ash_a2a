@@ -298,24 +298,40 @@ defmodule AshA2A.GraphLaw.WasmexHostHardeningTest do
         id: sup
       )
 
-      assert length(WasmexPool.members(registry)) == 3
-      old = Process.whereis(registry)
-      ref = Process.monitor(old)
-      Process.exit(old, :kill)
-      assert_receive {:DOWN, ^ref, :process, ^old, :killed}, 5_000
+      old_members = WasmexPool.members(registry)
+      assert length(old_members) == 3
+      member_refs = Enum.map(old_members, &Process.monitor/1)
+      test_pid = self()
+      handler_id = {__MODULE__, :registry_restart, make_ref()}
 
-      members =
-        Enum.reduce_while(1..100, [], fn _, _ ->
-          case WasmexPool.members(registry) do
-            list when length(list) == 3 ->
-              {:halt, list}
+      :ok =
+        :telemetry.attach(
+          handler_id,
+          [:ash_a2a, :graphlaw, :engine, :load, :stop],
+          fn _event, _measurements, %{host: "BEAM/WasmexHost", outcome: :loaded}, _ ->
+            send(test_pid, {:host_loaded, handler_id})
+          end,
+          nil
+        )
 
-            list ->
-              # SLEEP-CLASS: POLL-STEP (bounded 100-try poll on supervisor restart)
-              Process.sleep(50)
-              {:cont, list}
-          end
-        end)
+      try do
+        old = Process.whereis(registry)
+        ref = Process.monitor(old)
+        Process.exit(old, :kill)
+        assert_receive {:DOWN, ^ref, :process, ^old, :killed}, 5_000
+
+        for mref <- member_refs do
+          assert_receive {:DOWN, ^mref, :process, _pid, _reason}, 5_000
+        end
+
+        for _ <- 1..3 do
+          assert_receive {:host_loaded, ^handler_id}, 5_000
+        end
+      after
+        :telemetry.detach(handler_id)
+      end
+
+      members = WasmexPool.members(registry)
 
       assert length(members) == 3,
              "after a registry restart only #{length(members)} of 3 members are routable"

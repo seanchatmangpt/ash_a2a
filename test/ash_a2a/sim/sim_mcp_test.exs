@@ -266,9 +266,12 @@ defmodule AshA2A.Sim.McpTest do
 
       {:error, reason} ->
         if System.monotonic_time(:millisecond) < deadline do
-          # SLEEP-CLASS: POLL-STEP (deadline-bounded retry on step outcome)
-          Process.sleep(100)
-          attempt(ctx, step, arguments, vars, deadline)
+          retry_ref = make_ref()
+          Process.send_after(self(), {:retry_step, retry_ref}, 100)
+
+          receive do
+            {:retry_step, ^retry_ref} -> attempt(ctx, step, arguments, vars, deadline)
+          end
         else
           {:error, reason}
         end
@@ -1008,19 +1011,46 @@ defmodule AshA2A.Sim.McpHttpTest do
     :gen_tcp.close(socket)
 
     log = Path.join(System.tmp_dir!(), "a2a-sim-mcp-http-#{port}.log")
+    File.rm(log)
 
-    server =
-      Port.open({:spawn_executable, @launcher}, [
-        :binary,
-        :exit_status,
-        {:args, ["--http", Integer.to_string(port)]},
-        {:env, [{~c"A2A_SIM_MCP_LOG", String.to_charlist(log)}]}
-      ])
+    parent = self()
+    ready_ref = make_ref()
 
-    {:os_pid, os_pid} = Port.info(server, :os_pid)
-    on_exit(fn -> System.cmd("kill", [Integer.to_string(os_pid)], stderr_to_stdout: true) end)
+    spawn(fn ->
+      server =
+        Port.open({:spawn_executable, @launcher}, [
+          :binary,
+          :exit_status,
+          :stderr_to_stdout,
+          {:line, 16_000_000},
+          {:args, ["--http", Integer.to_string(port)]}
+        ])
+
+      {:os_pid, os_pid} = Port.info(server, :os_pid)
+      send(parent, {ready_ref, :os_pid, os_pid})
+      drain_http_server(server, parent, ready_ref, log, "", false)
+    end)
+
+    receive do
+      {^ready_ref, :os_pid, os_pid} ->
+        on_exit(fn -> System.cmd("kill", [Integer.to_string(os_pid)], stderr_to_stdout: true) end)
+    after
+      10_000 ->
+        flunk("MCP HTTP port failed to start; server log: #{log}")
+    end
 
     url = "http://127.0.0.1:#{port}/mcp"
+
+    receive do
+      {^ready_ref, :ready} ->
+        :ok
+
+      {^ready_ref, {:exited, status}} ->
+        flunk("MCP HTTP server exited early with status #{status}; server log: #{log}")
+    after
+      90_000 ->
+        flunk("no MCP server at #{url} within 90s; server log: #{log}")
+    end
 
     init = %{
       "jsonrpc" => "2.0",
@@ -1033,7 +1063,10 @@ defmodule AshA2A.Sim.McpHttpTest do
       }
     }
 
-    response = await_http(url, init, System.monotonic_time(:millisecond) + 90_000, log)
+    response =
+      Req.post!(url, json: init, retry: false, decode_body: false, receive_timeout: 10_000)
+
+    assert response.status == 200
     [session] = Req.Response.get_header(response, "mcp-session-id")
 
     {:ok, url: url, session: session, http_init: response}
@@ -1049,19 +1082,28 @@ defmodule AshA2A.Sim.McpHttpTest do
     )
   end
 
-  defp await_http(url, init, deadline, log) do
-    case Req.post(url, json: init, retry: false, decode_body: false, receive_timeout: 10_000) do
-      {:ok, %{status: 200} = response} ->
-        response
+  defp drain_http_server(port, parent, ready_ref, log, partial, notified?) do
+    receive do
+      {^port, {:data, {:noeol, chunk}}} ->
+        drain_http_server(port, parent, ready_ref, log, partial <> chunk, notified?)
 
-      other ->
-        if System.monotonic_time(:millisecond) > deadline do
-          flunk("no MCP server at #{url}: #{inspect(other)}; server log: #{log}")
-        else
-          # SLEEP-CLASS: POLL-STEP (deadline-bounded poll for server readiness)
-          Process.sleep(250)
-          await_http(url, init, deadline, log)
-        end
+      {^port, {:data, {:eol, chunk}}} ->
+        line = partial <> chunk
+        File.write!(log, [line, ?\n], [:append])
+
+        notified? =
+          if not notified? and String.contains?(line, "ash_a2a sim MCP server: http://127.0.0.1:") do
+            send(parent, {ready_ref, :ready})
+            true
+          else
+            notified?
+          end
+
+        drain_http_server(port, parent, ready_ref, log, "", notified?)
+
+      {^port, {:exit_status, status}} ->
+        if not notified?, do: send(parent, {ready_ref, {:exited, status}})
+        :ok
     end
   end
 
