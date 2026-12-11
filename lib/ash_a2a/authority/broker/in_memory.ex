@@ -45,6 +45,7 @@ defmodule AshA2A.Authority.Broker.InMemory do
   @behaviour AshA2A.Authority.Broker
 
   alias AshA2A.{Authority, Identity}
+  alias AshA2A.Authority.Broker.IssuedBinding
 
   @doc false
   def start_link(opts \\ []) do
@@ -142,9 +143,36 @@ defmodule AshA2A.Authority.Broker.InMemory do
   def renew(%Identity{kind: :principal} = subject, capability_id, new_expires_at, opts \\ [])
       when is_binary(capability_id) do
     key = Identity.external(Identity.runtime(Authority.grant_token_id(subject, capability_id)))
-    GenServer.call(server(opts), {:renew, key, new_expires_at})
+    GenServer.call(server(opts), {:renew, key, new_expires_at, Keyword.take(opts, [:ceiling_ms])})
   catch
     :exit, _reason -> {:error, %{reason: :broker_unavailable}}
+  end
+
+  @doc """
+  Consumes a lease's single-use nonce. `:ok` the first time; a second consume
+  of the same `lease_id`/`nonce` is `{:error, %{reason: :lease_replayed}}`.
+  A lease without a nonce is `:lease_nonce_missing`; a full ledger
+  (`:max_consumed`, default 100_000) refuses with `:consumed_ledger_full`.
+  """
+  @spec consume(AshA2A.Authority.Lease.t(), keyword()) :: :ok | {:error, map()}
+  def consume(lease, opts \\ []) do
+    case AshA2A.Authority.Lease.consumption_key(lease) do
+      {:ok, key} -> GenServer.call(server(opts), {:consume, key, lease.lease_id})
+      {:error, _} = error -> error
+    end
+  catch
+    :exit, _reason -> {:error, %{reason: :broker_unavailable}}
+  end
+
+  @doc "True when the lease's nonce has already been consumed (fails closed to true)."
+  @spec consumed?(AshA2A.Authority.Lease.t(), keyword()) :: boolean()
+  def consumed?(lease, opts \\ []) do
+    case AshA2A.Authority.Lease.consumption_key(lease) do
+      {:ok, key} -> GenServer.call(server(opts), {:consumed?, key})
+      {:error, _} -> true
+    end
+  catch
+    :exit, _reason -> true
   end
 
   @impl GenServer
@@ -166,7 +194,11 @@ defmodule AshA2A.Authority.Broker.InMemory do
 
       :free ->
         authority = after_revocation(authority, Map.get(state.not_before, key))
-        entry = %{expires_at: authority.expires_at, binding: token_binding(authority)}
+        entry = %{
+          expires_at: authority.expires_at,
+          binding: token_binding(authority),
+          record: IssuedBinding.record(authority)
+        }
 
         {:reply, {:ok, authority},
          prune(%{
@@ -224,18 +256,8 @@ defmodule AshA2A.Authority.Broker.InMemory do
       MapSet.member?(state.revoked, key) or superseded?(state, key, authority) ->
         {:reply, {:error, %{reason: :revoked, token_id: authority.token_id}}, state}
 
-      rebound?(state, key, authority) ->
-        {:reply,
-         {:error,
-          %{
-            reason: :token_binding_mismatch,
-            token_id: authority.token_id,
-            issued_binding: Map.fetch!(state.issued, key).binding,
-            presented_binding: token_binding(authority)
-          }}, state}
-
       true ->
-        {:reply, {:ok, authority}, state}
+        {:reply, authenticate(state, key, authority), state}
     end
   end
 
@@ -268,7 +290,26 @@ defmodule AshA2A.Authority.Broker.InMemory do
     {:reply, {:ok, grants}, state}
   end
 
-  def handle_call({:renew, key, new_expires_at}, _from, state) do
+  def handle_call({:consume, key, lease_id}, _from, state) do
+    consumed = Map.get(state, :consumed, %{})
+
+    cond do
+      Map.has_key?(consumed, key) ->
+        {:reply, {:error, %{reason: :lease_replayed, lease_id: lease_id}}, state}
+
+      map_size(consumed) >= max_consumed() ->
+        {:reply, {:error, %{reason: :consumed_ledger_full, lease_id: lease_id}}, state}
+
+      true ->
+        {:reply, :ok, Map.put(state, :consumed, Map.put(consumed, key, DateTime.utc_now()))}
+    end
+  end
+
+  def handle_call({:consumed?, key}, _from, state) do
+    {:reply, Map.has_key?(Map.get(state, :consumed, %{}), key), state}
+  end
+
+  def handle_call({:renew, key, new_expires_at, renew_opts}, _from, state) do
     # `renew/4`'s own contract: only a grant that is STANDING right now (not
     # absent, not revoked, not already expired) may have its `expires_at`
     # rewritten -- `grant_status/2` is the exact same read `granted?/3`
@@ -276,8 +317,15 @@ defmodule AshA2A.Authority.Broker.InMemory do
     case grant_status(state, key) do
       :standing ->
         entry = Map.fetch!(state.issued, key)
-        updated = %{entry | expires_at: new_expires_at}
-        {:reply, :ok, %{state | issued: Map.put(state.issued, key, updated)}}
+
+        case AshA2A.Authority.Lease.validate_renewal(new_expires_at, entry.expires_at, renew_opts) do
+          :ok ->
+            updated = %{entry | expires_at: new_expires_at}
+            {:reply, :ok, %{state | issued: Map.put(state.issued, key, updated)}}
+
+          {:error, _refusal} = refusal ->
+            {:reply, refusal, state}
+        end
 
       other ->
         {:reply, {:error, %{reason: :grant_not_standing, status: other}}, state}
@@ -294,17 +342,40 @@ defmodule AshA2A.Authority.Broker.InMemory do
     |> Keyword.get(:max_revoked, @max_entries)
   end
 
+  defp max_consumed do
+    :ash_a2a
+    |> Application.get_env(__MODULE__, [])
+    |> Keyword.get(:max_consumed, @max_entries)
+  end
+
+  # Seconds an expired grant's tombstone is retained past expiry:
+  # `config :ash_a2a, AshA2A.Authority.Broker.InMemory, tombstone_retention: seconds`.
+  # Default 172_800 (48h).
+  defp tombstone_retention do
+    :ash_a2a
+    |> Application.get_env(__MODULE__, [])
+    |> Keyword.get(:tombstone_retention, 172_800)
+  end
+
   # Bounds `issued` and `not_before` (dev/test broker). Expired, non-revoked
-  # grants are dropped on write (an absent grant is refused exactly like an
-  # expired one; `verify/2` still refuses an expired authority by its own
-  # `expires_at`). Revoked keys keep their entries so revocation floors hold.
+  # grants are retained as tombstones for `tombstone_retention/0` seconds,
+  # then dropped on write. Revoked keys keep their entries so revocation floors hold.
   # Past the cap the excess is dropped: `issued` arbitrary non-revoked keys
   # first, `not_before` oldest revocations first.
   defp prune(state) do
+    # An expired grant is kept as a TOMBSTONE (its `record` + `expires_at`) for
+    # `tombstone_retention/0` seconds past expiry, so `IssuedBinding.check/3`
+    # still runs on it: a holder who rewrites `expires_at` to the future is
+    # refused (`:authority_mismatch`) instead of falling into the unknown-token
+    # revocation-list path. `grant_status/2` reports a tombstone as `:expired`,
+    # so it never authorizes anything. Only tombstones older than the
+    # retention window are dropped; `cap_issued/2` evicts oldest-expiry first.
+    horizon = DateTime.add(DateTime.utc_now(), -tombstone_retention(), :second)
+
     expired =
-      for {key, %{expires_at: exp}} <- state.issued,
+      for {key, %{expires_at: %DateTime{} = exp}} <- state.issued,
           not MapSet.member?(state.revoked, key),
-          exp != nil and past?(exp),
+          DateTime.compare(exp, horizon) == :lt,
           do: key
 
     issued = cap_issued(Map.drop(state.issued, expired), state.revoked)
@@ -318,11 +389,16 @@ defmodule AshA2A.Authority.Broker.InMemory do
     excess = map_size(issued) - @max_entries
 
     if excess > 0 do
+      # Oldest expiry first (tombstones before live grants); nil (no bound) last.
       drop =
         issued
-        |> Map.keys()
-        |> Enum.reject(&MapSet.member?(revoked, &1))
+        |> Enum.reject(fn {key, _entry} -> MapSet.member?(revoked, key) end)
+        |> Enum.sort_by(fn
+          {_key, %{expires_at: %DateTime{} = at}} -> {0, DateTime.to_unix(at, :microsecond)}
+          {_key, _entry} -> {1, 0}
+        end)
         |> Enum.take(excess)
+        |> Enum.map(&elem(&1, 0))
 
       Map.drop(issued, drop)
     else
@@ -380,20 +456,36 @@ defmodule AshA2A.Authority.Broker.InMemory do
   # `verify/2` consulted only expiry and revocation, both keyed on
   # `token_id`, so `%{a_authority | subject: peer_b}` verified cleanly.
   #
-  # Deliberately scoped to tokens this broker actually issued. A token id
-  # this process has never seen still verifies (subject to expiry), which is
-  # the existing, test-asserted behaviour that lets two independently-started
-  # brokers hold independent revocation state -- see
-  # `test/ash_a2a/authority_broker_in_memory_test.exs`. That remains a real
-  # limitation of this development/test broker and is NOT closed here:
-  # `InMemory` is not, and does not claim to be, a token-authenticity
-  # oracle. `AshA2A.CommandBus` does not rely on it -- the bus binds
-  # authority to the command's own principal via `AshA2A.Authority.admits?/2`
-  # independently of any broker.
-  defp rebound?(state, key, authority) do
+  # The presented authority is authenticated against the issued record
+  # (`IssuedBinding.check/3`): a token id this broker never issued is refused
+  # (`:token_not_issued`), and an issued token whose `issued_at` or
+  # `expires_at` was rewritten is refused (`:authority_mismatch`).
+  defp authenticate(state, key, authority) do
     case Map.fetch(state.issued, key) do
-      {:ok, entry} -> entry.binding != token_binding(authority)
-      :error -> false
+      # A token id THIS broker never issued keeps the documented revocation-list semantics:
+      # revocation and expiry are consulted by the caller, and another broker's grant verifies
+      # here (two independently started brokers do not share revocation state). Binding to the
+      # issued record applies only when this broker holds one.
+      :error ->
+        {:ok, authority}
+
+      {:ok, entry} ->
+        case IssuedBinding.check(entry.record, authority, entry.expires_at) do
+          :ok ->
+            {:ok, authority}
+
+          {:error, :token_binding_mismatch} ->
+            {:error,
+             %{
+               reason: :token_binding_mismatch,
+               token_id: authority.token_id,
+               issued_binding: entry.binding,
+               presented_binding: token_binding(authority)
+             }}
+
+          {:error, reason} ->
+            {:error, %{reason: reason, token_id: authority.token_id}}
+        end
     end
   end
 

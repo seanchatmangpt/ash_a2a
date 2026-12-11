@@ -1,0 +1,764 @@
+# SPDX-FileCopyrightText: 2026 ash_a2a contributors <https://github.com/seanchatmangpt/ash_a2a/graphs/contributors>
+#
+# SPDX-License-Identifier: MIT
+
+defmodule AshA2A.Courts.LeaseHandoverReactorStore do
+  @moduledoc false
+  # Real, hand-written task-store interface implementation (Agent-backed map).
+  def start, do: Agent.start_link(fn -> %{} end)
+
+  def get(agent, id) do
+    case Agent.get(agent, &Map.get(&1, id)) do
+      nil -> {:error, :not_found}
+      task -> {:ok, task}
+    end
+  end
+
+  def put(agent, task), do: Agent.update(agent, &Map.put(&1, task.id, task))
+end
+
+defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
+  @moduledoc """
+  Court C07: signed-lease integrity, single-use consumption, bounded broker
+  renewal, and handover refusal of terminal tasks. Real modules, real Ed25519,
+  real in-memory broker process; final state asserted, explicit instants only.
+  """
+
+  use ExUnit.Case, async: false
+
+  alias AshA2A.{Authority, Identity}
+  alias AshA2A.Authority.Broker.InMemory
+  alias AshA2A.Authority.Lease
+  alias AshA2A.Cluster.{Checkpoint, Handover}
+  alias AshA2A.Courts.LeaseHandoverReactorStore, as: Store
+  alias AshA2A.Protocol.Task, as: A2ATask
+  alias AshA2A.{Actuation, Command, Receipt}
+  alias AshA2A.Authority.Broker.Ekv
+  alias AshA2A.Authority.{ClearingGate, Decision, GraphPin, Grant, PEP, Source}
+  alias AshA2A.Courts.Fixtures.C07, as: Fx
+  alias AshA2A.ReceiptStore.Memory, as: ReceiptMemory
+
+  @claim_key "a2a.cluster.claim"
+
+  @digest "sha256:" <> String.duplicate("ab", 32)
+  @other_digest "sha256:" <> String.duplicate("cd", 32)
+  @plan "sha256:plan-under-test"
+
+  # ---- Decision vectors: {label, mutations, expected code} ----
+  @decision_vectors [
+    {"bound change admitted", [], :authority_admitted},
+    {"attested observe needs no authority",
+     [{:put, "consequence", "observe"}, {:put, "capability_consequence", "observe"},
+      {:put, "authority", nil}], :authority_admitted},
+    {"external_do bound admitted",
+     [{:put, "consequence", "external_do"}, {:put, "capability_consequence", "external_do"}],
+     :authority_admitted},
+    {"unexpired authority admitted", [{:auth, "expires_at", :future}], :authority_admitted},
+    {"unattested observe is not taken on the request's word",
+     [{:put, "consequence", "observe"}, {:put, "capability_consequence", nil}],
+     :consequence_unattested},
+    {"declared observe contradicts attested change", [{:put, "consequence", "observe"}],
+     :consequence_unattested},
+    {"declared change contradicts attested external_do",
+     [{:put, "capability_consequence", "external_do"}], :consequence_unattested},
+    {"unknown consequence is unclassified",
+     [{:put, "consequence", "unknown"}, {:put, "capability_consequence", "unknown"}],
+     :consequence_unclassified},
+    {"blank consequence is unclassified", [{:put, "consequence", "  "}],
+     :consequence_unclassified},
+    {"absent consequence is unclassified", [{:del, "consequence"}], :consequence_unclassified},
+    {"absent principal", [{:del, "principal"}], :envelope_incomplete},
+    {"blank principal", [{:put, "principal", "   "}], :envelope_incomplete},
+    {"absent capability_id", [{:del, "capability_id"}], :envelope_incomplete},
+    {"change without authority", [{:put, "authority", nil}], :authority_required},
+    {"authority bound to another subject", [{:auth, "subject", "principal:other"}],
+     :authority_mismatch},
+    {"authority bound to another capability", [{:auth, "capability_id", "cap:other"}],
+     :authority_mismatch},
+    {"authority with absent subject never binds", [{:auth, "subject", nil}],
+     :authority_mismatch},
+    {"authority with blank capability never binds", [{:auth, "capability_id", " "}],
+     :authority_mismatch},
+    {"authority that is not a map", [{:put, "authority", "str"}], :authority_mismatch},
+    {"expired authority", [{:auth, "expires_at", :past}], :authority_mismatch},
+    {"unparseable expiry fails closed", [{:auth, "expires_at", "garbage"}],
+     :authority_mismatch},
+    {"absent evaluated_at is unjudgeable", [{:put, "evaluated_at", nil}], :authority_mismatch},
+    {"unparseable evaluated_at is unjudgeable", [{:put, "evaluated_at", "not-a-time"}],
+     :authority_mismatch},
+    {"evaluated_at past expiry closes the gate",
+     [{:auth, "expires_at", :future}, {:put, "evaluated_at", :far_future}],
+     :authority_mismatch},
+    {"unrecognized envelope version", [{:put, "envelope_version", "other/9"}],
+     :decision_envelope_unrecognized}
+  ]
+
+  # ---- PEP vectors: {label, actor, scope, opts, expected reason} ----
+  @pep_vectors [
+    {"source raises", "a", "a2a:x", [source: Fx.RaisingSource], :source_raised},
+    {"source throws", "a", "a2a:x", [source: Fx.ThrowingSource], :source_threw},
+    {"source exits", "a", "a2a:x", [source: Fx.ExitingSource], :source_exited},
+    {"unloaded source module", "a", "a2a:x", [source: Does.Not.Exist.C07], :source_raised},
+    {"garbage return", "a", "a2a:x", [source: Fx.GarbageSource], :invalid_source_return},
+    {"deny with reason", "a", "a2a:x", [source: Fx.DenyingSource], :source_deny},
+    {"bare deny", "a", "a2a:x", [source: Fx.BareDenySource], :source_deny},
+    {"source nil", "a", "a2a:x", [source: nil], :invalid_source},
+    {"source string", "a", "a2a:x", [source: "str"], :invalid_source},
+    {"source 1-tuple", "a", "a2a:x", [source: {Fx.RaisingSource}], :invalid_source},
+    {"source non-list opts", "a", "a2a:x", [source: {Fx.ExtraSource, :nope}], :invalid_source},
+    {"source integer", "a", "a2a:x", [source: 42], :invalid_source},
+    {"source list", "a", "a2a:x", [source: [Fx.ExtraSource]], :invalid_source},
+    {"opts not a list", "a", "a2a:x", :bad, :invalid_opts},
+    {"nil actor", nil, "a2a:x", [source: Fx.ExtraSource], :invalid_actor_id},
+    {"empty actor", "", "a2a:x", [source: Fx.ExtraSource], :invalid_actor_id},
+    {"empty scope", "a", "", [source: Fx.ExtraSource], :invalid_scope},
+    {"integer scope", "a", 42, [source: Fx.ExtraSource], :invalid_scope},
+    {"struct scope", "a", %URI{}, [source: Fx.ExtraSource], :invalid_scope},
+    {"string-key scope map", "a", %{"action" => "a"}, [source: Fx.ExtraSource],
+     {:invalid_scope_missing_action, ["action"]}}
+  ]
+
+  # ---- ClearingGate vectors: {label, spec, expected refusal code} ----
+  @clearing_vectors [
+    {"counterparty receipt absent", %{cp: :absent}, :counterparty_receipt_missing},
+    {"tampered plan digest fails binding", %{cp: :final, tamper: :plan_digest},
+     :counterparty_receipt_invalid},
+    {"forged input digest fails binding", %{cp: :final, tamper: :input_digest},
+     :counterparty_receipt_invalid},
+    {"cross-tenant receipt", %{cp: :final, cp_principal: "p-other"}, :foreign_owner},
+    {"non-final stage", %{cp: :prepared}, :stage_mismatch},
+    {"plan digest mismatch", %{cp: :final, opts: [plan_digest: "sha256:other"]},
+     :plan_digest_mismatch},
+    {"plan digest absent fails closed", %{cp: :final, drop_plan: true}, :plan_digest_mismatch},
+    {"idempotency key mismatch", %{cp: :final, cmd_input: %{amount: 99}},
+     :idempotency_key_mismatch},
+    {"scope digest mismatch", %{cp: :final, lease_cap: "Cap.other"}, :scope_digest_mismatch},
+    {"effect already in flight", %{cp: :final, holder: true}, :actuation_refused}
+  ]
+
+  defp now, do: DateTime.utc_now() |> DateTime.truncate(:second)
+
+  defp keypair do
+    {pub, priv} = :crypto.generate_key(:eddsa, :ed25519)
+    %{pub: pub, priv: priv}
+  end
+
+  defp lease(opts \\ []) do
+    at = now()
+
+    Lease.new(
+      lease_id: Keyword.get(opts, :lease_id, "lease-c07"),
+      scope_digest: "sha256:scope",
+      root_digest: "sha256:root",
+      not_before: Keyword.get(opts, :not_before, DateTime.add(at, -60, :second)),
+      expires_at: Keyword.get(opts, :expires_at, DateTime.add(at, 3600, :second)),
+      payload_map: %{"k" => "v"}
+    )
+  end
+
+  defp start_broker! do
+    name = :"c07_broker_#{System.unique_integer([:positive])}"
+    {:ok, _pid} = start_supervised(%{id: name, start: {InMemory, :start_link, [[name: name]]}})
+    name
+  end
+
+  describe "lease sign/verify" do
+    test "signed lease verifies under the matching public key" do
+      %{pub: pub, priv: priv} = keypair()
+      {:ok, signed} = Lease.sign(lease(), priv)
+
+      assert is_binary(signed.signature)
+      assert :ok = Lease.verify(signed, signed.signature, pub)
+      refute Lease.wall_expired?(signed)
+    end
+
+    test "RED WITNESS: tampered lease is refused" do
+      %{pub: pub, priv: priv} = keypair()
+      {:ok, signed} = Lease.sign(lease(), priv)
+
+      widened = %{signed | expires_at: DateTime.add(signed.expires_at, 86_400, :second)}
+      rescoped = %{signed | scope_digest: "sha256:other-scope"}
+      renonced = %{signed | nonce: "ffffffffffffffffffffffffffffffff"}
+
+      for tampered <- [widened, rescoped, renonced] do
+        assert {:error, _} = Lease.verify(tampered, signed.signature, pub)
+      end
+
+      # The untouched lease still verifies: the refusals above are state, not setup.
+      assert :ok = Lease.verify(signed, signed.signature, pub)
+    end
+
+    test "a signature under a different key and a missing signature are refused" do
+      %{priv: priv} = keypair()
+      %{pub: other_pub} = keypair()
+      {:ok, signed} = Lease.sign(lease(), priv)
+
+      assert {:error, _} = Lease.verify(signed, signed.signature, other_pub)
+      assert {:error, :bad_signature} = Lease.verify(signed, nil, other_pub)
+    end
+
+    test "expired lease is wall-expired; unexpired is not" do
+      %{priv: priv} = keypair()
+      past = DateTime.add(now(), -10, :second)
+      {:ok, expired} = Lease.sign(lease(expires_at: past), priv)
+      {:ok, live} = Lease.sign(lease(), priv)
+
+      assert Lease.wall_expired?(expired)
+      refute Lease.wall_expired?(live)
+    end
+  end
+
+  describe "lease consumption" do
+    test "RED WITNESS: second consume of the same lease is :lease_replayed" do
+      broker = start_broker!()
+      l = lease(lease_id: "lease-once")
+
+      refute InMemory.consumed?(l, name: broker)
+      assert :ok = InMemory.consume(l, name: broker)
+      assert InMemory.consumed?(l, name: broker)
+
+      assert {:error, %{reason: :lease_replayed, lease_id: "lease-once"}} =
+               InMemory.consume(l, name: broker)
+
+      # A distinct lease (fresh nonce) is unaffected.
+      other = lease(lease_id: "lease-once")
+      assert :ok = InMemory.consume(other, name: broker)
+    end
+  end
+
+  describe "broker renewal" do
+    test "valid renewal extends the grant; invalid expiries are refused and leave it unchanged" do
+      broker = start_broker!()
+      subject = Identity.principal("c07-renew-subject")
+      current = DateTime.add(now(), 3600, :second)
+
+      {:ok, _authority} = InMemory.issue(subject, "c07:cap",
+          name: broker,
+          expires_at: current,
+          token_id: AshA2A.Authority.grant_token_id(subject, "c07:cap")
+        )
+      assert {:ok, ^current} = InMemory.grant_expires_at(subject, "c07:cap", name: broker)
+
+      past = DateTime.add(now(), -60, :second)
+      earlier = DateTime.add(current, -600, :second)
+      beyond = DateTime.add(now(), 3 * 3600, :second)
+
+      assert {:error, %{reason: :invalid_expires_at}} =
+               InMemory.renew(subject, "c07:cap", nil, name: broker)
+
+      assert {:error, %{reason: :renew_in_past}} =
+               InMemory.renew(subject, "c07:cap", past, name: broker)
+
+      assert {:error, %{reason: :renew_not_monotonic}} =
+               InMemory.renew(subject, "c07:cap", earlier, name: broker)
+
+      assert {:error, %{reason: :renew_beyond_ceiling}} =
+               InMemory.renew(subject, "c07:cap", beyond, name: broker, ceiling_ms: 2 * 3_600_000)
+
+      # RED WITNESS state: every refusal left the grant untouched.
+      assert {:ok, ^current} = InMemory.grant_expires_at(subject, "c07:cap", name: broker)
+
+      extended = DateTime.add(current, 1800, :second)
+      assert :ok = InMemory.renew(subject, "c07:cap", extended, name: broker)
+      assert {:ok, ^extended} = InMemory.grant_expires_at(subject, "c07:cap", name: broker)
+      assert InMemory.granted?(subject, "c07:cap", name: broker)
+    end
+
+    test "validate_renewal with explicit now and ceiling" do
+      at = ~U[2030-01-01 00:00:00Z]
+      current = ~U[2030-01-01 01:00:00Z]
+
+      assert :ok =
+               Lease.validate_renewal(~U[2030-01-01 02:00:00Z], current,
+                 now: at,
+                 ceiling_ms: 3 * 3_600_000
+               )
+
+      assert {:error, %{reason: :renew_beyond_ceiling}} =
+               Lease.validate_renewal(~U[2030-01-01 05:00:00Z], current,
+                 now: at,
+                 ceiling_ms: 3 * 3_600_000
+               )
+
+      assert {:error, %{reason: :renew_not_monotonic}} =
+               Lease.validate_renewal(~U[2030-01-01 01:00:00Z], current, now: at)
+
+      assert {:error, %{reason: :invalid_expires_at}} = Lease.validate_renewal(nil, current)
+    end
+
+    test "renewing a grant that was never issued is refused" do
+      broker = start_broker!()
+      subject = Identity.principal("c07-absent-subject")
+      future = DateTime.add(now(), 600, :second)
+
+      assert {:error, %{reason: :grant_not_standing}} =
+               InMemory.renew(subject, "c07:absent", future, name: broker)
+    end
+  end
+
+  describe "handover" do
+    test "RED WITNESS: claim of a terminal task is refused and the task is untouched" do
+      {:ok, agent} = Store.start()
+      store = {Store, agent}
+
+      Checkpoint.land(store, "c07-terminal", %{step: 1})
+      {:ok, suspended} = Store.get(agent, "c07-terminal")
+
+      # The task finishes while its checkpoint envelope is still attached.
+      terminal = %{suspended | status: A2ATask.Status.new(:completed)}
+      :ok = Store.put(agent, terminal)
+      assert A2ATask.terminal?(terminal)
+
+      assert {:error, %{task_id: "c07-terminal", reason: :not_checkpointed}} =
+               Handover.rehydrate_one(store, suspended, fn _t, _f -> {:ok, :resumed} end)
+
+      {:ok, stored} = Store.get(agent, "c07-terminal")
+      assert stored == terminal
+      refute Map.has_key?(stored.metadata, @claim_key)
+      assert :error = Handover.result(stored)
+    end
+
+    test "a live checkpointed task is claimed and completed (positive control)" do
+      {:ok, agent} = Store.start()
+      store = {Store, agent}
+
+      Checkpoint.land(store, "c07-live", %{step: 1})
+      {:ok, task} = Store.get(agent, "c07-live")
+
+      assert {:ok, %{task_id: "c07-live", result: :done}} =
+               Handover.rehydrate_one(store, task, fn _t, _f -> {:ok, :done} end)
+
+      {:ok, stored} = Store.get(agent, "c07-live")
+      assert stored.status.state == :completed
+      assert {:ok, :done} = Handover.result(stored)
+    end
+  end
+
+  # ---------------------------------------------------------------------
+  # Decision: host-portable verdict refusal matrix
+  # ---------------------------------------------------------------------
+
+  defp iso(offset_seconds),
+    do: DateTime.utc_now() |> DateTime.add(offset_seconds, :second) |> DateTime.to_iso8601()
+
+  defp resolve_value(:past), do: iso(-3600)
+  defp resolve_value(:future), do: iso(3600)
+  defp resolve_value(:far_future), do: iso(7200)
+  defp resolve_value(other), do: other
+
+  defp base_envelope do
+    %{
+      "envelope_version" => Decision.envelope_version(),
+      "principal" => "principal:c07",
+      "capability_id" => "cap:c07",
+      "consequence" => "change",
+      "capability_consequence" => "change",
+      "evaluated_at" => iso(0),
+      "authority" => %{
+        "subject" => "principal:c07",
+        "capability_id" => "cap:c07",
+        "expires_at" => nil
+      }
+    }
+  end
+
+  defp mutate(envelope, {:put, key, value}), do: Map.put(envelope, key, resolve_value(value))
+  defp mutate(envelope, {:del, key}), do: Map.delete(envelope, key)
+
+  defp mutate(envelope, {:auth, key, value}),
+    do: Map.update!(envelope, "authority", &Map.put(&1, key, resolve_value(value)))
+
+  describe "Decision verdict matrix" do
+    for {label, mutations, expected} <- @decision_vectors do
+      test "decision vector: #{label}" do
+        envelope = Enum.reduce(unquote(Macro.escape(mutations)), base_envelope(), &mutate(&2, &1))
+        expected = unquote(expected)
+        expected_tag = unquote(if expected == :authority_admitted, do: :admitted, else: :refused)
+
+        {tag, %{code: code}} = Decision.verdict(envelope)
+
+        assert code == expected
+        assert tag == expected_tag
+      end
+    end
+
+    test "RED WITNESS: a request cannot classify itself out of the authority branch" do
+      self_declared =
+        base_envelope()
+        |> Map.put("consequence", "observe")
+        |> Map.put("capability_consequence", nil)
+        |> Map.put("authority", nil)
+
+      assert {:refused, %{code: :consequence_unattested}} = Decision.verdict(self_declared)
+
+      # The same request with the DSL attestation agreeing is the only way through.
+      attested = %{self_declared | "capability_consequence" => "observe"}
+      assert {:admitted, %{code: :authority_admitted}} = Decision.verdict(attested)
+    end
+
+    test "canonical json is key-order independent and digest is stable" do
+      a = %{"b" => 1, "a" => [true, nil]}
+      b = %{"a" => [true, nil], "b" => 1}
+
+      assert Decision.canonical_json(a) == ~s({"a":[true,null],"b":1})
+      assert Decision.digest(a) == Decision.digest(b)
+      refute Decision.digest(a) == Decision.digest(%{"a" => [true, nil], "b" => 2})
+    end
+  end
+
+  # ---------------------------------------------------------------------
+  # PEP / Source / AllowAll
+  # ---------------------------------------------------------------------
+
+  describe "PEP refusal matrix" do
+    for {label, actor, scope, opts, reason} <- @pep_vectors do
+      test "pep vector: #{label}" do
+        assert {:refused, :insufficient_authority, %{reason: got}} =
+                 PEP.assert_standing(unquote(Macro.escape(actor)), unquote(Macro.escape(scope)), %{},
+                   unquote(Macro.escape(opts))
+                 )
+
+        assert got == unquote(Macro.escape(reason))
+      end
+    end
+
+    test "RED WITNESS: default source is fail-closed DenyAll" do
+      assert {:refused, :insufficient_authority, %{reason: :source_deny}} =
+               PEP.assert_standing("a", "a2a:x", %{})
+    end
+
+    test "admitting sources and scope shapes" do
+      assert :ok = PEP.assert_standing("a", "a2a:x", %{}, source: Fx.ExtraSource)
+      assert :ok = PEP.assert_standing("a", %{action: "a"}, %{}, source: Fx.ExtraSource)
+      assert :ok = PEP.assert_standing("a", "a2a:x", %{}, source: {Fx.ExtraSource, []})
+    end
+
+    test "deny reason is redacted and raw returns are bounded" do
+      assert {:refused, _, %{reason: :source_deny, deny_reason: ":why"}} =
+               PEP.assert_standing("a", "a2a:x", %{}, source: Fx.DenyingSource)
+
+      {:refused, _, %{got: got}} =
+        PEP.assert_standing("a", "a2a:x", %{}, source: Fx.GarbageSource)
+
+      assert is_binary(got) and byte_size(got) < 100
+    end
+
+    test "delegate enforces the Source behaviour" do
+      assert :ok = PEP.delegate("a", "s", %{}, Fx.ExtraSource)
+
+      assert {:refused, _, %{reason: :delegate_not_a_source}} =
+               PEP.delegate("a", "s", %{}, Fx.NotASource)
+
+      assert {:refused, _, %{reason: :invalid_source}} = PEP.delegate("a", "s", %{}, nil)
+    end
+
+    test "Source.resolve and AllowAll prod refusal" do
+      assert {:ok, {Fx.ExtraSource, []}} = Source.resolve(Fx.ExtraSource)
+      assert {:ok, {Fx.ExtraSource, [k: 1]}} = Source.resolve({Fx.ExtraSource, [k: 1]})
+      assert {:error, :invalid_source} = Source.resolve(nil)
+      assert {:error, :invalid_source} = Source.resolve(true)
+
+      assert {:deny, :allow_all_in_prod} = Source.AllowAll.__check__(:prod, "a", "s", %{}, [])
+      assert :ok = Source.AllowAll.__check__(:test, "a", "s", %{}, [])
+    end
+  end
+
+  # ---------------------------------------------------------------------
+  # GraphPin
+  # ---------------------------------------------------------------------
+
+  describe "GraphPin refusals" do
+    test "RED WITNESS: pin -> fresh -> mutated digest is stale -> re-pin recovers" do
+      id = "c07-order-#{System.unique_integer([:positive])}"
+
+      assert {:error, :unpinned} = GraphPin.assert_fresh(id, @digest)
+      assert :ok = GraphPin.pin(id, @digest)
+      assert :ok = GraphPin.assert_fresh(id, @digest)
+      assert {:error, :stale_graph_identity} = GraphPin.assert_fresh(id, @other_digest)
+
+      assert :ok = GraphPin.pin(id, @other_digest)
+      assert :ok = GraphPin.assert_fresh(id, @other_digest)
+      assert {:error, :stale_graph_identity} = GraphPin.assert_fresh(id, @digest)
+    end
+
+    test "invalid order ids and digests are typed on both ports" do
+      id = "c07-order-#{System.unique_integer([:positive])}"
+
+      for bad_id <- [nil, "", 1] do
+        assert {:error, :invalid_order_id} = GraphPin.pin(bad_id, @digest)
+        assert {:error, :invalid_order_id} = GraphPin.assert_fresh(bad_id, @digest)
+      end
+
+      for bad <- [nil, "x", "sha256:ZZ", "sha256:" <> String.duplicate("AB", 32)] do
+        assert {:error, :invalid_digest} = GraphPin.pin(id, bad)
+      end
+
+      # Nothing was pinned by the refusals.
+      assert {:error, :unpinned} = GraphPin.assert_fresh(id, @digest)
+
+      assert :ok = GraphPin.pin(id, @digest)
+      assert {:error, :invalid_digest} = GraphPin.assert_fresh(id, nil)
+      assert {:error, :invalid_digest} = GraphPin.assert_fresh(id, "sha256:ZZ")
+      assert :ok = GraphPin.assert_fresh(id, @digest)
+    end
+
+    test "store failures are typed store_error, never raised" do
+      assert {:error, {:store_error, {:store_raised, RuntimeError}}} =
+               GraphPin.pin("o", @digest, store: Fx.RaisingPinStore)
+
+      assert {:error, {:store_error, {:store_raised, RuntimeError}}} =
+               GraphPin.assert_fresh("o", @digest, store: Fx.RaisingPinStore)
+
+      assert {:error, {:store_error, {:invalid_return, :weird}}} =
+               GraphPin.pin("o", @digest, store: Fx.BadReturnPinStore)
+
+      assert {:error, {:store_error, :disk_full}} =
+               GraphPin.pin("o", @digest, store: Fx.ErrorPinStore)
+    end
+  end
+
+  # ---------------------------------------------------------------------
+  # ClearingGate
+  # ---------------------------------------------------------------------
+
+  defp clear_command(id, principal, input) do
+    Command.new("Cap.clear",
+      command_id: id,
+      agent_id: "agent-a",
+      principal_id: principal,
+      input: input
+    )
+  end
+
+  defp tamper(receipt, :none), do: receipt
+  defp tamper(receipt, :plan_digest), do: %{receipt | plan_digest: "sha256:evil"}
+  defp tamper(receipt, :input_digest), do: %{receipt | input_digest: "sha256:forged-input"}
+
+  defp commit_cp(so, cp, stage, tamper_kind) do
+    {:execute, exec_id} = ReceiptMemory.claim(cp, so)
+    pending = Receipt.pending(cp, exec_id, :change, plan_digest: @plan)
+
+    receipt =
+      if stage == :final, do: Receipt.finalize(pending, {:ok, %{done: true}}), else: pending
+
+    :ok = ReceiptMemory.commit(tamper(receipt, tamper_kind), so)
+  end
+
+  defp run_clearing(spec) do
+    name = :"c07_receipts_#{System.unique_integer([:positive])}"
+    start_supervised!({ReceiptMemory, name: name})
+    so = [name: name]
+
+    cp = clear_command("c07-cp", Map.get(spec, :cp_principal, "p-1"), %{amount: 10})
+
+    if spec.cp != :absent, do: commit_cp(so, cp, spec.cp, Map.get(spec, :tamper, :none))
+
+    cmd = clear_command("c07-mine", "p-1", Map.get(spec, :cmd_input, %{amount: 10}))
+
+    if Map.get(spec, :holder, false) do
+      holder = clear_command("c07-holder", "p-1", %{amount: 10})
+      {:execute, _} = ReceiptMemory.claim(holder, so)
+      :proceed = ReceiptMemory.claim_actuation(Actuation.identity(cmd), holder, so)
+    end
+
+    lease = Lease.for_command(%{cmd | capability_id: Map.get(spec, :lease_cap, cmd.capability_id)})
+
+    base = if Map.get(spec, :drop_plan, false), do: [], else: [plan_digest: @plan]
+    opts = Keyword.merge([store_opts: so] ++ base, Map.get(spec, :opts, []))
+
+    {ClearingGate.check(cmd, lease, cp.command_id, opts), cmd, so}
+  end
+
+  defp assert_still_claimable(:actuation_refused, _cmd, _so), do: :ok
+
+  defp assert_still_claimable(_expected, cmd, so) do
+    assert :proceed = ReceiptMemory.claim_actuation(Actuation.identity(cmd), cmd, so)
+  end
+
+  describe "ClearingGate refusal matrix" do
+    for {label, spec, code} <- @clearing_vectors do
+      test "clearing vector: #{label}" do
+        spec = unquote(Macro.escape(spec))
+        expected = unquote(code)
+
+        {result, cmd, so} = run_clearing(spec)
+
+        assert {:error, {:refused_clearing, ^expected, _detail}} = result
+
+        # Refusals before the claim leave the effect claimable (no actuation state).
+        assert_still_claimable(expected, cmd, so)
+      end
+    end
+
+    test "RED WITNESS: in-flight effect carries the store's typed reason" do
+      {result, _cmd, _so} = run_clearing(%{cp: :final, holder: true})
+
+      assert {:error, {:refused_clearing, :actuation_refused, :actuation_in_flight}} = result
+    end
+  end
+
+  # ---------------------------------------------------------------------
+  # Ekv broker refusal matrix (real on-disk EKV)
+  # ---------------------------------------------------------------------
+
+  defp start_ekv! do
+    name = :"c07_ekv_#{System.unique_integer([:positive])}"
+    dir = Path.join(System.tmp_dir!(), "c07_ekv_#{System.unique_integer([:positive])}")
+    on_exit(fn -> File.rm_rf!(dir) end)
+
+    start_supervised!(
+      Supervisor.child_spec({EKV, name: name, data_dir: dir, cluster_size: 1}, id: name)
+    )
+
+    [name: name]
+  end
+
+  defp issue_grant!(subject, capability, opts, extra \\ []) do
+    all =
+      opts ++ [token_id: Authority.grant_token_id(subject, capability)] ++ extra
+
+    {:ok, authority} = Ekv.issue(subject, capability, all)
+    authority
+  end
+
+  describe "Ekv broker" do
+    test "RED WITNESS: revoked grant never verifies, never stands, never renews" do
+      opts = start_ekv!()
+      subject = Identity.principal("c07-ekv-revoke")
+      authority = issue_grant!(subject, "c07:ekv", opts)
+
+      assert {:ok, ^authority} = Ekv.verify(authority, opts)
+      assert Ekv.granted?(subject, "c07:ekv", opts)
+
+      assert :ok = Ekv.revoke(authority, opts)
+
+      assert {:error, %{reason: :revoked}} = Ekv.verify(authority, opts)
+      refute Ekv.granted?(subject, "c07:ekv", opts)
+
+      assert {:error, %{reason: :grant_not_standing, status: :revoked}} =
+               Ekv.renew(subject, "c07:ekv", DateTime.add(now(), 600, :second), opts)
+    end
+
+    test "expired authority is refused" do
+      opts = start_ekv!()
+      subject = Identity.principal("c07-ekv-expired")
+      past = DateTime.add(DateTime.utc_now(), -3600, :second)
+      authority = Authority.new(subject, "c07:expired", expires_at: past)
+
+      assert {:error, %{reason: :expired}} = Ekv.verify(authority, opts)
+    end
+
+    test "token id already issued is refused and the record is unchanged" do
+      opts = start_ekv!()
+      subject = Identity.principal("c07-ekv-taken")
+      {:ok, first} = Ekv.issue(subject, "c07:read", opts)
+
+      assert {:error, %{reason: :token_id_taken}} =
+               Ekv.issue(subject, "c07:write", opts ++ [token_id: first.token_id.value])
+
+      key = Identity.external(first.token_id)
+      assert %{status: :issued, capability_id: "c07:read"} = EKV.get(opts[:name], key)
+    end
+
+    test "rebound subject or capability is a token-binding mismatch; revoked still wins" do
+      opts = start_ekv!()
+      holder = Identity.principal("c07-holder")
+      {:ok, authority} = Ekv.issue(holder, "c07:read", opts)
+
+      rebound_subject = %{authority | subject: Identity.principal("c07-deputy")}
+      rebound_cap = %{authority | capability_id: "c07:write"}
+
+      assert {:error, %{reason: :token_binding_mismatch}} = Ekv.verify(rebound_subject, opts)
+      assert {:error, %{reason: :token_binding_mismatch}} = Ekv.verify(rebound_cap, opts)
+      assert {:ok, ^authority} = Ekv.verify(authority, opts)
+
+      :ok = Ekv.revoke(authority, opts)
+      assert {:error, %{reason: :revoked}} = Ekv.verify(rebound_subject, opts)
+    end
+
+    test "rewritten issuance fields are an authority mismatch" do
+      opts = start_ekv!()
+      {:ok, authority} = Ekv.issue(Identity.principal("c07-rewrite"), "c07:read", opts)
+
+      widened = %{authority | expires_at: DateTime.add(DateTime.utc_now(), 86_400, :second)}
+      backdated = %{authority | issued_at: DateTime.add(authority.issued_at, -3600, :second)}
+
+      assert {:error, %{reason: :authority_mismatch}} = Ekv.verify(widened, opts)
+      assert {:error, %{reason: :authority_mismatch}} = Ekv.verify(backdated, opts)
+      assert {:ok, ^authority} = Ekv.verify(authority, opts)
+    end
+
+    test "renewal refusals leave the grant untouched; absent grant is not standing" do
+      opts = start_ekv!()
+      subject = Identity.principal("c07-ekv-renew")
+      current = DateTime.add(now(), 3600, :second)
+      _ = issue_grant!(subject, "c07:cap", opts, expires_at: current)
+
+      assert {:error, %{reason: :invalid_expires_at}} =
+               Ekv.renew(subject, "c07:cap", nil, opts)
+
+      assert {:error, %{reason: :renew_not_monotonic}} =
+               Ekv.renew(subject, "c07:cap", DateTime.add(current, -600, :second), opts)
+
+      assert {:ok, ^current} = Ekv.grant_expires_at(subject, "c07:cap", opts)
+
+      extended = DateTime.add(current, 1800, :second)
+      assert :ok = Ekv.renew(subject, "c07:cap", extended, opts)
+      assert {:ok, ^extended} = Ekv.grant_expires_at(subject, "c07:cap", opts)
+
+      assert {:error, %{reason: :grant_not_standing, status: :absent}} =
+               Ekv.renew(Identity.principal("c07-ekv-nobody"), "c07:cap", extended, opts)
+    end
+
+    test "lease nonce is single-use on the durable broker" do
+      opts = start_ekv!()
+      l = lease(lease_id: "c07-ekv-lease")
+
+      refute Ekv.consumed?(l, opts)
+      assert :ok = Ekv.consume(l, opts)
+      assert Ekv.consumed?(l, opts)
+      assert {:error, %{reason: :lease_replayed}} = Ekv.consume(l, opts)
+    end
+  end
+
+  describe "Grant.renew" do
+    test "broker without renew/4 is refused as unsupported" do
+      subject = Identity.principal("c07-no-renew")
+      future = DateTime.add(now(), 600, :second)
+
+      assert {:error, %{reason: :renew_unsupported, capability_id: "c07:cap"}} =
+               Grant.renew(subject, "c07:cap", broker: {Fx.NoRenewBroker, []}, expires_at: future)
+    end
+
+    test "broker with renew/4 renews a standing grant (positive control)" do
+      broker = start_broker!()
+      subject = Identity.principal("c07-grant-renew")
+      current = DateTime.add(now(), 3600, :second)
+
+      {:ok, _} =
+        InMemory.issue(subject, "c07:cap",
+          name: broker,
+          expires_at: current,
+          token_id: Authority.grant_token_id(subject, "c07:cap")
+        )
+
+      extended = DateTime.add(current, 900, :second)
+
+      assert :ok =
+               Grant.renew(subject, "c07:cap",
+                 broker: {InMemory, [name: broker]},
+                 expires_at: extended
+               )
+
+      assert {:ok, ^extended} = InMemory.grant_expires_at(subject, "c07:cap", name: broker)
+    end
+  end
+
+  # Keeps the Authority alias load-bearing: a granted authority is a real struct.
+  test "issued authority is an Authority struct bound to the broker's capability" do
+    broker = start_broker!()
+    subject = Identity.principal("c07-struct-subject")
+    assert {:ok, %Authority{capability_id: "c07:struct"}} =
+             InMemory.issue(subject, "c07:struct", name: broker)
+  end
+end

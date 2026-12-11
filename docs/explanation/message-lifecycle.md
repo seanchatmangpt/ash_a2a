@@ -112,7 +112,7 @@ outbox + store — recovery is a classification over receipts, not a guess.
   `Ekv` survives restarts (set a real `data_dir`).
 - Authority: the broker you configure decides grants; revocation takes
   effect on the next admission — except on **async** paths, where your
-  worker must re-verify (`ObanAuthority.verify_live!/3`; see
+  worker must re-verify (`AshA2A.Delivery.DurableAuthority.verify_live!/3`; see
   [the async authority how-to](../how-to/verify-authority-on-async-paths.md)).
 - `AshA2A.KillSwitch` is a class-level halt primitive started by the
   application; it is not consulted by admission (a host opt-in tool, not

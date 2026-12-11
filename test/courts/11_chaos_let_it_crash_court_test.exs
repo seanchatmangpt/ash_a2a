@@ -1,0 +1,561 @@
+# SPDX-FileCopyrightText: 2026 ash_a2a contributors <https://github.com/seanchatmangpt/ash_a2a/graphs/contributors>
+#
+# SPDX-License-Identifier: MIT
+
+defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
+  @moduledoc """
+  Court C11: let-it-crash under real concurrency.
+
+  A real supervisor owns the real ETS `TaskStore`, the real in-memory receipt
+  store and the real in-memory authority broker. Permanent worker processes
+  drive tasks through `working -> completed` and hold a broker lease while
+  they do. While a concurrent `CommandBus.run/4` workload is in flight, two
+  workers are `:kill`ed at a deterministic mid-flight point (they block on a
+  message from this test, so no timing is involved).
+
+  Asserted on final state only:
+
+    * the supervisor restarts each killed worker (monitor DOWN, then a new pid)
+      and the restarted incarnation finishes the interrupted task;
+    * concurrent writers racing on one task leave a legal, uncorrupted task;
+    * a concurrent terminal overwrite of a settled task is refused (RED
+      WITNESS), with an uncapped-generation control proving the refusal comes
+      from terminal immutability and not from the generation guard;
+    * after `stop_supervised/1` the `:ets.all/0` table set is back to its
+      baseline and the broker holds no granted lease.
+  """
+
+  use ExUnit.Case, async: false
+
+  import AshA2A.Test.MessageHelpers
+
+  alias AshA2A.{Authority, Command, CommandBus, Identity}
+  alias AshA2A.Authority.Broker.InMemory
+  alias AshA2A.Chicago.Collaborators.MockScan
+  alias AshA2A.Chicago.Mutation
+  alias AshA2A.Chicago.Ocel.Validator
+  alias AshA2A.Chicago.Release.CompositionLock
+  alias AshA2A.Courts.Fixtures.C11
+  alias AshA2A.Protocol.TaskStore.ETS, as: Store
+  alias AshA2A.Test.Fixture.{Item, ItemDomain}
+
+  @workers 6
+  @workload 24
+  @terminals [:completed, :failed, :canceled]
+  @capability "AshA2A.Test.Fixture.Item.create"
+
+  defmodule Worker do
+    @moduledoc false
+    use GenServer
+
+    alias AshA2A.Authority
+    alias AshA2A.Authority.Broker.InMemory
+    alias AshA2A.Protocol.Task, as: A2ATask
+    alias AshA2A.Protocol.Task.Status
+    alias AshA2A.Protocol.TaskStore.ETS, as: Store
+
+    def child_spec(opts) do
+      %{
+        id: {__MODULE__, opts.index},
+        start: {__MODULE__, :start_link, [opts]},
+        restart: :permanent
+      }
+    end
+
+    def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: opts.name)
+
+    @impl GenServer
+    def init(opts), do: {:ok, opts, {:continue, :drive}}
+
+    @impl GenServer
+    def handle_continue(:drive, opts) do
+      cap = "chaos.worker.#{opts.index}"
+      token = "chaos-lease-#{opts.ns}-#{opts.index}"
+      broker = [name: opts.broker]
+
+      # A restarted worker finds the dead incarnation's lease still standing.
+      case InMemory.issue(opts.principal, cap, [token_id: token] ++ broker) do
+        {:ok, _authority} -> :ok
+        {:error, %{reason: :token_id_taken}} -> :ok
+      end
+
+      outcome =
+        case Store.get(opts.store, opts.task_id) do
+          {:error, :not_found} ->
+            :ok = Store.put(opts.store, task(opts, :working, 1))
+
+            # Deterministic mid-flight point: park until the test says go.
+            send(opts.test, {:midflight, opts.index, self()})
+
+            receive do
+              :resume -> :ok
+            end
+
+            :ok = Store.put(opts.store, task(opts, :completed, 2))
+            :fresh
+
+          {:ok, %{status: %{state: :working}}} ->
+            :ok = Store.put(opts.store, task(opts, :completed, 2))
+            :recovered
+
+          {:ok, _terminal} ->
+            :already
+        end
+
+      :ok = InMemory.revoke(Authority.new(opts.principal, cap, token_id: token), broker)
+      send(opts.test, {:done, opts.index, self(), outcome})
+      {:noreply, opts}
+    end
+
+    defp task(opts, state, generation) do
+      %A2ATask{
+        id: opts.task_id,
+        context_id: opts.context_id,
+        status: Status.new(state),
+        generation: generation
+      }
+    end
+  end
+
+  setup_all do
+    # Warm every lazily created process-global table (Ash ETS data layer,
+    # receipt outbox, ...) with one full CommandBus run so the per-test ETS
+    # baseline is stable.
+    warm = :"chaos_warm_#{System.unique_integer([:positive])}"
+    start_supervised!({AshA2A.ReceiptStore.Memory, name: warm})
+    {:ok, _} = command_run("warmup-#{System.unique_integer([:positive])}", warm)
+    :ok
+  end
+
+  setup do
+    n = System.unique_integer([:positive])
+    baseline = :ets.all()
+
+    names = %{
+      ns: n,
+      store: :"chaos_tasks_#{n}",
+      receipts: :"chaos_receipts_#{n}",
+      broker: :"chaos_broker_#{n}",
+      principal: Identity.principal("chaos-#{n}")
+    }
+
+    children = [
+      {Store, name: names.store},
+      {AshA2A.ReceiptStore.Memory, name: names.receipts},
+      %{id: :chaos_broker, start: {InMemory, :start_link, [[name: names.broker]]}}
+    ]
+
+    sup =
+      start_supervised!(%{
+        id: :chaos_sup,
+        start: {Supervisor, :start_link, [children, [strategy: :one_for_one]]},
+        type: :supervisor
+      })
+
+    Map.merge(names, %{sup: sup, baseline: baseline})
+  end
+
+  defp command_run(label, receipts) do
+    principal = Identity.principal("chaos-run-#{label}")
+    authority = Authority.new(principal, @capability, token_id: "auth-#{label}")
+
+    command =
+      Command.new(@capability,
+        command_id: "cmd-#{label}",
+        agent_id: "agent-chaos",
+        principal_id: principal,
+        authority: authority,
+        input: %{label: label}
+      )
+
+    CommandBus.run(command, data_message(%{"label" => label}), Item,
+      store_opts: [name: receipts]
+    )
+  end
+
+  defp items_with_prefix(prefix) do
+    {:ok, items} = Ash.read(Item, domain: ItemDomain)
+    Enum.count(items, &String.starts_with?(&1.label || "", prefix))
+  end
+
+  defp task(id, state, generation) do
+    %AshA2A.Protocol.Task{
+      id: id,
+      context_id: "chaos-ctx",
+      status: AshA2A.Protocol.Task.Status.new(state),
+      generation: generation
+    }
+  end
+
+  defp worker_opts(ctx, index) do
+    %{
+      index: index,
+      name: :"chaos_w#{ctx.ns}_#{index}",
+      ns: ctx.ns,
+      store: ctx.store,
+      broker: ctx.broker,
+      principal: ctx.principal,
+      task_id: "chaos-task-#{index}",
+      context_id: "ctx-#{ctx.ns}",
+      test: self()
+    }
+  end
+
+  defp assert_ets_baseline(ctx) do
+    assert :ok = stop_supervised(:chaos_sup)
+    leaked = :ets.all() -- ctx.baseline
+    assert leaked == []
+    assert length(:ets.all()) == length(ctx.baseline)
+  end
+
+  test "killed workers are restarted, interrupted tasks finish, no ETS table or lease leaks",
+       ctx do
+    prefix = "chaos-item-#{ctx.ns}-"
+
+    workload =
+      Task.async(fn ->
+        1..@workload
+        |> Task.async_stream(&command_run("#{prefix}#{&1}", ctx.receipts),
+          max_concurrency: @workload,
+          timeout: 30_000
+        )
+        |> Enum.map(fn {:ok, result} -> result end)
+      end)
+
+    opts = Enum.map(0..(@workers - 1), &worker_opts(ctx, &1))
+
+    for o <- opts do
+      assert {:ok, _pid} = Supervisor.start_child(ctx.sup, Worker.child_spec(o))
+    end
+
+    midflight =
+      for _ <- 1..@workers, into: %{} do
+        assert_receive {:midflight, index, pid}, 5_000
+        {index, pid}
+      end
+
+    # Every worker holds a standing lease while parked mid-flight.
+    assert {:ok, held} = InMemory.list_grants(ctx.principal, name: ctx.broker)
+    assert length(held) == @workers
+
+    for index <- [0, 1] do
+      pid = Map.fetch!(midflight, index)
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, :killed}, 5_000
+
+      assert_receive {:done, ^index, new_pid, :recovered}, 5_000
+      refute new_pid == pid
+      assert Process.alive?(new_pid)
+      assert Process.whereis(:"chaos_w#{ctx.ns}_#{index}") == new_pid
+    end
+
+    for {index, pid} <- midflight, index not in [0, 1] do
+      send(pid, :resume)
+      assert_receive {:done, ^index, ^pid, :fresh}, 5_000
+    end
+
+    results = Task.await(workload, 30_000)
+    assert length(results) == @workload
+    assert Enum.all?(results, &match?({:ok, %{status: :completed}}, &1))
+    assert items_with_prefix(prefix) == @workload
+
+    for index <- 0..(@workers - 1) do
+      assert {:ok, stored} = Store.get(ctx.store, "chaos-task-#{index}")
+      assert %AshA2A.Protocol.Task{id: id} = stored
+      assert id == "chaos-task-#{index}"
+      assert stored.status.state == :completed
+      assert stored.generation == 2
+    end
+
+    # Killed workers' leases were released by their restarted incarnations.
+    assert {:ok, []} = InMemory.list_grants(ctx.principal, name: ctx.broker)
+
+    assert_ets_baseline(ctx)
+
+    # The broker is gone with the supervisor: nothing remains granted.
+    assert :error = InMemory.list_grants(ctx.principal, name: ctx.broker)
+
+    refute InMemory.granted?(ctx.principal, "chaos.worker.0", name: ctx.broker)
+  end
+
+  test "concurrent writers never corrupt a task; concurrent terminal overwrite is refused (RED WITNESS)",
+       ctx do
+    id = "chaos-shared"
+    assert :ok = Store.put(ctx.store, task(id, :working, 1))
+
+    race =
+      1..30
+      |> Task.async_stream(
+        fn i ->
+          state = Enum.at(@terminals, rem(i, 3))
+          Store.put_checked(ctx.store, task(id, state, 2))
+        end,
+        max_concurrency: 30,
+        timeout: 15_000
+      )
+      |> Enum.map(fn {:ok, r} -> r end)
+
+    assert Enum.all?(race, &(&1 in [{:ok, :written}, {:ok, :stale}, {:error, :terminal_immutable}]))
+
+    assert {:ok, settled} = Store.get(ctx.store, id)
+    assert %AshA2A.Protocol.Task{id: ^id, generation: 2} = settled
+    assert settled.status.state in @terminals
+
+    # Control: the generation guard alone does not refuse a legal forward move.
+    ctrl = "chaos-control"
+    assert {:ok, :written} = Store.put_checked(ctx.store, task(ctrl, :working, 1))
+    assert {:ok, :written} = Store.put_checked(ctx.store, task(ctrl, :completed, 2))
+
+    # RED WITNESS: illegal terminal overwrites, with a strictly newer
+    # generation so only terminal immutability can be the refusing law.
+    illegal_ctrl =
+      for s <- [:failed, :working], do: Store.put_checked(ctx.store, task(ctrl, s, 99))
+
+    assert illegal_ctrl == [{:error, :terminal_immutable}, {:error, :terminal_immutable}]
+
+    kept = settled.status.state
+    illegal_states = [:working | @terminals] -- [kept]
+
+    refused =
+      1..20
+      |> Task.async_stream(
+        fn i ->
+          Store.put_checked(ctx.store, task(id, Enum.at(illegal_states, rem(i, 3)), 99))
+        end,
+        max_concurrency: 20,
+        timeout: 15_000
+      )
+      |> Enum.map(fn {:ok, r} -> r end)
+
+    assert Enum.all?(refused, &(&1 == {:error, :terminal_immutable}))
+
+    assert {:ok, after_attack} = Store.get(ctx.store, id)
+    assert after_attack.status.state == kept
+    assert after_attack.generation == 2
+
+    assert {:ok, ^after_attack} = Store.get(ctx.store, id)
+    assert_ets_baseline(ctx)
+  end
+
+  # --- harvested Chicago verification-library vectors ---------------------------------
+
+  describe "Mutation.prepare/1 refusals leave the subject pristine" do
+    defp base_mutation do
+      %Mutation{
+        id: "c11_probe",
+        module: Authority,
+        function: :expired?,
+        arity: 1,
+        operator: {:replace_body, "false."}
+      }
+    end
+
+    test "every refusal is typed, classified, and nothing is loaded (RED WITNESS control)" do
+      base = base_mutation()
+
+      vectors = [
+        {:mutation_target_protected, %{base | module: AshA2A.Chicago.Runner, function: :run}},
+        {:mutation_target_protected, %{base | module: Mutation, function: :prepare}},
+        {:mutation_target_protected,
+         %{base | module: AshA2A.Chicago.Ocel.Validator, function: :identity, arity: 0}},
+        {:mutation_target_foreign, %{base | module: Enum, function: :count}},
+        {:mutation_target_not_compiled,
+         %{base | module: AshA2A.Courts.Fixtures.C11.NotCompiledAnywhere}},
+        {:mutation_function_not_found, %{base | function: :no_such_function}},
+        {:mutation_clause_not_matched, %{base | clauses: {:clause, 99}}},
+        {:mutation_body_invalid, %{base | operator: {:replace_body, "false"}}},
+        {:mutation_compile_failed, %{base | operator: {:replace_body, "UnboundVariable."}}}
+      ]
+
+      codes = Mutation.__sa2a_refusal_codes__()
+
+      for {code, mutation} <- vectors do
+        assert {:error, %{code: ^code, detail: detail}} = Mutation.prepare(mutation)
+        assert is_binary(detail) and detail != ""
+        assert Map.has_key?(codes, code)
+      end
+
+      # Control: the same base mutation is admissible, so only the vector's own
+      # defect can be the refusing law.
+      assert {:ok, %{clauses_mutated: n, mutation_id: "c11_probe"}} = Mutation.prepare(base)
+      assert n >= 1
+
+      # prepare/1 never loads: the on-disk BEAM is still the running code.
+      assert Mutation.pristine?(Authority)
+      expired = Authority.new(Identity.principal("c11-mut"), "cap",
+          expires_at: DateTime.add(DateTime.utc_now(), -60, :second))
+      assert Authority.expired?(expired)
+    end
+
+    test "protected?/1 covers the verdict machinery by name and by prefix" do
+      assert Mutation.protected?(AshA2A.Chicago.Runner)
+      assert Mutation.protected?(Mutation)
+      assert Mutation.protected?(AshA2A.Chicago.Ocel.Validator)
+      refute Mutation.protected?(Authority)
+    end
+  end
+
+  describe "Ocel.Validator.validate_file/1 and supports?/2" do
+    @describetag :tmp_dir
+
+    test "the baseline document is valid and every defect is refused with its coded path",
+         %{tmp_dir: dir} do
+      base = write!(dir, "base.json", JSON.encode!(C11.ocel_base_doc()))
+      assert {:ok, %{"error_count" => 0, "valid" => true}} = Validator.validate_file(base)
+
+      known = Validator.error_codes()
+
+      for {{code, path, corrupted}, i} <- Enum.with_index(C11.ocel_defects()) do
+        file = write!(dir, "case-#{i}.json", JSON.encode!(corrupted))
+        assert {:error, report} = Validator.validate_file(file), "case #{i} (#{code}) validated"
+        assert report["valid"] == false
+        assert code in known
+
+        assert Enum.any?(report["errors"], &(&1["code"] == code and &1["path"] == path)),
+               "case #{i}: expected #{code}@#{path}, got #{inspect(report["errors"])}"
+
+        codes = report["errors"] |> Enum.map(& &1["code"]) |> Enum.uniq()
+        allowed = [code | Map.get(C11.ocel_cascades(), code, [])]
+        assert codes -- allowed == [], "case #{i}: #{inspect(codes)}"
+      end
+    end
+
+    test "non-JSON, non-object and absent artifacts are refused", %{tmp_dir: dir} do
+      assert {:error, %{"errors" => [%{"code" => "non_json"}], "artifact_sha256" => sha}} =
+               Validator.validate_file(write!(dir, "trunc.json", ~s({"objectTypes": [)))
+
+      assert is_binary(sha)
+
+      assert {:error, %{"errors" => [%{"code" => "not_an_object"}]}} =
+               Validator.validate_file(write!(dir, "array.json", "[]"))
+
+      assert {:error,
+              %{"errors" => [%{"code" => "unreadable_artifact"}], "artifact_sha256" => nil}} =
+               Validator.validate_file(Path.join(dir, "absent.json"))
+    end
+
+    test "supported, incomplete and invalid evidence are distinct outcomes", %{tmp_dir: dir} do
+      path = write!(dir, "base.json", JSON.encode!(C11.ocel_base_doc()))
+
+      assert {:ok, %{"supported" => true, "missing" => [], "outcome" => "supported"}} =
+               Validator.supports?(path, ["place", {"ship", %{"carrier" => "dhl"}}])
+
+      assert {:error, %{"outcome" => "incomplete", "missing" => missing}} =
+               Validator.supports?(path, ["place", {"ship", %{"carrier" => "ups"}}, "refund"])
+
+      assert Enum.map(missing, & &1["activity"]) == ["ship", "refund"]
+
+      bad = write!(dir, "bad.json", "not json")
+
+      assert {:error, %{"outcome" => "invalid", "supported" => false, "missing" => [_]}} =
+               Validator.supports?(bad, ["place"])
+    end
+  end
+
+  describe "MockScan AST law" do
+    @describetag :tmp_dir
+
+    test "each source shape yields exactly its call sites; prose is not a violation" do
+      for {label, source, expected} <- C11.mock_sources() do
+        assert {:ok, found} = MockScan.scan_source(source, "probe.ex")
+        assert Enum.map(found, & &1.call) == expected, label
+        assert Enum.all?(found, &(&1.file == "probe.ex" and &1.line >= 1)), label
+      end
+    end
+
+    test "unparseable source fails closed with its file", _ctx do
+      assert {:error, %{file: "broken.ex", line: line, detail: detail}} =
+               MockScan.scan_source(C11.unparseable_source(), "broken.ex")
+
+      assert is_integer(line) and is_binary(detail)
+    end
+
+    test "scan/1 over a real tree: violations, unparseable, missing dirs and a clean control",
+         %{tmp_dir: dir} do
+      {_, violating, _} = Enum.find(C11.mock_sources(), fn {l, _, _} -> l == "use directive" end)
+      File.mkdir_p!(Path.join(dir, "lib"))
+      File.write!(Path.join(dir, "lib/clean.ex"), "defmodule Clean do\n  def f, do: 1\nend\n")
+
+      clean = MockScan.scan(root: dir, dirs: ["lib", "nope"])
+      assert clean.outcome == :clean
+      assert clean.files == 1
+      assert clean.missing_dirs == ["nope"]
+      assert clean.violations == []
+
+      File.write!(Path.join(dir, "lib/dirty.ex"), violating)
+      File.write!(Path.join(dir, "lib/broken.ex"), C11.unparseable_source())
+
+      dirty = MockScan.scan(root: dir, dirs: ["lib"])
+      assert dirty.outcome == :violations
+      assert dirty.files == 3
+      assert [%{file: "lib/dirty.ex", call: "use " <> "Mo" <> "x"}] = dirty.violations
+      assert [%{file: "lib/broken.ex"}] = dirty.unparseable
+    end
+  end
+
+  describe "CompositionLock record-never-invent" do
+    @describetag :tmp_dir
+
+    test "build!/1 pins what the real files say and nothing else", %{tmp_dir: dir} do
+      File.mkdir_p!(Path.join(dir, "native/hddl_cli"))
+      File.write!(Path.join(dir, "mix.lock"), C11.mix_lock_bytes())
+      File.write!(Path.join(dir, "native/hddl_cli/Cargo.toml"), C11.cargo_bytes())
+
+      lock = CompositionLock.build!(repo: dir, tracked: ["ash", "rdf"])
+
+      assert lock.tracked_dependencies == %{
+               "ash" => %{"version" => "3.4.0", "checksum" => "inner-checksum"},
+               "rdf" => %{"version" => nil, "checksum" => nil}
+             }
+
+      assert lock.native_pins == %{
+               "ferroplan" => C11.rev_a(),
+               "ferroplan-hddl" => C11.rev_b()
+             }
+
+      independent =
+        :crypto.hash(:sha256, C11.mix_lock_bytes()) |> Base.encode16(case: :lower)
+
+      assert lock.mix_lock_sha256 == independent
+      assert lock.scope_disclosure == CompositionLock.scope_disclosure()
+
+      map = CompositionLock.to_map(lock)
+      assert map["schema"] == CompositionLock.schema()
+      assert map["mix_lock_sha256"] == independent
+    end
+
+    test "absent inputs yield nil pins and a nil digest, never a raise (RED WITNESS)",
+         %{tmp_dir: dir} do
+      lock = CompositionLock.build!(repo: dir)
+
+      assert Map.keys(lock.tracked_dependencies) |> Enum.sort() ==
+               Enum.sort(CompositionLock.tracked())
+
+      assert Enum.all?(
+               lock.tracked_dependencies,
+               fn {_, pin} -> pin == %{"version" => nil, "checksum" => nil} end
+             )
+
+      assert lock.native_pins == %{"ferroplan" => nil, "ferroplan-hddl" => nil}
+      assert lock.mix_lock_sha256 == nil
+    end
+
+    test "a changed mix.lock changes the digest", %{tmp_dir: dir} do
+      File.write!(Path.join(dir, "mix.lock"), C11.mix_lock_bytes())
+      first = CompositionLock.build!(repo: dir).mix_lock_sha256
+
+      File.write!(Path.join(dir, "mix.lock"), C11.mix_lock_bytes() <> "\n")
+      second = CompositionLock.build!(repo: dir).mix_lock_sha256
+
+      assert is_binary(first) and is_binary(second)
+      refute first == second
+    end
+  end
+
+  defp write!(dir, name, bytes) do
+    path = Path.join(dir, name)
+    File.write!(path, bytes)
+    path
+  end
+end

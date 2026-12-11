@@ -8,7 +8,7 @@ Status legend:
   `CommandBus`, or the semantic-request DSL/metadata gate) — not a parallel/bypassable
   route, a conditional branch of the one real path.
 - **REAL_INTEGRATED (provider, opt-in)** — real adapter module, its target dependency
-  (Oban, `Group`, Phoenix Presence, `DurableServer`, FLAME, `AshStateMachine`) is a real,
+  (`Group`, Phoenix Presence, `DurableServer`, FLAME, `AshStateMachine`) is a real,
   resolvable dependency of this project, and a real Chicago-style qualification test
   exercises it against a genuinely running collaborator. Still opt-in: a resource that
   never uses the adapter never pays for or depends on the provider being present.
@@ -260,8 +260,6 @@ dependency of this project with a real qualification test exercising it -- see
 | Module | Description | Status |
 | --- | --- | --- |
 | [`AshA2A.Delivery`](https://hexdocs.pm/ash_a2a/AshA2A.Delivery.html) | Provider-neutral struct observing that a command was handed to an async delivery substrate. | PARTIAL (not default path) |
-| [`AshA2A.Delivery.Oban`](https://hexdocs.pm/ash_a2a/AshA2A.Delivery.Oban.html) | Real Oban delivery adapter; a real `Oban.Worker` reconstructs the admitted `Command` and re-admits through `CommandBus`. | REAL_INTEGRATED (provider, opt-in) |
-| [`AshA2A.Delivery.ObanAuthority`](https://hexdocs.pm/ash_a2a/AshA2A.Delivery.ObanAuthority.html) | Oban `perform/1` delivery authority: re-verifies LIVE broker standing at delivery time (not enqueue time), so a revoked grant refuses the async execution. | REAL_INTEGRATED (provider, opt-in) |
 | [`AshA2A.Topology.Group`](https://hexdocs.pm/ash_a2a/AshA2A.Topology.Group.html) | Real adapter for the `Group` process/topology registry, including real cross-node purge-on-death; mutations return `RuntimeReceipt`. | REAL_INTEGRATED (provider, opt-in) |
 | [`AshA2A.Topology.Presence`](https://hexdocs.pm/ash_a2a/AshA2A.Topology.Presence.html) | Real adapter for a host application's `Phoenix.Presence` module; mutations return `RuntimeReceipt`. | REAL_INTEGRATED (provider, opt-in) |
 | [`AshA2A.Durability.DurableServer`](https://hexdocs.pm/ash_a2a/AshA2A.Durability.DurableServer.html) | Real adapter for Phoenix `DurableServer` task runtimes, keyed by A2A TaskID; real single-node kill+restart proven; cross-node rehome test (2-node EKV + `:peer`, `lane_l06_durable_server_crossnode_rehome_test.exs`) passes (`mix test test/ash_a2a/lane_l06_durable_server_crossnode_rehome_test.exs --include serial --include serial_solo`, 1 passed, 2026-11-16, Elixir 1.20.4 / OTP 29.1.1); post-crash cross-node orphan-claim and landing-node placement remain unexercised. | PARTIAL (provider, opt-in; post-crash orphan claim untested) |

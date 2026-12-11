@@ -30,6 +30,7 @@ defmodule AshA2A.Hilt.WorkOrder do
     stale_subject_identity: :refused_identity,
     stale_work_order_identity: :refused_identity,
     stale_graph_identity: :refused_identity,
+    graph_digest_missing: :refused_identity,
     stale_capability_identity: :refused_capability,
     authority_ceiling_exceeded: :refused_authority
   }
@@ -286,17 +287,19 @@ defmodule AshA2A.Hilt.WorkOrder do
   # the semantic subject's graph_digest as checkpoint evidence; at admission the
   # carried digest is pinned against the executing command's own subject, so a
   # re-pointed or substituted graph cannot ride a still-valid work-order
-  # identity into DO. Precedent: Planning.Preflight.work_order_bound/2 -- both
-  # present and disagreeing -> refuse; either absent -> skip. Evidence, never
-  # authority: this names the graph, it never grants it.
+  # identity into DO. Fail-closed: either side absent -> refuse
+  # :graph_digest_missing; both present and disagreeing -> refuse
+  # :stale_graph_identity. Evidence, never authority: this names the graph, it
+  # never grants it.
   @doc """
-  Pure graph-digest checkpoint: `:ok` when either side is `nil` or both are
-  equal, `{:error, :stale_graph_identity}` when both are present and differ.
+  Pure graph-digest checkpoint: `:ok` only when both digests are present and
+  equal. `{:error, :graph_digest_missing}` when either side is `nil`;
+  `{:error, :stale_graph_identity}` when both are present and differ.
   """
   @spec checkpoint_graph_digest(String.t() | nil, String.t() | nil) ::
-          :ok | {:error, :stale_graph_identity}
-  def checkpoint_graph_digest(nil, _subject_digest), do: :ok
-  def checkpoint_graph_digest(_order_digest, nil), do: :ok
+          :ok | {:error, :graph_digest_missing | :stale_graph_identity}
+  def checkpoint_graph_digest(nil, _subject_digest), do: {:error, :graph_digest_missing}
+  def checkpoint_graph_digest(_order_digest, nil), do: {:error, :graph_digest_missing}
   def checkpoint_graph_digest(order_digest, order_digest), do: :ok
 
   def checkpoint_graph_digest(_order_digest, _subject_digest),

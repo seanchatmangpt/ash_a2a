@@ -1,0 +1,454 @@
+# SPDX-FileCopyrightText: 2026 ash_a2a contributors <https://github.com/seanchatmangpt/ash_a2a/graphs/contributors>
+#
+# SPDX-License-Identifier: MIT
+
+defmodule AshA2A.Courts.SemanticCourt13Test do
+  @moduledoc """
+  Lane-13 court for `AshA2A.Semantic`: table-driven refusal vectors harvested
+  from the retired black-box suites (bounds, IRI public-first, LLM boundary,
+  UNKNOWN routing, allocator, admission hash). Real modules only; every
+  vector asserts the concrete refusal token and that the input value is
+  unchanged afterwards.
+
+  Refusal tokens covered: bounds_ceiling_missing, bounds_ceiling_invalid,
+  bounds_fan_out_exceeded, bounds_depth_exceeded, bounds_depth_exhausted,
+  bounds_parallelism_exceeded, bounds_capability_not_delegated,
+  bounds_resource_unknown, bounds_resource_exhausted,
+  bounds_resource_amount_invalid, bounds_delegation_not_narrowing,
+  bounds_authority_not_delegable, bounds_authority_ceiling_violated,
+  iri_empty, iri_not_a_string, iri_invalid_characters, iri_not_absolute,
+  iri_invalid_scheme, public_index_required, private_term_incomplete,
+  private_term_scope_invalid, private_term_namespace_mismatch,
+  private_term_version_unpinned, private_mint_search_unrecorded,
+  private_term_mapping_invalid, private_term_receipt_missing,
+  llm_effect_refused, unknown_llm_effect, llm_standing_claim_refused,
+  llm_output_not_a_map, llm_output_not_a_string, unknown_not_executable,
+  no_resolver, invalid_resolver, allocation_exhausted, resolver_failed,
+  resolver_refused, authority_not_allocatable, budget_exhausted,
+  invalid_allocation_amount, self_grant_refused,
+  model_issued_budget_refused.
+
+  Skipped (not constructible without heavier fixtures, left to their own
+  courts): REFUSED_MANIFEST_* / REFUSED_META_RIGOR / REFUSED_ROOT_CUSTODY
+  (need a signed root manifest corpus), brce_grant_* (authority brokers),
+  hook_* (HookReactor engine fixtures), graphlaw_host_* (wasm host fault
+  injection), policy_* and receipt_binding_* (peer key material), shex_* /
+  shacl_* (ShEx/SHACL document corpora), construct_* / selection_* (plan
+  manufacturers).
+
+  The admission-hash vectors need the real GraphLaw wasm engine. If it is
+  absent they FAIL loudly; they are never skipped.
+  """
+
+  use ExUnit.Case, async: false
+
+  alias AshA2A.Courts.Fixtures.C13
+  alias AshA2A.Semantic.AdmissionHash
+  alias AshA2A.Semantic.Allocator
+  alias AshA2A.Semantic.Bounds
+  alias AshA2A.Semantic.Iri
+  alias AshA2A.Semantic.LlmBoundary
+  alias AshA2A.Semantic.Unknown
+
+  # -- Bounds ------------------------------------------------------------
+
+  describe "Bounds refusals" do
+    for {name, opts, token} <- C13.bounds_new_vectors() do
+      test "new/1 refuses #{name} with #{token}" do
+        assert {:error, %{code: unquote(token)}} = Bounds.new(unquote(Macro.escape(opts)))
+      end
+    end
+
+    for {name, fun, requested, token} <- C13.bounds_admit_vectors() do
+      test "#{fun} refuses #{name} with #{token}" do
+        {:ok, parent} = Bounds.new(C13.parent_opts())
+        before = parent
+
+        assert {:error, %{code: unquote(token)}} =
+                 apply(Bounds, unquote(fun), [parent, unquote(Macro.escape(requested))])
+
+        assert parent == before
+      end
+    end
+
+    test "admit_capability refuses an undelegated capability and accepts a delegated one" do
+      {:ok, parent} = Bounds.new(C13.parent_opts())
+      assert :ok = Bounds.admit_capability(parent, "court.read")
+
+      assert {:error, %{code: :bounds_capability_not_delegated}} =
+               Bounds.admit_capability(parent, "court.write")
+    end
+
+    for {name, key, amount, token} <- C13.bounds_consume_vectors() do
+      test "consume/3 refuses #{name} with #{token} and leaves resources intact" do
+        {:ok, parent} = Bounds.new(C13.parent_opts())
+
+        assert {:error, %{code: unquote(token)}} =
+                 Bounds.consume(parent, unquote(key), unquote(amount))
+
+        assert parent.resources == %{tokens: 10}
+      end
+    end
+
+    for {name, request, token} <- C13.bounds_delegate_vectors() do
+      test "delegate/2 refuses #{name} with #{token}" do
+        {:ok, parent} = Bounds.new(C13.parent_opts())
+        before = parent
+
+        assert {:error, %{code: unquote(token)}} =
+                 Bounds.delegate(parent, unquote(Macro.escape(request)))
+
+        assert parent == before
+      end
+    end
+
+    test "delegate/2 from depth 0 is refused with bounds_depth_exhausted" do
+      {:ok, leaf} = Bounds.new(fan_out: 1, depth: 0, parallelism: 1)
+      assert {:error, %{code: :bounds_depth_exhausted}} = Bounds.delegate(leaf, [])
+    end
+
+    test "fence/1 refuses an envelope carrying authority" do
+      {:ok, parent} = Bounds.new(C13.parent_opts())
+      assert :ok = Bounds.fence(parent)
+
+      assert {:error, %{code: :bounds_authority_ceiling_violated}} =
+               Bounds.fence(%{parent | authority: :admin})
+
+      assert {:error, %{code: :bounds_authority_ceiling_violated}} =
+               Bounds.delegate(%{parent | authority: :admin}, [])
+    end
+
+    test "RED WITNESS: a narrowing delegation is admitted and debits the parent, the same request plus authority flips to refusal" do
+      {:ok, parent} = Bounds.new(C13.parent_opts())
+      request = [fan_out: 1, resources: %{tokens: 4}, capabilities: ["court.read"]]
+
+      assert {:ok, %{child: child, parent: debited}} = Bounds.delegate(parent, request)
+      assert child.authority == :none
+      assert child.depth == 0
+      assert child.resources == %{tokens: 4}
+      assert debited.resources == %{tokens: 6}
+      assert parent.resources == %{tokens: 10}
+
+      assert {:error, %{code: :bounds_authority_not_delegable}} =
+               Bounds.delegate(parent, [{:authority, :none} | request])
+
+      # The child may not delegate again: depth is spent.
+      assert {:error, %{code: :bounds_depth_exhausted}} = Bounds.delegate(child, [])
+    end
+  end
+
+  # -- IRI ---------------------------------------------------------------
+
+  describe "Iri public-first refusals" do
+    for {name, value, token} <- C13.iri_validate_vectors() do
+      test "validate/1 refuses #{name} with #{token}" do
+        assert {:error, %{code: unquote(token)}} = Iri.validate(unquote(Macro.escape(value)))
+        refute Iri.valid?(unquote(Macro.escape(value)))
+      end
+    end
+
+    test "validate/1 accepts an absolute IRI unchanged" do
+      assert {:ok, "http://example.org/a#b"} = Iri.validate("http://example.org/a#b")
+      assert Iri.valid?("urn:ash-a2a:court13:x")
+    end
+
+    test "resolve/2 without an admitted index is refused, never skipped to minting" do
+      assert {:error, %{code: :public_index_required}} = Iri.resolve("Anything")
+
+      assert {:error, %{code: :public_index_required}} =
+               Iri.resolve("Anything", private_term: C13.valid_private_term())
+    end
+
+    test "mint_private/1 refuses a map missing every required field, naming the fields" do
+      assert {:error, %{code: :private_term_incomplete, detail: detail}} = Iri.mint_private(%{})
+      assert detail =~ ":provenance"
+      assert detail =~ ":admission_receipt"
+      assert {:error, %{code: :private_term_incomplete}} = Iri.mint_private(:not_a_term)
+    end
+
+    for {name, overrides, token} <- C13.mint_vectors() do
+      test "mint_private/1 refuses #{name} with #{token}" do
+        attrs = Map.merge(C13.valid_private_term(), unquote(Macro.escape(overrides)))
+        assert {:error, %{code: unquote(token), receipt: receipt}} = Iri.mint_private(attrs)
+        assert is_binary(receipt)
+      end
+    end
+
+    test "RED WITNESS: the valid private term mints, and each single-field defect flips it to refusal" do
+      valid = C13.valid_private_term()
+      assert {:ok, term} = Iri.mint_private(valid)
+      assert term.iri == valid.iri
+
+      flipped =
+        for {_name, overrides, token} <- C13.mint_vectors() do
+          {Iri.mint_private(Map.merge(valid, overrides)), token}
+        end
+
+      assert length(flipped) == length(C13.mint_vectors())
+
+      for {result, token} <- flipped do
+        assert {:error, %{code: ^token}} = result
+      end
+    end
+
+    test "classify/2 never labels an unindexed term public" do
+      assert Iri.classify("http://www.w3.org/2004/02/skos/core#totallyInventedTerm") == :unknown
+      assert Iri.classify("urn:ash-a2a:court13:x") == :private
+      refute Iri.admitted_namespace_but_unknown_term?("http://example.org/x", nil)
+    end
+  end
+
+  # -- LLM boundary ------------------------------------------------------
+
+  describe "LlmBoundary refusals" do
+    test "attempt/2 refuses every one of the seven prohibited effects" do
+      assert length(LlmBoundary.prohibited_effects()) == 7
+
+      for effect <- LlmBoundary.prohibited_effects() do
+        assert {:error, %{code: :llm_effect_refused, effect: ^effect}} =
+                 LlmBoundary.attempt(effect, %{"x" => 1})
+      end
+    end
+
+    test "attempt/2 fails closed on an unrecognized effect" do
+      assert {:error, %{code: :unknown_llm_effect, effect: :bogus_effect}} =
+               LlmBoundary.attempt(:bogus_effect)
+    end
+
+    for {name, payload, effect} <- C13.llm_claim_vectors() do
+      test "candidate/3 refuses a #{name} claim as #{effect}" do
+        unknown = Unknown.declare("court13.claims", %{"s" => 1})
+
+        assert {:error, %{code: :llm_standing_claim_refused, effect: unquote(effect)}} =
+                 LlmBoundary.candidate(unknown, :llm, unquote(Macro.escape(payload)))
+      end
+    end
+
+    for {name, text, effect} <- C13.perimeter_claim_vectors() do
+      test "parse_perimeter/3 refuses #{name} as #{effect}" do
+        unknown = Unknown.declare("court13.perimeter", %{"s" => 1})
+
+        assert {:error, %{code: :llm_standing_claim_refused, effect: unquote(effect)}} =
+                 LlmBoundary.parse_perimeter(unknown, :llm, unquote(text))
+      end
+    end
+
+    test "candidate/3 refuses non-map output and parse_perimeter/3 refuses non-string output" do
+      unknown = Unknown.declare("court13.shapes", :subject)
+      assert {:error, %{code: :llm_output_not_a_map}} = LlmBoundary.candidate(unknown, :llm, "text")
+
+      assert {:error, %{code: :llm_output_not_a_string}} =
+               LlmBoundary.parse_perimeter(unknown, :llm, 123)
+    end
+
+    test "RED WITNESS: benign output becomes a candidate with standing :candidate and authority :none" do
+      unknown = Unknown.declare("court13.benign", :subject)
+      payload = %{"authorities" => [], "note" => "plural key is not a claim"}
+
+      assert {:ok, resolution} = LlmBoundary.candidate(unknown, :llm, payload)
+      assert resolution.standing == :candidate
+      assert resolution.authority == :none
+      assert :ok = LlmBoundary.fence(resolution)
+
+      assert {:error, %{code: :llm_authority_ceiling_violated}} =
+               LlmBoundary.fence(%{resolution | standing: :admitted})
+
+      assert {:ok, plain} = LlmBoundary.parse_perimeter(unknown, :llm, "just prose")
+      assert plain.payload == %{"text" => "just prose"}
+      assert plain.authority == :none
+    end
+  end
+
+  # -- UNKNOWN + Allocator ----------------------------------------------
+
+  describe "Unknown routing refusals" do
+    for reason <- [:no_admitted_machinery, :allocation_exhausted, :resolver_failed] do
+      test "admit_for_do/1 refuses an UNKNOWN with reason #{reason}" do
+        unknown = Unknown.declare("court13.do", :subject, unquote(reason))
+
+        assert {:error, %{code: :unknown_not_executable, reason: unquote(reason)}} =
+                 Unknown.admit_for_do(unknown)
+
+        assert unknown.standing == :unknown
+        assert unknown.authority == :none
+      end
+    end
+
+    test "route/3 with no resolver stays UNKNOWN with no_resolver" do
+      assert {:unknown, %Unknown{standing: :unknown}, %{code: :no_resolver}} =
+               Unknown.route("court13.route", :subject)
+    end
+
+    test "route/3 with a malformed resolver is invalid_resolver / resolver_refused" do
+      assert {:unknown, %Unknown{reason: :resolver_refused}, %{code: :invalid_resolver}} =
+               Unknown.route("court13.route", :subject, resolver: {:bogus, fn _ -> {:ok, %{}} end})
+    end
+
+    test "route/3 with a resolver but no budget never calls the resolver" do
+      me = self()
+
+      resolver = fn _unknown ->
+        send(me, :resolver_ran)
+        {:ok, %{"a" => 1}}
+      end
+
+      assert {:unknown, %Unknown{reason: :allocation_exhausted}, %{code: :allocation_exhausted}} =
+               Unknown.route("court13.route", :subject, resolver: {:llm, resolver})
+
+      refute_received :resolver_ran
+    end
+
+    test "route/3 with an exhausted budget stays UNKNOWN with budget_exhausted" do
+      budget = Allocator.new!(%{inference_calls: 0}, issued_by: {:host, :court13})
+
+      assert {:unknown, %Unknown{reason: :allocation_exhausted}, %{code: :budget_exhausted}} =
+               Unknown.route("court13.route", :subject,
+                 budget: budget,
+                 resolver: {:llm, fn _ -> {:ok, %{"a" => 1}} end}
+               )
+    end
+
+    test "route/3 maps a failing resolver to resolver_failed" do
+      budget = Allocator.new!(%{inference_calls: 1}, issued_by: {:host, :court13})
+
+      assert {:unknown, %Unknown{reason: :resolver_failed}, %{code: :resolver_failed, reason: :boom}} =
+               Unknown.route("court13.route", :subject,
+                 budget: budget,
+                 resolver: {:llm, fn _ -> {:error, :boom} end}
+               )
+    end
+
+    test "route/3 refuses a resolver that claims standing" do
+      budget = Allocator.new!(%{inference_calls: 1}, issued_by: {:host, :court13})
+
+      assert {:unknown, %Unknown{reason: :resolver_refused},
+              %{code: :llm_standing_claim_refused, effect: :admit_fact}} =
+               Unknown.route("court13.route", :subject,
+                 budget: budget,
+                 resolver: {:llm, fn _ -> {:ok, %{"standing" => "admitted"}} end}
+               )
+    end
+
+    test "RED WITNESS: a budgeted resolver yields a candidate and spends the budget; a second call is refused" do
+      budget = Allocator.new!(%{inference_calls: 1}, issued_by: {:host, :court13})
+      resolver = {:llm, fn _ -> {:ok, %{"answer" => "x"}} end}
+
+      assert {:ok, :resolved, resolution, spent} =
+               Unknown.route("court13.route", :subject, budget: budget, resolver: resolver)
+
+      assert resolution.standing == :candidate
+      assert resolution.authority == :none
+      assert spent.consumed.inference_calls == 1
+      assert budget.consumed.inference_calls == 0
+
+      assert {:unknown, %Unknown{reason: :allocation_exhausted}, %{code: :budget_exhausted}} =
+               Unknown.route("court13.route", :subject, budget: spent, resolver: resolver)
+    end
+  end
+
+  describe "Allocator refusals" do
+    for {name, dimension, amount, token} <- C13.allocate_vectors() do
+      test "allocate/3 refuses #{name} with #{token}" do
+        budget = Allocator.new!(%{inference_calls: 1}, issued_by: {:host, :court13})
+        before = budget
+
+        assert {:error, %{code: unquote(token)}} =
+                 Allocator.allocate(budget, unquote(dimension), unquote(amount))
+
+        assert budget == before
+        assert budget.consumed == %{inference_calls: 0}
+      end
+    end
+
+    for {name, limits, opts, token} <- C13.allocator_new_vectors() do
+      test "new/2 refuses #{name} with #{token}" do
+        assert {:error, %{code: unquote(token)}} =
+                 Allocator.new(unquote(Macro.escape(limits)), unquote(Macro.escape(opts)))
+      end
+    end
+
+    test "request_increase/2 is always self_grant_refused and changes no limit" do
+      budget = Allocator.new!(%{tokens: 5}, issued_by: {:host, :court13})
+
+      assert {:error, %{code: :self_grant_refused}} =
+               Allocator.request_increase(budget, %{tokens: 1_000_000})
+
+      assert budget.limits == %{tokens: 5}
+    end
+
+    test "reissue/3 refuses a model issuer and a limit below consumed spend" do
+      budget = Allocator.new!(%{inference_calls: 1}, issued_by: {:host, :court13})
+      {:ok, spent} = Allocator.allocate(budget, :inference_calls, 1)
+
+      assert {:error, %{code: :model_issued_budget_refused}} =
+               Allocator.reissue(spent, {:model, :llm}, %{inference_calls: 100})
+
+      assert {:error, %{code: :reissue_below_consumed}} =
+               Allocator.reissue(spent, {:host, :court13}, %{inference_calls: 0})
+    end
+
+    test "RED WITNESS: a zero-amount call cannot price itself past an exhausted budget" do
+      budget = Allocator.new!(%{inference_calls: 1}, issued_by: {:host, :court13})
+      assert {:ok, spent} = Allocator.allocate(budget, :inference_calls, 1)
+
+      assert {:error, %{code: :budget_exhausted, charged: 1}} =
+               Allocator.allocate(spent, :inference_calls, 0)
+
+      # A legitimate reissue keeps spend and grants fresh headroom only above it.
+      assert {:ok, reissued} = Allocator.reissue(spent, {:host, :court13}, %{inference_calls: 2})
+      assert reissued.consumed.inference_calls == 1
+      assert {:ok, again} = Allocator.allocate(reissued, :inference_calls, 1)
+      assert again.consumed.inference_calls == 2
+    end
+  end
+
+  # -- Admission hash (real GraphLaw wasm; fails loudly if absent) -----------
+
+  describe "AdmissionHash" do
+    test "netstring framing and composite preimage are unambiguous" do
+      assert AdmissionHash.netstring("abc") == "3:abc,"
+      assert AdmissionHash.netstring("") == "0:,"
+
+      refute AdmissionHash.validators_preimage(["a", "bc"], :preserved_order) ==
+               AdmissionHash.validators_preimage(["ab", "c"], :preserved_order)
+
+      assert AdmissionHash.validators_preimage(["b", "a", "a"]) ==
+               AdmissionHash.validators_preimage(["a", "b"])
+
+      refute AdmissionHash.validators_preimage(["x"]) == AdmissionHash.rules_preimage(["x"])
+
+      assert AdmissionHash.profile_preimage(%{b: 1, a: 2}) ==
+               AdmissionHash.profile_preimage(%{"a" => "2", "b" => "1"})
+    end
+
+    test "RED WITNESS: identical admissions agree and each single-component change localises" do
+      graph = C13.graph_ttl()
+
+      assert {:ok, base} = AdmissionHash.admission_hash(graph, ["v1", "v2"], ["r1"], "profile-a")
+      assert byte_size(base.admission_hash) == 64
+
+      assert {:ok, same} =
+               AdmissionHash.admission_hash(graph, ["v2", "v1", "v1"], ["r1"], "profile-a")
+
+      assert AdmissionHash.agree?(base, same)
+      assert AdmissionHash.differing_components(base, same) == []
+
+      assert {:ok, other_rules} =
+               AdmissionHash.admission_hash(graph, ["v1", "v2"], ["r1", "r2"], "profile-a")
+
+      assert AdmissionHash.differing_components(base, other_rules) == [:rules]
+      refute AdmissionHash.agree?(base, other_rules)
+
+      assert {:ok, other_profile} =
+               AdmissionHash.admission_hash(graph, ["v1", "v2"], ["r1"], "profile-b")
+
+      assert AdmissionHash.differing_components(base, other_profile) == [:profile]
+
+      assert {:ok, other_graph} =
+               AdmissionHash.admission_hash(C13.other_graph_ttl(), ["v1", "v2"], ["r1"], "profile-a")
+
+      assert AdmissionHash.differing_components(base, other_graph) == [:graph]
+      refute base.admission_hash == other_graph.admission_hash
+    end
+  end
+end

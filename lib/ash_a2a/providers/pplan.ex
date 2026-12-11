@@ -91,7 +91,7 @@ defmodule AshA2A.Providers.PPlan do
   @run AshPPlan.Reactor.Durable.Run
   @status AshPPlan.Reactor.Durable.Status
 
-  @type state :: Task.state()
+  @type state :: Task.state() | :rejected
   @type store :: term()
   @type detail :: term()
 
@@ -165,7 +165,8 @@ defmodule AshA2A.Providers.PPlan do
       # Cancel won mid-attempt (or unwind finished): the record is terminal; re-read it.
       {:rolled_back, _ending} -> ended_state(store, task_id, opts)
       # Engine-level policy refusal (attempt opts carry a `:policy` driver): typed, not raised.
-      {:refused, reason} -> {:error, {:refused, reason}}
+      # Aligned with `AshPPlan.A2A.Facade.attempt/3`: terminal A2A `:rejected`.
+      {:refused, reason} -> {:ok, :rejected, reason}
       :taken -> {:ok, :working, :claim_held}
       :ended -> ended_state(store, task_id, opts)
       :not_found -> {:error, :no_such_run}
@@ -183,7 +184,8 @@ defmodule AshA2A.Providers.PPlan do
   @spec resume(term(), term(), keyword()) :: {:ok, state(), detail()} | {:error, term()}
   def resume(task_id, payload, opts \\ []) when is_binary(task_id) do
     if available?() do
-      with {:ok, store} <- fetch_store(opts),
+      with :ok <- check_payload(payload),
+           {:ok, store} <- fetch_store(opts),
            {:ok, record} <- fetch_record(store, task_id, opts) do
         if apply(@status, :terminal?, [record.status]) do
           mapped(record.status, record.result)
@@ -319,6 +321,17 @@ defmodule AshA2A.Providers.PPlan do
       :unknown
     end
   end
+
+  # The resume payload reaches the plan as an Await step's output, so it is
+  # shape-checked before any engine call: a plain (non-struct) map whose keys
+  # are all atoms or binaries. Anything else is refused typed, never forwarded.
+  defp check_payload(payload) when is_map(payload) and not is_struct(payload) do
+    if Enum.all?(Map.keys(payload), &(is_atom(&1) or is_binary(&1))),
+      do: :ok,
+      else: {:error, {:invalid_payload, :non_string_keys}}
+  end
+
+  defp check_payload(_payload), do: {:error, {:invalid_payload, :not_a_map}}
 
   defp fetch_store(opts) do
     case opts[:store] do

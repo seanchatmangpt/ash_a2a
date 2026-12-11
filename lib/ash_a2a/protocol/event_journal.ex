@@ -249,9 +249,17 @@ defmodule AshA2A.Protocol.EventJournal do
   end
 
   defp wire(event) do
-    case AshA2A.Protocol.JSON.encode_stream_response(event) do
-      {:ok, wrapped} -> wrapped
-      _ -> nil
+    # Resolved at runtime: the encoder module is absent from the reduced
+    # FMAM_POPCORN compile set, so no compile-time remote call may reference it.
+    encoder = Module.concat([AshA2A, Protocol, JSON])
+
+    if Code.ensure_loaded?(encoder) and function_exported?(encoder, :encode_stream_response, 1) do
+      case apply(encoder, :encode_stream_response, [event]) do
+        {:ok, wrapped} -> wrapped
+        _ -> nil
+      end
+    else
+      nil
     end
   end
 

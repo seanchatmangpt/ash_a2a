@@ -179,7 +179,11 @@ defmodule AshA2A.CommandBus do
       conservation_refused: :refused_authority,
       stale_execution: :refused_identity,
       dispatch_timeout: :blocked_resource,
-      dispatch_lost: :blocked_resource
+      dispatch_lost: :blocked_resource,
+      graphlaw_unavailable: :blocked_resource,
+      shacl_nonconformant: :refused_authority,
+      admission_adapter_failed: :blocked_resource,
+      admission_adapter_refused: :refused_authority
     }
   end
 
@@ -212,7 +216,12 @@ defmodule AshA2A.CommandBus do
            observe_target(command, inspect_target(command, resource_or_domain)),
          {:ok, opts} <- bind_release_closure(skill, opts),
          {:ok, opts} <- preflight_plan_step(command, opts),
-         :ok <- observe_admission(command, consequence, admit(command, consequence)),
+         :ok <-
+           observe_admission(
+             command,
+             consequence,
+             admit_with_adapter(command, skill, consequence, opts)
+           ),
          :ok <- observe_kill_switch(command, check_kill_switch(opts)),
          :ok <- observe_lease_gate(command, check_lease_gate(command, opts)),
          :ok <- observe_conservation_gate(command, check_conservation_gate(command, opts)),
@@ -237,6 +246,65 @@ defmodule AshA2A.CommandBus do
         {:error, reason} ->
           {:error, refusal(reason)}
       end
+    end
+  end
+
+  @doc """
+  Runs the kill-switch, two-port lease and conservation admission gates for
+  `command` exactly as `run/4` does, without claiming a receipt or executing.
+
+  Execution paths that do not go through `run/4` (the `:pplan` adapter) call this
+  so they cannot bypass the gates. `command` may be `nil` when no command
+  identity is available: the kill switch and conservation gates still run
+  (without boundary telemetry), and a presented lease is refused fail-closed.
+  Pass `refuse_replay: true` (with `:store` / `:store_opts`) to also refuse a
+  command whose receipt is already stored (`:command_replayed`). Returns `:ok`
+  or `{:error, refusal_map}` with a typed `:code`.
+  """
+  @spec admit_gates(Command.t() | nil, keyword()) :: :ok | {:error, map()}
+  def admit_gates(%Command{} = command, opts) do
+    with :ok <- observe_kill_switch(command, check_kill_switch(opts)),
+         :ok <- observe_lease_gate(command, check_lease_gate(command, opts)),
+         :ok <- observe_conservation_gate(command, check_conservation_gate(command, opts)) do
+      refuse_replay(command, opts)
+    end
+  end
+
+  def admit_gates(nil, opts) do
+    with :ok <- check_kill_switch(opts),
+         :ok <- no_command_lease(opts) do
+      case check_conservation_gate(nil, opts) do
+        :skip -> :ok
+        {:admitted, _receipt} -> :ok
+        {:error, _} = error -> error
+      end
+    end
+  end
+
+  # Opt-in replay fence (`refuse_replay: true`): a command whose receipt is already
+  # in the store is refused instead of being admitted a second time. Fails closed
+  # when the store cannot be consulted.
+  defp refuse_replay(%Command{} = command, opts) do
+    if Keyword.get(opts, :refuse_replay, false) do
+      store = Keyword.get(opts, :store, default_store())
+
+      case store.fetch(command.command_id, Keyword.get(opts, :store_opts, [])) do
+        {:ok, _receipt} -> {:error, refusal(:command_replayed)}
+        :error -> :ok
+      end
+    else
+      :ok
+    end
+  rescue
+    _ -> {:error, refusal(:replay_store_unavailable)}
+  catch
+    :exit, _ -> {:error, refusal(:replay_store_unavailable)}
+  end
+
+  defp no_command_lease(opts) do
+    case Keyword.get(opts, :lease) do
+      nil -> :ok
+      _lease -> {:error, refusal(:invalid_command_input)}
     end
   end
 
@@ -302,7 +370,8 @@ defmodule AshA2A.CommandBus do
           consequence,
           store_opts,
           receipt_opts,
-          prior
+          prior,
+          opts
         )
 
       {:error, reason}
@@ -314,7 +383,8 @@ defmodule AshA2A.CommandBus do
           consequence,
           store_opts,
           receipt_opts,
-          reason
+          reason,
+          opts
         )
     end
   end
@@ -397,7 +467,8 @@ defmodule AshA2A.CommandBus do
           consequence,
           store_opts,
           receipt_opts,
-          reason
+          reason,
+          opts
         )
     end
   end
@@ -423,7 +494,7 @@ defmodule AshA2A.CommandBus do
 
     case {reply, anchor} do
       {{:error, %{code: code}}, %Receipt{}} when code in [:dispatch_timeout, :dispatch_lost] ->
-        close_timed_out(store, command, anchor, reply, store_opts)
+        close_timed_out(store, command, anchor, reply, store_opts, opts)
 
       _completed ->
         postcondition =
@@ -439,6 +510,7 @@ defmodule AshA2A.CommandBus do
           end
           |> Postcondition.apply_to_receipt(postcondition)
           |> mark_standing(store)
+          |> maybe_seal(opts)
 
         # V2611-343: a failed actuation commit is telemetry-visible
         # (commit_actuation/6 emits [:actuation_commit]) and is carried on the
@@ -461,13 +533,14 @@ defmodule AshA2A.CommandBus do
   # that (S31 UNKNOWN_OUTCOME), the pending anchor is kept as replay-blocking
   # evidence, and the actuation claim is left in flight (never committed as
   # an outcome, never released for re-actuation).
-  defp close_timed_out(store, command, %Receipt{} = anchor, reply, store_opts) do
+  defp close_timed_out(store, command, %Receipt{} = anchor, reply, store_opts, opts) do
     {:error, %{code: code}} = reply
 
     receipt =
       anchor
       |> Receipt.mark_unknown_outcome(code)
       |> mark_standing(store)
+      |> maybe_seal(opts)
 
     delays = receipt_commit_retry_delays_ms()
     commit_result = commit_with_retries(store, receipt, store_opts, delays)
@@ -541,7 +614,8 @@ defmodule AshA2A.CommandBus do
          consequence,
          store_opts,
          receipt_opts,
-         %Receipt{} = prior
+         %Receipt{} = prior,
+         opts
        ) do
     receipt =
       command
@@ -565,6 +639,7 @@ defmodule AshA2A.CommandBus do
           :deduplicated
         )
       end)
+      |> maybe_seal(opts)
 
     case commit_with_retries(
            store,
@@ -588,7 +663,8 @@ defmodule AshA2A.CommandBus do
          consequence,
          store_opts,
          receipt_opts,
-         reason
+         reason,
+         opts
        ) do
     reply =
       {:error,
@@ -601,6 +677,7 @@ defmodule AshA2A.CommandBus do
       command
       |> Receipt.from_reply(execution_id, consequence, reply, receipt_opts)
       |> mark_standing(store)
+      |> maybe_seal(opts)
 
     commit_with_retries(
       store,
@@ -832,7 +909,8 @@ defmodule AshA2A.CommandBus do
          consequence,
          store_opts,
          receipt_opts,
-         anchor_reason
+         anchor_reason,
+         opts
        ) do
     reply =
       {:error,
@@ -846,6 +924,7 @@ defmodule AshA2A.CommandBus do
       command
       |> Receipt.from_reply(execution_id, consequence, reply, receipt_opts)
       |> mark_standing(store)
+      |> maybe_seal(opts)
 
     delays = receipt_commit_retry_delays_ms()
 
@@ -1015,6 +1094,67 @@ defmodule AshA2A.CommandBus do
       {:error, :skill_not_found} -> {:error, refusal(:capability_not_found)}
       {:error, {:ambiguous_skill, _selector}} -> {:error, refusal(:ambiguous_skill)}
       nil -> {:error, refusal(:action_not_found)}
+    end
+  end
+
+  # Pluggable admission (W08): after the built-in authority check passes, an
+  # optional `opts[:admission]` module implementing
+  # `AshA2A.CommandBus.AdmissionAdapter` may refuse. Default: no adapter. A
+  # raising adapter refuses closed. Refusals take the normal refusal path.
+  defp admit_with_adapter(command, skill, consequence, opts) do
+    with :ok <- admit(command, consequence) do
+      run_admission_adapter(command, skill, consequence, opts)
+    end
+  end
+
+  defp run_admission_adapter(command, skill, consequence, opts) do
+    case Keyword.get(opts, :admission) do
+      nil ->
+        :ok
+
+      adapter when is_atom(adapter) ->
+        ctx = %{opts: opts, consequence: consequence}
+
+        try do
+          case adapter.admit(command, skill, ctx) do
+            :ok -> :ok
+            {:refuse, code, detail} when is_atom(code) ->
+              if code == :admission_adapter_refused or
+                   Map.has_key?(__sa2a_refusal_codes__(), code) do
+                {:error, %{code: code, detail: detail}}
+              else
+                {:error,
+                 %{
+                   code: :admission_adapter_refused,
+                   detail: %{offered_code: code, offered_detail: detail}
+                 }}
+              end
+            _other -> {:error, refusal(:admission_adapter_refused)}
+          end
+        rescue
+          error ->
+            note_failure(:admission_adapter, error)
+            {:error, refusal(:admission_adapter_failed)}
+        catch
+          :exit, reason ->
+            note_failure(:exit, {:exit, reason})
+            {:error, refusal(:admission_adapter_failed)}
+        end
+
+      _invalid ->
+        {:error, refusal(:admission_adapter_failed)}
+    end
+  end
+
+  # Receipt sealing (W08), opt-in via `opts[:seal]` (default off). Sealing is
+  # additive evidence in `receipt.metadata[:seal]`; it never changes status.
+  defp maybe_seal(%Receipt{} = receipt, opts) do
+    case Keyword.get(opts, :seal) do
+      nil -> receipt
+      false -> receipt
+      true -> AshA2A.ReceiptSealer.seal(receipt, [])
+      seal_opts when is_list(seal_opts) -> AshA2A.ReceiptSealer.seal(receipt, seal_opts)
+      _ -> receipt
     end
   end
 
@@ -1294,6 +1434,10 @@ defmodule AshA2A.CommandBus do
         {:error, %{reason: :expired}} ->
           {:gate_refused, refusal(:authority_expired)}
 
+        # A broker that cannot be consulted is unavailable, not a revoked grant (fails closed either way).
+        {:error, %{reason: :broker_unavailable}} ->
+          {:gate_refused, revalidation_unavailable()}
+
         {:error, _revoked_or_mismatch} ->
           {:gate_refused, refusal(:authority_revoked)}
 
@@ -1354,6 +1498,7 @@ defmodule AshA2A.CommandBus do
           Receipt.from_reply(command, execution_id, consequence, {:error, error}, receipt_opts)
       end
       |> mark_standing(store)
+      |> maybe_seal(opts)
 
     delays = receipt_commit_retry_delays_ms()
     commit_result = commit_with_retries(store, receipt, store_opts, delays)
@@ -1498,6 +1643,13 @@ defmodule AshA2A.CommandBus do
 
   defp observe_lease_gate(command, {:error, %{code: code, mask: mask} = error}) do
     emit_boundary([:lease_gate], command, %{outcome: :refused, code: code, mask: mask})
+    {:error, error}
+  end
+
+  # A malformed lease value is refused before any conjunct is evaluated, so
+  # the refusal carries no mask; it is still a typed refusal, never a crash.
+  defp observe_lease_gate(command, {:error, %{code: code} = error}) do
+    emit_boundary([:lease_gate], command, %{outcome: :refused, code: code, mask: nil})
     {:error, error}
   end
 

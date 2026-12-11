@@ -58,30 +58,26 @@ an identical `Command.fingerprint/1` is replayed by returning the stored
 receipt instead of re-executing (a matching `command_id` with a *different*
 fingerprint is a real `:command_conflict` refusal). This is real idempotency
 and real evidence, not a sketch, and it is now the route both
-`AshA2A.Reactor.ExecuteCommand`/the Oban/FLAME adapters AND the default
+`AshA2A.Reactor.ExecuteCommand`/the durable-delivery and FLAME adapters AND the default
 `AshA2A.Agent.__dispatch__` path use (see below) -- not a parallel,
 opt-in route only some callers happen to take.
 
 ## The ecosystem adapters are real integrations, not just seams
 
-`AshA2A.Delivery.Oban`, `AshA2A.Topology.Group`, `AshA2A.Topology.Presence`,
+`AshA2A.Topology.Group`, `AshA2A.Topology.Presence`,
 `AshA2A.Durability.DurableServer`, `AshA2A.Execution.FLAME`, and
 `AshA2A.TaskLifecycle`'s `AshStateMachine` adapter each guard themselves
 with `Code.ensure_loaded?/1` and degrade to an `:unsupported` error or a
 no-op when their provider isn't present -- that adapter shape is unchanged.
-What changed in v26.9.14: `oban`, `ash_oban`, `ash_state_machine`, and
-`postgrex` are now real, direct dependencies of this project's own
-`mix.exs` (`flame`/`durable_server`/`phoenix_pubsub`/`phoenix` already were),
-and every one of these six providers now has a real Chicago-style
-qualification test in this repository's own suite exercising it against a
-genuinely running real collaborator -- not a stub, not merely the
-`:unsupported` degradation path:
+Queued delivery no longer rides Oban. `AshA2A.Delivery.Durable` is a
+supervised retry worker over an EKV (on-disk) or ETS job store, and
+`AshA2A.Delivery.DurableAuthority` re-verifies a carried authority at
+perform time; `mix.exs` lists no `oban`, `ash_oban` or `postgrex` direct
+dependency. Every one of the five providers below has a real
+Chicago-style qualification test in this repository's own suite
+exercising it against a genuinely running real collaborator -- not a
+stub, not merely the `:unsupported` degradation path:
 
-- `AshA2A.Delivery.Oban` -- `test/ash_a2a/oban_delivery_qualification_test.exs`:
-  a real Postgres-backed `oban_jobs` table, a real `Oban.Worker` reconstructing
-  an admitted `Command` and re-admitting through `CommandBus`, proving queue
-  acceptance != execution receipt and that Oban's at-least-once delivery
-  replays through `CommandBus` rather than double-executing.
 - `AshA2A.Topology.Group` -- `test/ash_a2a/group_real_topology_test.exs`
   (single-node) and `test/ash_a2a/distributed_node_loss_test.exs` (two real
   BEAM nodes via `:peer`): real registration/membership/purge-on-death
@@ -103,7 +99,7 @@ genuinely running real collaborator -- not a stub, not merely the
   resource genuinely transitioning state through the real extension's
   compiled atomic guard.
 
-None of this changes the authority model: queue insertion still only
+None of this changes the authority model: durable queue insertion still only
 records delivery, FLAME placement still never gains independent authority,
 a `Group`/`Presence` registration still only returns an
 `AshA2A.RuntimeReceipt`, never Ash domain truth, and a state transition is

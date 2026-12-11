@@ -57,10 +57,11 @@ defmodule AshA2A.Execution.PPlan do
 
   ## Boundary (named honestly, nothing faked)
 
-    * The plan steps executed inside the durable run are host-admitted plan
-      bindings (`AshPPlan.Realization`), not Ash skills — the CommandBus
-      admission/replay fence (which FLAME's closure deliberately re-enters)
-      does not apply inside a plan run. Coordination evidence is the
+    * Dispatch and resume are gated by `admit/3` (kill switch, lease,
+      conservation) before any engine call. The plan steps executed inside the
+      durable run are host-admitted plan bindings (`AshPPlan.Realization`), not
+      Ash skills — the CommandBus receipt-store replay claim does not apply
+      inside a plan run. Coordination evidence is the
       `AshA2A.RuntimeReceipt` (:observed standing only); the durable run's own
       checkpoint tape is the execution record.
     * A2A `tasks/cancel` on a task parked on this adapter transitions the A2A
@@ -87,7 +88,8 @@ defmodule AshA2A.Execution.PPlan do
   @provider AshA2A.Providers.PPlan
 
   @typedoc "A2A task state returned by `AshA2A.Providers.PPlan`."
-  @type state :: :submitted | :working | :input_required | :completed | :failed | :canceled
+  @type state ::
+          :submitted | :working | :input_required | :completed | :failed | :canceled | :rejected
 
   @doc """
   Whether the ash_pplan execution backend is loaded.
@@ -116,7 +118,12 @@ defmodule AshA2A.Execution.PPlan do
       when is_binary(task_id) do
     if available?() do
       with {:ok, opts} <- pplan_opts(execution_config) do
-        result = safe_dispatch_or_resume(task_id, message, opts)
+        result =
+          case admit(task_id, message, opts) do
+            :ok -> safe_dispatch_or_resume(task_id, message, opts)
+            {:error, _} = refused -> refused
+          end
+
         placement = RuntimeReceipt.new(:pplan, :call, task_id, result, metadata: metadata(opts))
 
         case result do
@@ -132,6 +139,93 @@ defmodule AshA2A.Execution.PPlan do
       {:error, {:unsupported, :ash_pplan}}
     end
   end
+
+  # -- admission ---------------------------------------------------------------
+
+  @doc """
+  Admission fence in front of every dispatch AND resume on this path.
+
+  Delegates to `AshA2A.CommandBus.admit_gates/2`, so the kill switch, two-port
+  lease and conservation gates are the same code `run/4` uses (no local copy).
+  Returns `:ok` or `{:error, {:admission_refused, code, detail}}`; on refusal no
+  engine call is made.
+
+  NOT covered: the receipt-store replay claim. Plan runs dedup by run id (the
+  task id) in the engine.
+  """
+  @spec admit(String.t(), AshA2A.Protocol.Message.t(), keyword()) ::
+          :ok | {:error, {:admission_refused, atom(), term()}}
+  def admit(task_id, %AshA2A.Protocol.Message{}, opts) when is_binary(task_id) do
+    lease = Keyword.get(opts, :lease)
+
+    cond do
+      not is_nil(lease) and not match?(%AshA2A.Authority.Lease{}, lease) ->
+        refuse(:invalid_command_input, :lease)
+
+      true ->
+        command =
+          case build_command(task_id, opts) do
+            {:ok, command} -> command
+            _ -> nil
+          end
+
+        if is_nil(command) and not is_nil(lease) do
+          refuse(:invalid_command_input, :command_identity_missing)
+        else
+          gate_opts =
+            Keyword.take(opts, [
+              :kill_switch_class,
+              :kill_switch,
+              :lease,
+              :lease_public_key,
+              :rdf_state,
+              :conservation,
+              :refuse_replay,
+              :store,
+              :store_opts
+            ])
+
+          case AshA2A.CommandBus.admit_gates(command, gate_opts) do
+            :ok -> :ok
+            {:error, refusal} -> to_refusal(refusal)
+          end
+        end
+    end
+  end
+
+  defp to_refusal(%{code: :refused_lease, mask: mask}),
+    do: refuse(:refused_lease, %{mask: mask})
+
+  defp to_refusal(%{code: :conservation_refused, reason: reason}),
+    do: refuse(:conservation_refused, reason)
+
+  defp to_refusal(%{code: code, detail: detail}), do: refuse(code, detail)
+  defp to_refusal(%{code: code}), do: refuse(code, nil)
+
+  defp build_command(task_id, opts) do
+    capability_id =
+      case Keyword.get(opts, :skill) do
+        %AshA2A.Skill{id: id} -> id
+        _ -> Keyword.get(opts, :capability_id)
+      end
+
+    with true <- is_binary(capability_id),
+         agent when not is_nil(agent) <- Keyword.get(opts, :agent_id),
+         principal when not is_nil(principal) <- Keyword.get(opts, :principal_id) do
+      {:ok,
+       AshA2A.Command.new(capability_id,
+         agent_id: agent,
+         principal_id: principal,
+         task_id: task_id
+       )}
+    else
+      _ -> refuse(:invalid_command_input, :command_identity_missing)
+    end
+  rescue
+    _ -> refuse(:invalid_command_input, :command_identity_invalid)
+  end
+
+  defp refuse(code, detail), do: {:error, {:admission_refused, code, detail}}
 
   # A provider that raises/throws/exits (other than OTP `:shutdown`) still gets a
   # placement receipt: the failure becomes a typed `{:error, {:provider_failed, ...}}` result.
@@ -163,14 +257,21 @@ defmodule AshA2A.Execution.PPlan do
       when probe == {:error, :no_such_run} or
              (tuple_size(probe) == 3 and elem(probe, 0) == :ok and elem(probe, 1) == :submitted) ->
         with {:ok, model} <- required_opt(opts, :model),
-             {:ok, bindings} <- required_opt(opts, :bindings) do
+             {:ok, bindings} <- required_opt(opts, :bindings),
+             :ok <- check_input_required(model, opts) do
           inputs = Keyword.get(opts, :inputs, payload)
-          @provider.dispatch(task_id, model, bindings, Keyword.put(opts, :inputs, inputs))
+
+          task_id
+          |> @provider.dispatch(model, bindings, Keyword.put(opts, :inputs, inputs))
+          |> prompt_result(task_id, opts)
         end
 
       # parked on an Await step: the follow-up payload IS the resume signal.
+      # An ambiguous waiter set is refused by the provider ({:ambiguous_waiters, names}).
       {:ok, :input_required, _waiters} ->
-        @provider.resume(task_id, payload, opts)
+        task_id
+        |> @provider.resume(payload, opts)
+        |> prompt_result(task_id, opts)
 
       # deadline-parked (polling): a message cannot resume it (the provider
       # would refuse :no_signal_waiter); pass through untouched.
@@ -187,6 +288,58 @@ defmodule AshA2A.Execution.PPlan do
       {:error, _reason} = error ->
         error
     end
+  end
+
+  # -- input-required ---------------------------------------------------------
+
+  # A plan containing an Await step parks; refuse before dispatch when the
+  # skill (`:skill` opt) or explicit `:supports_input_required?` opt does not
+  # support input-required.
+  defp check_input_required(model, opts) do
+    if has_await?(model) and not supports_input_required?(model, opts),
+      do: {:error, :input_required_unsupported},
+      else: :ok
+  end
+
+  defp supports_input_required?(model, opts) do
+    Keyword.get(opts, :supports_input_required?, false) == true or
+      AshA2A.Execution.InputRequired.supports?(Keyword.get(opts, :skill), model)
+  end
+
+  @doc false
+  defdelegate has_await?(model), to: AshA2A.Execution.InputRequired, as: :plan_has_await?
+
+  # Parked waiter -> `[%Part.Text{}]` prompt, never a bare waiter name.
+  defp prompt_result({:ok, :input_required, waiters}, task_id, opts) do
+    plan_text =
+      case @provider.status(task_id, opts) do
+        {:ok, _state, %{result: result}} -> plan_text(result)
+        _ -> nil
+      end
+
+    {:ok, :input_required, [prompt_part(waiters, plan_text)]}
+  end
+
+  defp prompt_result(other, _task_id, _opts), do: other
+
+  defp plan_text(text) when is_binary(text) and text != "", do: text
+
+  defp plan_text(%{} = m) do
+    Enum.find_value([:plan_text, "plan_text", :plan, "plan"], fn k ->
+      case Map.get(m, k) do
+        t when is_binary(t) and t != "" -> t
+        _ -> nil
+      end
+    end)
+  end
+
+  defp plan_text(_), do: nil
+
+  defp prompt_part(waiters, plan_text) do
+    names = if is_list(waiters), do: Enum.join(waiters, ", "), else: "unknown"
+    generic = "confirmation required: #{names}"
+    text = if plan_text, do: plan_text <> "\n\n" <> generic, else: generic
+    %AshA2A.Protocol.Part.Text{text: text}
   end
 
   # -- internals --------------------------------------------------------------

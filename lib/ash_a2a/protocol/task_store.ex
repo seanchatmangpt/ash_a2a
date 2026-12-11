@@ -26,6 +26,61 @@ defmodule AshA2A.Protocol.TaskStore do
 
   @type ref :: term()
 
+  @default_page_size 50
+  @max_page_size 100
+
+  @doc """
+  Normalizes `list_all/2` options shared by every store: `:page_size` is
+  bounded to `1..#{@max_page_size}` (default #{@default_page_size}; nil, zero,
+  negative or non-integer values fall back to the default).
+
+      iex> AshA2A.Protocol.TaskStore.normalize_list_opts([]) |> Keyword.fetch!(:page_size)
+      50
+      iex> AshA2A.Protocol.TaskStore.normalize_list_opts(page_size: 1000) |> Keyword.fetch!(:page_size)
+      100
+      iex> AshA2A.Protocol.TaskStore.normalize_list_opts(page_size: 7) |> Keyword.fetch!(:page_size)
+      7
+  """
+  @spec normalize_list_opts(keyword()) :: keyword()
+  def normalize_list_opts(opts) do
+    size =
+      case Keyword.get(opts, :page_size) do
+        n when is_integer(n) and n > 0 -> min(n, @max_page_size)
+        _ -> @default_page_size
+      end
+
+    Keyword.put(opts, :page_size, size)
+  end
+
+  @doc """
+  Terminal-state immutability, shared by every backend.
+
+  True when `stored` is in a terminal state (`AshA2A.Protocol.Task.terminal?/1`:
+  completed, failed, canceled, rejected) and `incoming` carries a different
+  state. Backends refuse such a write with `{:error, :terminal_immutable}`
+  and leave storage untouched. A rewrite that keeps the same terminal state is
+  not refused.
+
+      iex> alias AshA2A.Protocol.Task
+      iex> done = %Task{id: "t", status: %Task.Status{state: :completed}}
+      iex> work = %Task{id: "t", status: %Task.Status{state: :working}}
+      iex> AshA2A.Protocol.TaskStore.terminal_immutable?(done, work)
+      true
+      iex> AshA2A.Protocol.TaskStore.terminal_immutable?(done, done)
+      false
+      iex> AshA2A.Protocol.TaskStore.terminal_immutable?(work, done)
+      false
+  """
+  @spec terminal_immutable?(term(), term()) :: boolean()
+  def terminal_immutable?(%AshA2A.Protocol.Task{} = stored, %AshA2A.Protocol.Task{} = incoming) do
+    AshA2A.Protocol.Task.terminal?(stored) and task_state(stored) != task_state(incoming)
+  end
+
+  def terminal_immutable?(_stored, _incoming), do: false
+
+  defp task_state(%AshA2A.Protocol.Task{status: %{state: state}}), do: state
+  defp task_state(%AshA2A.Protocol.Task{}), do: nil
+
   @doc """
   Retrieves a task by ID.
   """
@@ -34,6 +89,9 @@ defmodule AshA2A.Protocol.TaskStore do
 
   @doc """
   Stores or updates a task.
+
+  A write that changes the state of a stored terminal task is refused with
+  `{:error, :terminal_immutable}` (see `terminal_immutable?/2`).
   """
   @callback put(ref(), AshA2A.Protocol.Task.t()) :: :ok | {:error, term()}
 

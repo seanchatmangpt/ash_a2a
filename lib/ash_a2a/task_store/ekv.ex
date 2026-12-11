@@ -128,6 +128,21 @@ defmodule AshA2A.TaskStore.Ekv do
     # (no-op, `:ok`). Uses EKV.lookup/2 + if_vsn: CAS so concurrent writers
     # cannot interleave between the generation check and the write.
     case EKV.lookup(name, key) do
+      # Terminal-state immutability: refuse without writing.
+      {%AshA2A.Protocol.Task{} = stored_task, _vsn} = found ->
+        if AshA2A.Protocol.TaskStore.terminal_immutable?(stored_task, task) do
+          {:error, :terminal_immutable}
+        else
+          do_put_found(name, key, task, found, attempts)
+        end
+
+      other ->
+        do_put_found(name, key, task, other, attempts)
+    end
+  end
+
+  defp do_put_found(name, key, task, found, attempts) do
+    case found do
       {%AshA2A.Protocol.Task{generation: stored}, _vsn}
       when is_integer(stored) and is_integer(task.generation) and task.generation < stored ->
         :ok
@@ -209,7 +224,7 @@ defmodule AshA2A.TaskStore.Ekv do
   def list_all(name, opts \\ []) do
     name
     |> all_tasks()
-    |> AshA2A.Protocol.Task.Filter.apply(opts)
+    |> AshA2A.Protocol.Task.Filter.apply(AshA2A.Protocol.TaskStore.normalize_list_opts(opts))
   end
 
   # --- Push notification config callbacks (durable, own key prefix) ---

@@ -79,8 +79,19 @@ defmodule AshA2A.Authority.Lease do
     # falls back to the persisted wall-clock window. See the clock law above.
     :issued_monotonic_ms,
     :payload_map,
-    :signature
+    :signature,
+    # Single-use nonce, covered by the signature. Brokers' consumed-nonce
+    # ledgers (`consume/2`) refuse a second consume with `:lease_replayed`.
+    :nonce
   ]
+
+  # Ceiling on how far past "now" a renewal may push a grant's `expires_at`
+  # (24h) unless the caller or `config :ash_a2a, :lease_ttl_ceiling_ms` says otherwise.
+  @ttl_ceiling_ms 86_400_000
+
+  @doc "Default renewal ceiling in milliseconds past now."
+  @spec ttl_ceiling_ms() :: pos_integer()
+  def ttl_ceiling_ms, do: Application.get_env(:ash_a2a, :lease_ttl_ceiling_ms, @ttl_ceiling_ms)
 
   @type t :: %__MODULE__{
           lease_id: String.t(),
@@ -90,7 +101,8 @@ defmodule AshA2A.Authority.Lease do
           expires_at: DateTime.t(),
           issued_monotonic_ms: integer() | nil,
           payload_map: map(),
-          signature: binary() | nil
+          signature: binary() | nil,
+          nonce: String.t() | nil
         }
 
   @doc """
@@ -111,9 +123,53 @@ defmodule AshA2A.Authority.Lease do
       issued_monotonic_ms:
         Keyword.get(opts, :issued_monotonic_ms, System.monotonic_time(:millisecond)),
       payload_map: Map.new(Keyword.get(opts, :payload_map, %{})),
-      signature: Keyword.get(opts, :signature)
+      signature: Keyword.get(opts, :signature),
+      nonce: Keyword.get_lazy(opts, :nonce, &generate_nonce/0)
     }
   end
+
+  @doc """
+  Validates a renewal `new_expires_at` against the grant's `current`
+  expiry. Typed refusals: `:invalid_expires_at` (nil / not a DateTime),
+  `:renew_in_past` (not strictly after now), `:renew_not_monotonic` (not
+  strictly later than a bounded `current`), `:renew_beyond_ceiling` (later
+  than now + ceiling). Options: `:now`, `:ceiling_ms` (default `ttl_ceiling_ms/0`).
+  """
+  @spec validate_renewal(term(), DateTime.t() | nil, keyword()) ::
+          :ok | {:error, %{reason: atom()}}
+  def validate_renewal(new_expires_at, current, opts \\ [])
+
+  def validate_renewal(%DateTime{} = new, current, opts) do
+    now = Keyword.get_lazy(opts, :now, &DateTime.utc_now/0)
+    ceiling_ms = Keyword.get_lazy(opts, :ceiling_ms, &ttl_ceiling_ms/0)
+    ceiling = DateTime.add(now, ceiling_ms, :millisecond)
+
+    cond do
+      DateTime.compare(new, now) != :gt ->
+        {:error, %{reason: :renew_in_past}}
+
+      match?(%DateTime{}, current) and DateTime.compare(new, current) != :gt ->
+        {:error, %{reason: :renew_not_monotonic}}
+
+      DateTime.compare(new, ceiling) == :gt ->
+        {:error, %{reason: :renew_beyond_ceiling, ceiling_ms: ceiling_ms}}
+
+      true ->
+        :ok
+    end
+  end
+
+  def validate_renewal(_other, _current, _opts), do: {:error, %{reason: :invalid_expires_at}}
+
+  @doc "Ledger key for a lease's single-use consumption: `\"lease_nonce:<lease_id>:<nonce>\"`."
+  @spec consumption_key(t()) :: {:ok, String.t()} | {:error, %{reason: :lease_nonce_missing}}
+  def consumption_key(%__MODULE__{lease_id: id, nonce: nonce})
+      when is_binary(id) and is_binary(nonce) and nonce != "",
+      do: {:ok, "lease_nonce:" <> id <> ":" <> nonce}
+
+  def consumption_key(_lease), do: {:error, %{reason: :lease_nonce_missing}}
+
+  defp generate_nonce, do: Base.encode16(:crypto.strong_rand_bytes(16), case: :lower)
 
   @doc """
   Builds a lease bound to `command`: the scope digest is `Actuation.digest/1`
@@ -140,7 +196,7 @@ defmodule AshA2A.Authority.Lease do
       scope_digest: scope_digest_for(command),
       root_digest: Keyword.get(opts, :root_digest, root_of(command)),
       not_before: now,
-      expires_at: DateTime.add(now, Keyword.get(opts, :ttl_ms, 60_000), :millisecond),
+      expires_at: DateTime.add(now, ttl_ms(opts), :millisecond),
       issued_monotonic_ms:
         Keyword.get(opts, :issued_monotonic_ms, System.monotonic_time(:millisecond)),
       payload_map: Keyword.get(opts, :payload_map, %{})
@@ -197,7 +253,8 @@ defmodule AshA2A.Authority.Lease do
       "not_before" => iso(lease.not_before),
       "expires_at" => iso(lease.expires_at),
       "issued_monotonic_ms" => lease.issued_monotonic_ms,
-      "payload_map" => lease.payload_map
+      "payload_map" => lease.payload_map,
+      "nonce" => lease.nonce
     }
   end
 
@@ -246,10 +303,39 @@ defmodule AshA2A.Authority.Lease do
   @doc "True when the lease's wall-clock window excludes now."
   @spec wall_expired?(t()) :: boolean()
   def wall_expired?(%__MODULE__{expires_at: expires_at}) do
-    DateTime.compare(DateTime.utc_now(), expires_at) == :gt
+    DateTime.compare(DateTime.utc_now(), expires_at) != :lt
   end
 
   # --- helpers ---------------------------------------------------------------
+
+  # TTL precedence: explicit `:ttl_ms`, else the `:subject` resource/domain's
+  # declared `authority lease_duration_ms` (AshA2A.Info.lease_duration_ms/1,
+  # default 60_000), else 60_000.
+  # Raises ArgumentError on a non-positive-integer ttl (fail closed: a zero,
+  # negative, nil or non-integer ttl never yields a lease).
+  defp ttl_ms(opts) do
+    ttl =
+      case {Keyword.fetch(opts, :ttl_ms), Keyword.get(opts, :subject)} do
+        {{:ok, ttl}, _} ->
+          ttl
+
+        {:error, subject} when is_atom(subject) and not is_nil(subject) ->
+          if Code.ensure_loaded?(subject) and function_exported?(subject, :spark_dsl_config, 0) do
+            AshA2A.Info.lease_duration_ms(subject)
+          else
+            60_000
+          end
+
+        _ ->
+          60_000
+      end
+
+    if is_integer(ttl) and ttl > 0 do
+      ttl
+    else
+      raise ArgumentError, "lease ttl_ms must be a positive integer, got: #{inspect(ttl)}"
+    end
+  end
 
   defp iso(%DateTime{} = dt), do: DateTime.to_iso8601(dt)
   defp iso(other), do: other

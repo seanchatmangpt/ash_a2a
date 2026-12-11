@@ -1,0 +1,22 @@
+[policy]
+schema = "chicago-armstrong-policy/1"
+repo = "ash_a2a"
+enforcement = "fail_closed"
+
+[budgets]
+max_test_files = 20
+max_suite_wall_clock_ms = 5000
+max_excluded_tests = 0
+max_skipped_tests = 0
+min_executed_tests = 1
+max_global_env_mutations = 11
+
+[bans]
+mock_libraries = ["Mox", "Mimic", "Meck", "Patch", "Hammox"]
+sleep_calls = ["Process.sleep", ":timer.sleep", "Task.yield", ":erlang.yield"]
+double_markers = ["Fake", "Stub", "Mock", "Dummy"]
+ash_signals = true
+
+[courts]
+required_dir = "test/courts"
+require_red_witness_per_court = true

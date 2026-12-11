@@ -121,15 +121,26 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
           do_put(table, task)
         end
 
-      [_existing] ->
-        case replace(table, task) do
-          1 -> {:ok, :written}
-          # Row still present: the generation guard refused the write.
-          _ -> if :ets.member(table, task.id), do: {:ok, :stale}, else: do_put(table, task)
+      [{_, existing}] when not is_nil(existing) and is_struct(existing, AshA2A.Protocol.Task) ->
+        if AshA2A.Protocol.TaskStore.terminal_immutable?(existing, task) do
+          {:error, :terminal_immutable}
+        else
+          replace_existing(table, task)
         end
+
+      [_existing] ->
+        replace_existing(table, task)
     end
   rescue
     ArgumentError -> {:error, :unavailable}
+  end
+
+  defp replace_existing(table, task) do
+    case replace(table, task) do
+      1 -> {:ok, :written}
+      # Row still present: the generation guard refused the write.
+      _ -> if :ets.member(table, task.id), do: {:ok, :stale}, else: do_put(table, task)
+    end
   end
 
   defp replace(table, %AshA2A.Protocol.Task{id: id, generation: gen} = task)
@@ -185,7 +196,8 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
     # Only the ETS traversal is guarded; a Filter.apply ArgumentError is a
     # real bug and must not be masked as :unavailable.
     case safe_all_tasks(table) do
-      {:ok, tasks} -> AshA2A.Protocol.Task.Filter.apply(tasks, opts)
+      {:ok, tasks} ->
+        AshA2A.Protocol.Task.Filter.apply(tasks, AshA2A.Protocol.TaskStore.normalize_list_opts(opts))
       {:error, _} = error -> error
     end
   end

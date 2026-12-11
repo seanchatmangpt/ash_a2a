@@ -32,7 +32,7 @@ defmodule AshA2A.MixProject do
       version: @version,
       source_url: "https://github.com/seanchatmangpt/ash_a2a",
       homepage_url: "https://hexdocs.pm/ash_a2a/",
-      elixir: "~> 1.19",
+      elixir: "~> 1.20",
       description: description(),
       package: package(),
       start_permanent: Mix.env() == :prod,
@@ -63,8 +63,11 @@ defmodule AshA2A.MixProject do
       test: "test --exclude serial --exclude serial_shard --exclude serial_solo --exclude slow",
       "test.v1_1":
         "test test/ash_a2a_v1_1_proto_corpus_test.exs test/protocol_codec_v1_1_test.exs test/card_dsl_v1_1_fields_test.exs test/dsl_verifiers_v1_1_test.exs test/task_generation_lifecycle_test.exs test/sse_generation_frames_test.exs test/generation_plug_wiring_test.exs test/generation_gating_courts_test.exs test/http_json_generation_stream_test.exs test/http_json_live_session_test.exs test/live_session_streaming_test.exs test/grpc_live_session_test.exs test/client_live_transport_test.exs test/push_config_protocol_version_test.exs test/ash_a2a_byte_server_conformance_test.exs --include serial --include serial_shard --include serial_solo",
+      # Runs every tier (standard, serial, serial_shard, serial_solo, slow,
+      # graphlaw, graphlaw_engine, sibling_repos); tags unavailable on this
+      # machine are excluded by test/test_helper.exs with a printed reason.
       "test.all":
-        "test --include serial --exclude graphlaw --exclude graphlaw_engine --exclude sibling_repos",
+        "test --include serial --include serial_shard --include serial_solo --include slow --include graphlaw --include graphlaw_engine --include sibling_repos",
       "test.serial": "test --only serial --only serial_shard --only serial_solo",
       # Live, paid, networked LLM round-trips: explicit opt-in only.
       "test.live": "cmd ASH_A2A_LIVE_LLM=1 mix test --include serial --only external_api",
@@ -72,7 +75,7 @@ defmodule AshA2A.MixProject do
       # `:serial` splits into two disjoint positive tags (ExUnit `--only` does
       # not intersect with `--exclude` for another tag):
       #   :serial_solo  - host-level shared resources (fixed port, :peer
-      #                   nodes, shared Postgres, native subprocess); run in
+      #                   nodes, native subprocess); run in
       #                   one invocation, never sharded.
       #   :serial_shard - VM-local shared state; safe to shard with
       #                   `MIX_TEST_PARTITION=<n> mix test.serial.shard --partitions <N>`.
@@ -320,6 +323,7 @@ defmodule AshA2A.MixProject do
         [
           "lib/ash_a2a/task_lifecycle.ex",
           "lib/ash_a2a/consequence_class.ex",
+          "lib/ash_a2a/skill.ex",
           "lib/ash_a2a/protocol/task.ex",
           "lib/ash_a2a/protocol/task/status.ex",
           "lib/ash_a2a/protocol/task/delta.ex",
@@ -403,6 +407,18 @@ defmodule AshA2A.MixProject do
       else: {:ash_r2rml, "~> 26.11", optional: true}
   end
 
+  # ash_ex4pm requires ex4pm == 26.11.10 via a path dep; a dependency's own
+  # `override: true` is ignored by Mix, so the root must declare it.
+  defp ash_ex4pm_deps do
+    if local_deps?(),
+      # SWAP_TO_HEX_ON_RELEASE: path form only under ASH_A2A_LOCAL_DEPS=1
+      do: [
+        {:ash_ex4pm, path: "../ash_ex4pm"},
+        {:ex4pm, path: "../ex4pm", override: true}
+      ],
+      else: [{:ash_ex4pm, "~> 26.10"}]
+  end
+
   defp pm4exunit_dep do
     if local_deps?(),
       # SWAP_TO_HEX_ON_RELEASE: path form only under ASH_A2A_LOCAL_DEPS=1
@@ -438,8 +454,6 @@ defmodule AshA2A.MixProject do
       {:ggen_igniter, "~> 26.9", only: :dev},
       ash_graphlaw_dep(),
       {:ash_affidavit, "~> 26.10"},
-      {:ash_ex4pm, "~> 26.10"},
-      {:ash_ai, "~> 1.0", only: :test},
       # HTTP client used by AshA2A.Telemetry.OcelForwarder.
       {:req, "~> 0.5"},
       # HTTP listener for the simulation server (`mix ash_a2a.sim`,
@@ -470,13 +484,8 @@ defmodule AshA2A.MixProject do
       # AshA2A.Durability.DurableServer, AshA2A.Topology.Presence.
       {:flame, "~> 0.5", optional: true},
       {:durable_server, "~> 0.1.5", optional: true},
-      # Delivery and task-lifecycle adapters: AshA2A.Delivery.Oban,
-      # AshA2A.TaskLifecycle (AshStateMachine).
-      {:oban, "~> 2.24", optional: true},
-      {:ash_oban, "~> 0.8 or ~> 0.9", optional: true},
+      # Task-lifecycle adapter: AshA2A.TaskLifecycle (AshStateMachine).
       {:ash_state_machine, "~> 0.2", optional: true},
-      # Required unconditionally by :ash_oban.
-      {:postgrex, "~> 0.18", optional: true},
       # Backs AshA2A.ReceiptStore.Ekv and the automatic EKV wiring in
       # AshA2A.Application.
       {:ekv, "~> 0.4"},
@@ -516,6 +525,6 @@ defmodule AshA2A.MixProject do
       # `mix check` gate stages.
       {:credo, "~> 1.7", only: :dev, runtime: false},
       {:sobelow, "~> 0.13", only: :dev, runtime: false}
-    ]
+    ] ++ ash_ex4pm_deps()
   end
 end

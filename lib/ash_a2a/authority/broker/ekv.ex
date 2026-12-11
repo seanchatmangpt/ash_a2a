@@ -56,6 +56,7 @@ defmodule AshA2A.Authority.Broker.Ekv do
   @behaviour AshA2A.Authority.Broker
 
   alias AshA2A.{Authority, Identity}
+  alias AshA2A.Authority.Broker.IssuedBinding
 
   # Revocation's terminal state (`status: :revoked`) is the same regardless
   # of which racing attempt wins the CAS -- unlike
@@ -96,7 +97,10 @@ defmodule AshA2A.Authority.Broker.Ekv do
       status: :issued,
       capability_id: capability_id,
       expires_at: authority.expires_at,
-      subject: Identity.external(subject)
+      subject: Identity.external(subject),
+      # Issuance record `verify/2` authenticates a presented authority against.
+      issued_at: authority.issued_at,
+      issued_expires_at: authority.expires_at
     }
 
     # Insert-if-absent CAS (`if_vsn: nil`), the same idiom
@@ -151,7 +155,12 @@ defmodule AshA2A.Authority.Broker.Ekv do
           floor = Map.get(stored, :revoked_at) || Map.get(stored, :not_before)
           authority = after_revocation(authority, floor)
 
-          case EKV.put(name, key, Map.put(entry, :not_before, floor), if_vsn: vsn) do
+          entry =
+            entry
+            |> Map.put(:not_before, floor)
+            |> Map.put(:issued_at, authority.issued_at)
+
+          case EKV.put(name, key, entry, if_vsn: vsn) do
             {:ok, _vsn} -> {:ok, authority}
             {:error, _reason} -> reissue(name, key, entry, authority, attempt + 1)
           end
@@ -221,11 +230,8 @@ defmodule AshA2A.Authority.Broker.Ekv do
       # authority presented with the same token id but another subject or
       # capability is not that grant. Entries written before `:subject` was
       # stored carry nothing to compare and still verify.
-      rebound?(ekv_name(opts), Identity.external(authority.token_id), authority) ->
-        {:error, %{reason: :token_binding_mismatch, token_id: authority.token_id}}
-
       true ->
-        {:ok, authority}
+        authenticate(ekv_name(opts), Identity.external(authority.token_id), authority)
     end
   rescue
     # Fail closed: an unreadable store never verifies an authority.
@@ -234,14 +240,41 @@ defmodule AshA2A.Authority.Broker.Ekv do
     :exit, _reason -> {:error, %{reason: :broker_unavailable, token_id: authority.token_id}}
   end
 
-  defp rebound?(name, key, authority) do
+  # Expiry never deletes a durable entry: an expired `:issued` entry keeps
+  # `:issued_at`/`:issued_expires_at` as its tombstone, `granted?/3` reads it as
+  # `:expired`, and `authenticate/3` below still refuses a rewritten
+  # `expires_at` against it.
+  #
+  # Authenticates the presented authority against the durable issuance record.
+  # No issued entry (never issued here, or only ever revoked) => refused.
+  # Entries written before `:issued_at`/`:issued_expires_at` were stored carry
+  # no issue-time value to compare, so those fall back to the stored current
+  # bound (`:expires_at`) and the presented `issued_at`.
+  defp authenticate(name, key, authority) do
     case EKV.get(name, key) do
-      %{subject: subject, capability_id: capability_id} ->
-        subject != Identity.external(authority.subject) or
-          capability_id != authority.capability_id
+      %{status: :issued, subject: subject, capability_id: capability_id} = entry ->
+        current = Map.get(entry, :expires_at)
 
+        record = %{
+          subject: subject,
+          capability_id: capability_id,
+          issued_at: Map.get(entry, :issued_at, authority.issued_at),
+          expires_at: Map.get(entry, :issued_expires_at, current)
+        }
+
+        case IssuedBinding.check(record, authority, current) do
+          :ok ->
+            {:ok, authority}
+
+          {:error, reason} ->
+            {:error, %{reason: reason, token_id: authority.token_id}}
+        end
+
+      # No durable issued record in THIS store: documented revocation-list semantics
+      # (a grant issued through another broker or never recorded verifies unless revoked or
+      # expired); binding to the issued record applies only when a record exists.
       _ ->
-        false
+        {:ok, authority}
     end
   end
 
@@ -377,13 +410,55 @@ defmodule AshA2A.Authority.Broker.Ekv do
   def renew(%Identity{kind: :principal} = subject, capability_id, new_expires_at, opts \\ [])
       when is_binary(capability_id) do
     key = Identity.external(Identity.runtime(Authority.grant_token_id(subject, capability_id)))
-    mark_renewed(ekv_name(opts), key, capability_id, new_expires_at, 0)
+    mark_renewed(
+      ekv_name(opts),
+      key,
+      capability_id,
+      new_expires_at,
+      Keyword.take(opts, [:ceiling_ms]),
+      0
+    )
   rescue
     # Same "stopped EKV instance raises" hazard `granted?/3` above already
     # guards -- an unanswerable renewal is a refusal, never a silent no-op.
     _exception -> {:error, %{reason: :broker_unavailable}}
   catch
     :exit, _reason -> {:error, %{reason: :broker_unavailable}}
+  end
+
+  @doc """
+  Consumes a lease's single-use nonce with an insert-if-absent CAS
+  (`if_vsn: nil`) on the key `"lease_nonce:<lease_id>:<nonce>"`. `:ok` the
+  first time; a second consume is `{:error, %{reason: :lease_replayed}}`.
+  A lease without a nonce is `:lease_nonce_missing`; an unanswerable store is
+  `:broker_unavailable` (fail closed).
+  """
+  @spec consume(AshA2A.Authority.Lease.t(), keyword()) :: :ok | {:error, map()}
+  def consume(lease, opts \\ []) do
+    with {:ok, key} <- AshA2A.Authority.Lease.consumption_key(lease) do
+      case EKV.put(ekv_name(opts), key, %{consumed_at: DateTime.utc_now()}, if_vsn: nil) do
+        {:ok, _vsn} -> :ok
+        {:error, :conflict} -> {:error, %{reason: :lease_replayed, lease_id: lease.lease_id}}
+        _other -> {:error, %{reason: :broker_unavailable}}
+      end
+    end
+  rescue
+    _exception -> {:error, %{reason: :broker_unavailable}}
+  catch
+    :exit, _reason -> {:error, %{reason: :broker_unavailable}}
+  end
+
+  @doc "True when the lease's nonce has been consumed (fails closed to true)."
+  @spec consumed?(AshA2A.Authority.Lease.t(), keyword()) :: boolean()
+  def consumed?(lease, opts \\ []) do
+    case AshA2A.Authority.Lease.consumption_key(lease) do
+      {:ok, key} -> EKV.get(ekv_name(opts), key) != nil
+      {:error, _} -> true
+    end
+  rescue
+    _exception -> true
+  catch
+    :exit, _reason -> true
   end
 
   defp past?(nil), do: false
@@ -444,7 +519,7 @@ defmodule AshA2A.Authority.Broker.Ekv do
 
   defp ekv_name(opts), do: Keyword.get(opts, :name, __MODULE__)
 
-  defp mark_renewed(_name, _key, _capability_id, _new_expires_at, attempt)
+  defp mark_renewed(_name, _key, _capability_id, _new_expires_at, _renew_opts, attempt)
        when attempt >= @max_cas_attempts do
     {:error, %{reason: :renew_conflict}}
   end
@@ -457,22 +532,29 @@ defmodule AshA2A.Authority.Broker.Ekv do
   # written here at all -- `renew/4`'s own contract is that only a grant
   # STANDING right now may be renewed; an absent or already-revoked grant is
   # `issue/3`'s job to originate, never `renew/4`'s to paper over.
-  defp mark_renewed(name, key, capability_id, new_expires_at, attempt) do
+  defp mark_renewed(name, key, capability_id, new_expires_at, renew_opts, attempt) do
     case EKV.lookup(name, key) do
       {%{status: :issued, capability_id: ^capability_id} = entry, vsn} ->
-        if past?(Map.get(entry, :expires_at)) do
-          {:error, %{reason: :grant_not_standing, status: :expired}}
-        else
+        with false <- past?(Map.get(entry, :expires_at)),
+             :ok <-
+               AshA2A.Authority.Lease.validate_renewal(
+                 new_expires_at,
+                 Map.get(entry, :expires_at),
+                 renew_opts
+               ) do
           case EKV.put(name, key, Map.put(entry, :expires_at, new_expires_at), if_vsn: vsn) do
             {:ok, _vsn} ->
               :ok
 
             {:error, reason} when reason in [:conflict, :unconfirmed] ->
-              mark_renewed(name, key, capability_id, new_expires_at, attempt + 1)
+              mark_renewed(name, key, capability_id, new_expires_at, renew_opts, attempt + 1)
 
             _other ->
               {:error, %{reason: :broker_unavailable}}
           end
+        else
+          true -> {:error, %{reason: :grant_not_standing, status: :expired}}
+          {:error, _refusal} = refusal -> refusal
         end
 
       {%{status: :revoked}, _vsn} ->

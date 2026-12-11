@@ -8,8 +8,8 @@ defmodule AshA2A.TaskStore.Ash do
   and `payload` (the task struct, `:term`), plus a `namespace` column holding
   the store `ref`. Push configs live in `AshA2A.TaskStore.Ash.PushRow`.
 
-  Data layer: `Ash.DataLayer.Ets`. mix.exs lists no `ash_postgres` or
-  `ash_sqlite`, so the resources use the ETS layer with the same shape a SQL
+  Data layer: `Ash.DataLayer.Ets`. mix.exs lists no SQL data layer,
+  so the resources use the ETS layer with the same shape a SQL
   layer would need; durability is therefore node-lifetime only.
 
   The ref is any string or atom naming the namespace. No process is needed.
@@ -126,7 +126,9 @@ defmodule AshA2A.TaskStore.Ash do
     # owner/context_id/status are pushed into the Ash query; Filter.apply keeps
     # the same filters (idempotent), the timestamp filter (inclusive, left in
     # Elixir), sorting, cursor and pagination.
-    ref |> all_tasks(opts) |> Task.Filter.apply(opts)
+    ref
+    |> all_tasks(opts)
+    |> Task.Filter.apply(AshA2A.Protocol.TaskStore.normalize_list_opts(opts))
   end
 
   # --- push configs ---
@@ -197,6 +199,10 @@ defmodule AshA2A.TaskStore.Ash do
       cond do
         expected != :any and expected != current ->
           {:error, :version_conflict}
+
+        # Terminal-state immutability: a stored terminal task never changes state.
+        terminal_immutable?(existing, task) ->
+          {:error, :terminal_immutable}
 
         # Stale write: a lower generation never overwrites a higher stored one
         # (no-op, `:ok`, version not bumped).
@@ -301,6 +307,11 @@ defmodule AshA2A.TaskStore.Ash do
        do: :namespace in fields and :task_id in fields
 
   defp conflict_error?(_), do: false
+
+  defp terminal_immutable?(%TaskRow{payload: %Task{} = stored}, %Task{} = incoming),
+    do: AshA2A.Protocol.TaskStore.terminal_immutable?(stored, incoming)
+
+  defp terminal_immutable?(_, _), do: false
 
   defp stale_generation?(%TaskRow{payload: %Task{generation: stored}}, %Task{generation: new})
        when is_integer(stored) and is_integer(new),

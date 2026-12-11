@@ -120,15 +120,34 @@ defmodule AshA2A.Authority.PEP do
 
   @doc """
   Pins an `AshA2A.Hilt.WorkOrder` identity digest as an anchor on the standing
-  assertion via `AshA2A.Hilt.WorkOrder.identity_digest/1`.
+  assertion via `AshA2A.Hilt.WorkOrder.identity_digest/1`, fail-closed on the
+  graph digest.
+
+  Refuses `{:error, :graph_digest_missing}` when the order carries no
+  `graph_digest`. When `opts[:subject_graph_digest]` is given it is checked
+  with `AshA2A.Hilt.WorkOrder.checkpoint_graph_digest/2`
+  (`{:error, :stale_graph_identity}` on mismatch, `:graph_digest_missing` if
+  the supplied value is `nil`). Returns `{:ok, identity_digest}` otherwise.
   """
   @spec pin_graph_digest(AshA2A.Hilt.WorkOrder.t(), keyword()) ::
-          {:ok, binary()} | {:error, term()}
+          {:ok, binary()} | {:error, :graph_digest_missing | :stale_graph_identity}
   def pin_graph_digest(%AshA2A.Hilt.WorkOrder{} = work_order, opts \\ [])
       when is_list(opts) do
-    digest = AshA2A.Hilt.WorkOrder.identity_digest(work_order)
-    _ = opts
-    {:ok, digest}
+    check =
+      case Keyword.fetch(opts, :subject_graph_digest) do
+        {:ok, subject_digest} ->
+          AshA2A.Hilt.WorkOrder.checkpoint_graph_digest(work_order.graph_digest, subject_digest)
+
+        :error when is_nil(work_order.graph_digest) ->
+          {:error, :graph_digest_missing}
+
+        :error ->
+          :ok
+      end
+
+    with :ok <- check do
+      {:ok, AshA2A.Hilt.WorkOrder.identity_digest(work_order)}
+    end
   end
 
   @doc """
