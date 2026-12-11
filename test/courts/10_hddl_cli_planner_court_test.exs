@@ -135,8 +135,11 @@ defmodule AshA2A.Courts.HddlCliPlannerCourtTest do
         tmp_dir: dir
       )
 
-    assert {:error, %{code: code}} = result
-    assert code in [:hddl_solve_error, :hddl_unsolved]
+    # The pinned ferroplan build reports an unsolvable pair as an `{"error": ...}`
+    # JSON object (hddl_cli exit 1), which HddlSolver classifies as
+    # :hddl_solve_error (same code the B4 bench pins for this fixture family).
+    assert {:error, %{"error" => message, code: :hddl_solve_error}} = result
+    assert is_binary(message) and message != ""
     assert hddl_inputs(dir) == []
   end
 
@@ -144,8 +147,10 @@ defmodule AshA2A.Courts.HddlCliPlannerCourtTest do
     result =
       HddlSolver.solve(@malformed_domain, @malformed_problem, cli_path: @cli_path, tmp_dir: dir)
 
-    assert {:error, %{code: code}} = result
-    assert code in [:hddl_solve_error, :hddl_unsolved, :non_json_stdout]
+    # hddl_cli maps every parse failure to `{"error": ...}` on stdout with exit 1
+    # (native/hddl_cli/src/main.rs), so the code is exactly :hddl_solve_error.
+    assert {:error, %{"error" => message, code: :hddl_solve_error}} = result
+    assert is_binary(message) and message != ""
     assert hddl_inputs(dir) == []
   end
 

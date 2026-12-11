@@ -327,7 +327,7 @@ defmodule AshA2A.Protocol.JSONRPC.Request do
   defp bad_generation?(_), do: false
 
   defp bad_nonneg?(nil), do: false
-  defp bad_nonneg?(v), do: not is_integer(v) or v < 0
+  defp bad_nonneg?(v), do: not is_integer(v) or v < 0 or v > 9_223_372_036_854_775_807
 
   defp bad_hl?(map) do
     case AshA2A.Protocol.JSONRPC.Request.history_length(map) do

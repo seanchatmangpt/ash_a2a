@@ -398,4 +398,104 @@ defmodule AshA2A.Courts.CommandBusAdmissionCourtTest do
                PPlan.admit(task_id, data_message(%{}), lease: signed)
     end
   end
+
+  # --- ifGenerationMatch: optimistic concurrency through the real agent ------------
+
+  describe "concurrent blocking continues with the same ifGenerationMatch" do
+    alias AshA2A.Protocol.Plug, as: ProtocolPlug
+
+    defp rpc(plug, body) do
+      conn =
+        Plug.Test.conn(:post, "/", Jason.encode!(body))
+        |> Plug.Conn.put_req_header("content-type", "application/json")
+        |> Plug.Conn.put_req_header("a2a-version", "1.1")
+        |> ProtocolPlug.call(plug)
+
+      Jason.decode!(conn.resp_body)
+    end
+
+    defp send_text(text, task \\ nil, configuration \\ %{}) do
+      {:ok, encoded} = AshA2A.Protocol.JSON.encode(AshA2A.Protocol.Message.new_user(text))
+
+      encoded =
+        if task,
+          do: encoded |> Map.put("taskId", task["id"]) |> Map.put("contextId", task["contextId"]),
+          else: encoded
+
+      %{
+        "jsonrpc" => "2.0",
+        "id" => unique("rpc"),
+        "method" => "message/send",
+        "params" => %{"message" => encoded, "configuration" => configuration}
+      }
+    end
+
+    defp get_task(plug, task_id) do
+      request = %{
+        "jsonrpc" => "2.0",
+        "id" => unique("get"),
+        "method" => "tasks/get",
+        "params" => %{"id" => task_id}
+      }
+
+      assert %{"result" => task} = rpc(plug, request)
+      task
+    end
+
+    defp generation(task) do
+      case task["generation"] do
+        n when is_integer(n) -> n
+        s when is_binary(s) -> String.to_integer(s)
+      end
+    end
+
+    test "exactly one wins; the other is task_generation_mismatch (-32010) and appends nothing" do
+      agent = :"c04_gen_agent_#{System.unique_integer([:positive])}"
+      start_supervised!({AshA2A.Test.EventJournalFixture.Agent, name: agent})
+
+      plug =
+        ProtocolPlug.init(
+          agent: agent,
+          base_url: "http://x/a2a",
+          authorize_task: :allow_all,
+          allow_anonymous: true
+        )
+
+      assert %{"result" => created} = rpc(plug, send_text("hello"))
+      task = created["task"] || created
+      assert task["id"]
+
+      start = get_task(plug, task["id"])
+      guard = generation(start)
+
+      request = send_text("more", task, %{"ifGenerationMatch" => guard})
+
+      responses =
+        1..2
+        |> Enum.map(fn _ -> Elixir.Task.async(fn -> rpc(plug, request) end) end)
+        |> Enum.map(&Elixir.Task.await(&1, 10_000))
+
+      winners = Enum.filter(responses, &Map.has_key?(&1, "result"))
+
+      losers =
+        Enum.filter(responses, fn
+          %{"error" => %{"code" => -32_010}} -> true
+          _ -> false
+        end)
+
+      assert length(winners) == 1, inspect(responses)
+      assert length(losers) == 1, inspect(responses)
+      assert [%{"error" => %{"message" => "Task generation mismatch"}}] = losers
+
+      final = get_task(plug, task["id"])
+      assert generation(final) > guard
+
+      follow_ups =
+        for %{"parts" => parts} <- final["history"] || [],
+            %{"text" => "more"} <- parts,
+            do: :sent
+
+      assert follow_ups == [:sent]
+    end
+  end
 end

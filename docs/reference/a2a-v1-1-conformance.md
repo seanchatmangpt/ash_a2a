@@ -2,10 +2,16 @@
 
 Standing: PARTIAL_ALIVE (17 of 17 rows CONFORMANT, 0 GAP; `mix test.v1_1` 132 passed / 0 failed; `mix ash_a2a.sim --parity --strict` 1076 pass / 0 fail across 12/12 RPCs on 2026-11-24; no upstream v1.1 TCK verdict exists)
 
-Target: A2A v1.1.0 (upstream tag `v1.1.0-rc`; not yet a GitHub release). Corpus:
-`priv/a2a_v1_1_spec_corpus/a2a.proto`, SHA-256
-`8d9c363f8654205780654306af307355a7a34dcf96a8e221caf251268deab127`, byte-equal to upstream
-`a2aproject/a2a` tag `v1.1.0-rc` `specification/a2a.proto` (see Evidence). A2A v1.0.1
+Target: an opt-in DRAFT extension of A2A v1.0.x, not a published spec. The published
+upstream spec is v1.0.0 / v1.0.1. A v1.1.0 release-candidate tag (2026-10-29) is reported by
+one secondary source and is not confirmed on GitHub releases. The generation / timeline /
+`ifGenerationMatch` items come from SDK tracker issues (a2a-rs epic #633, spec PR #2411 on
+`dev-1.1`), and `SendLiveMessage` is an unmerged proposal (PRs #1549, #1975, #2153; epic
+#1995). Corpus: `priv/a2a_v1_1_spec_corpus/a2a.proto`, SHA-256
+`8d9c363f8654205780654306af307355a7a34dcf96a8e221caf251268deab127`. Upstream byte equality
+was NOT verified and no upstream commit SHA is recorded (KD-V11-03 in
+[known divergences](v1-1-known-divergences.md); hashes in
+[proto provenance](proto-provenance.md)). A2A v1.0.1
 remains supported ([v1.0 statement](a2a-v1-conformance.md)); v0.3 is decode-only
 legacy.
 

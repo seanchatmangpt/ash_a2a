@@ -446,6 +446,23 @@ defmodule AshA2A.A2ATransport.Plug do
             Response.error(req.id, Error.invalid_params("\"pageToken\" is invalid"))
           )
 
+        {:error, :invalid_filter} ->
+          commit_list_refusal(
+            :refused_structure,
+            :invalid_filter,
+            principal,
+            {:list, principal},
+            -32_602
+          )
+
+          send_json(
+            conn,
+            Response.error(
+              req.id,
+              Error.invalid_params("\"statusTimestampAfter\" is invalid")
+            )
+          )
+
         {:error, :unsupported} ->
           # Bare `AshA2A.Protocol.Agent` — the typed (non-lethal) branch of
           # the same refusal the `catch :exit` backstop answers below. Note the
@@ -609,26 +626,33 @@ defmodule AshA2A.A2ATransport.Plug do
   defp stream(conn, req, opts, push_config) do
     case AshA2A.Protocol.JSON.decode(req.params["message"], :message) do
       {:ok, message} ->
-        call_opts =
-          req.params
-          |> call_opts(resolved_metadata(conn, opts))
-          |> put_fallback(:task_id, message.task_id)
-          |> put_fallback(:context_id, message.context_id)
+        case call_opts(req.params, resolved_metadata(conn, opts)) do
+          {:ok, base_opts} ->
+            call_opts =
+              base_opts
+              |> put_fallback(:task_id, message.task_id)
+              |> put_fallback(:context_id, message.context_id)
 
-        on_task =
-          if push_config,
-            do: fn task -> PushConfigRPC.attach_inline(task.id, push_config, ctx(conn, opts)) end,
-            else: nil
+            on_task =
+              if push_config,
+                do: fn task ->
+                  PushConfigRPC.attach_inline(task.id, push_config, ctx(conn, opts))
+                end,
+                else: nil
 
-        SSE.stream_message(
-          conn,
-          opts.transport,
-          opts.a2a.agent,
-          message,
-          req.id,
-          call_opts,
-          Keyword.put(opts.sse, :on_task, on_task)
-        )
+            SSE.stream_message(
+              conn,
+              opts.transport,
+              opts.a2a.agent,
+              message,
+              req.id,
+              call_opts,
+              Keyword.put(opts.sse, :on_task, on_task)
+            )
+
+          {:error, error} ->
+            send_json(conn, Response.error(req.id, error))
+        end
 
       {:error, reason} ->
         send_json(
@@ -835,17 +859,31 @@ defmodule AshA2A.A2ATransport.Plug do
 
   # `configuration.ifGenerationMatch` (v1.1, an int64: a number or a decimal
   # string), so the streaming send enforces it like the blocking one.
+  # Present-but-malformed is REFUSED (`:error`), never coerced to "no guard".
+  @max_int64 9_223_372_036_854_775_807
+
   defp if_generation_match(%{"configuration" => %{"ifGenerationMatch" => value}}) do
     case value do
-      n when is_integer(n) -> n
-      s when is_binary(s) -> with {n, ""} <- Integer.parse(s), do: n, else: (_ -> nil)
-      _ -> nil
+      nil -> {:ok, nil}
+      n when is_integer(n) and n >= 0 and n <= @max_int64 -> {:ok, n}
+      s when is_binary(s) -> parse_generation(Integer.parse(s))
+      _ -> :error
     end
   end
 
-  defp if_generation_match(_params), do: nil
+  defp if_generation_match(_params), do: {:ok, nil}
+
+  defp parse_generation({n, ""}) when n >= 0 and n <= @max_int64, do: {:ok, n}
+  defp parse_generation(_other), do: :error
 
   defp call_opts(params, metadata) do
+    case if_generation_match(params) do
+      {:ok, generation} -> {:ok, build_call_opts(params, metadata, generation)}
+      :error -> {:error, Error.invalid_params("\"ifGenerationMatch\" must be a non-negative integer")}
+    end
+  end
+
+  defp build_call_opts(params, metadata, generation) do
     metadata =
       if is_map(params["metadata"]) do
         client =
@@ -862,7 +900,7 @@ defmodule AshA2A.A2ATransport.Plug do
     []
     |> put_some(:task_id, params["id"])
     |> put_some(:context_id, params["contextId"])
-    |> put_some(:if_generation_match, if_generation_match(params))
+    |> put_some(:if_generation_match, generation)
     |> put_some(:metadata, if(metadata == %{}, do: nil, else: metadata))
   end
 

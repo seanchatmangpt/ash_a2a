@@ -291,7 +291,7 @@ defmodule AshA2A.Transport.Runtime do
     # monitored worker — the pplan unit included).
     handler =
       case Keyword.get(config, :adapter) do
-        :pplan -> fn -> pplan_reply(message, task, config) end
+        :pplan -> fn -> pplan_reply(module, message, task, config) end
         _local -> fn -> run_handler(module, message, context(task)) end
       end
 
@@ -1013,6 +1013,10 @@ defmodule AshA2A.Transport.Runtime do
     Enum.reduce(in_flight(), state, fn {_token, {_mref, _from, task_id, _wire?}}, acc ->
       case Map.fetch(acc.tasks, task_id) do
         {:ok, %{status: %{state: :working} = status} = task} ->
+          # Deliberately NO generation bump: a lease refresh is not a
+          # state-changing mutation (spec 3.2.7 bumps only on status/message/
+          # artifact changes) and bumping would spuriously invalidate every
+          # client's ifGenerationMatch guard and desync the timeline.
           beat = %{task | status: %{status | timestamp: DateTime.utc_now()}}
 
           case State.put_task_checked(acc, beat) do
@@ -1133,8 +1137,14 @@ defmodule AshA2A.Transport.Runtime do
   # reply shapes `apply_reply/2` understands. `AshA2A.Execution.PPlan`
   # fail-closes with `{:error, {:unsupported, :ash_pplan}}` when the optional
   # dependency is absent, so this path never raises for a missing dep.
-  defp pplan_reply(message, task, config) do
-    result = AshA2A.Execution.PPlan.run(task.id, message, config)
+  defp pplan_reply(module, message, task, config) do
+    result =
+      AshA2A.Execution.PPlan.run(
+        task.id,
+        message,
+        with_dispatched_skill(module, message, config)
+      )
+
     map_pplan_result(result)
   rescue
     exception ->
@@ -1142,6 +1152,51 @@ defmodule AshA2A.Transport.Runtime do
   catch
     kind, reason ->
       {:error, SafeError.internal(:internal_error, {:pplan_caught, kind, reason})}
+  end
+
+  # Resolves the skill this message dispatches to (metadata `:skill`/`"skill"`,
+  # else the sole skill of the index) against the agent's bound
+  # resource-or-domain, and injects it as the pplan `:skill` opt so
+  # `supports_input_required?: :auto` resolves on the real dispatch path. The
+  # bound resource-or-domain comes from the agent module's
+  # `__ash_a2a_resource_or_domain__/0` (emitted by `use AshA2A.Agent`) or an
+  # explicit `:resource_or_domain` pplan opt.
+  # Anything unresolvable leaves opts untouched (Await stays FAIL-CLOSED);
+  # an explicit `:skill` opt is never overridden.
+  defp with_dispatched_skill(module, message, config) do
+    pplan = Keyword.get(config, :pplan)
+
+    with true <- is_list(pplan) and Keyword.keyword?(pplan),
+         false <- Keyword.has_key?(pplan, :skill),
+         domain when is_atom(domain) and not is_nil(domain) <-
+           Keyword.get(pplan, :resource_or_domain) || agent_domain(module),
+         {:ok, name} <- dispatched_skill_name(domain, message),
+         {:ok, skill} <- AshA2A.Info.skill(domain, name) do
+      Keyword.put(config, :pplan, Keyword.put(pplan, :skill, skill))
+    else
+      _ -> config
+    end
+  end
+
+  defp agent_domain(module) do
+    if Code.ensure_loaded?(module) and function_exported?(module, :__ash_a2a_resource_or_domain__, 0),
+      do: module.__ash_a2a_resource_or_domain__(),
+      else: nil
+  end
+
+  defp dispatched_skill_name(domain,%AshA2A.Protocol.Message{metadata: metadata}) do
+    metadata = if is_map(metadata), do: metadata, else: %{}
+
+    case AshA2A.MetadataKey.get(metadata, :skill) do
+      nil ->
+        case AshA2A.Info.capability_index(domain) do
+          [%AshA2A.Skill{name: name}] -> {:ok, name}
+          _ -> :error
+        end
+
+      name ->
+        {:ok, name}
+    end
   end
 
   # Every `AshA2A.Execution.PPlan.run/3` result shape maps to a typed,
@@ -1157,6 +1212,12 @@ defmodule AshA2A.Transport.Runtime do
 
   defp map_pplan_result({:ok, %{state: :canceled, detail: detail}}),
     do: {:canceled, [to_part(%{pplan_run: detail})]}
+
+  # A provider policy refusal (`{:refused, reason}`) is terminal A2A
+  # `:rejected`: `{:forbidden, _}` is an admission refusal, so `apply_reply/2`
+  # lands the task `:rejected`, never `:failed`.
+  defp map_pplan_result({:ok, %{state: :rejected, detail: detail}}),
+    do: {:error, {:forbidden, {:pplan_refused, detail}}}
 
   defp map_pplan_result({:ok, %{state: :failed, detail: detail}}),
     do: {:error, {:pplan_run_failed, detail}}
@@ -1177,8 +1238,16 @@ defmodule AshA2A.Transport.Runtime do
   defp map_pplan_result({:error, reason}), do: {:error, {:pplan, reason}}
   defp map_pplan_result(other), do: {:error, {:pplan, {:unexpected_result, other}}}
 
+  defp to_part(%AshA2A.Blob{} = blob), do: AshA2A.Blob.to_part(blob)
   defp to_part(detail) when is_map(detail), do: AshA2A.Protocol.Part.Data.new(detail)
+
   defp to_part(detail), do: AshA2A.Protocol.Part.Data.new(%{result: detail})
+
+  defp blob_to_part(%AshA2A.Blob{} = blob), do: AshA2A.Blob.to_part(blob)
+  defp blob_to_part(other), do: other
+
+  defp blobs_to_parts(parts) when is_list(parts), do: Enum.map(parts, &blob_to_part/1)
+  defp blobs_to_parts(other), do: other
 
   @doc false
   @spec in_flight_count() :: non_neg_integer()
@@ -1206,15 +1275,21 @@ defmodule AshA2A.Transport.Runtime do
 
   defp safe_handle(module, message, ctx) do
     case module.handle_message(message, ctx) do
-      {tag, parts} = reply when tag in [:reply, :message, :input_required] ->
+      {tag, parts} when tag in [:reply, :message, :input_required] ->
         # A reply that is not a list of A2A parts is the agent's fault:
         # InvalidAgentResponseError (-32006), never an internal error.
+        # `%AshA2A.Blob{}` entries become inline-bytes File parts first.
+        parts = blobs_to_parts(parts)
+
         case AshA2A.Protocol.AgentReply.validate_parts(parts) do
-          :ok -> reply
+          :ok -> {tag, parts}
           {:error, detail} -> {:invalid_agent_response, detail}
         end
 
-      {tag, _} = reply when tag in [:stream, :error] ->
+      {:stream, enum} ->
+        {:stream, Stream.map(enum, &blob_to_part/1)}
+
+      {:error, _} = reply ->
         reply
 
       other ->

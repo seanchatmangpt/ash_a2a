@@ -1,10 +1,17 @@
 # A2A v1.0 Conformance Statement
 
 What `ash_a2a` claims, and does not claim, about the A2A protocol v1.0.1
-(wire-compatible with v1.0.0) wire contract. Every status below is
-backed by an executed Chicago-style court (real codecs, real agents,
-real HTTP conns, zero mocks) in this repository's test suite. Where reality diverges from the specification,
-the divergence is pinned as a `PARTIAL` or `GAP` row, not papered over.
+(wire-compatible with v1.0.0) wire contract.
+
+**Standing: UNVERIFIED for the claims table.** Commit `bc852d8d` deleted the
+1168-file test suite whose courts backed rows 1-29 below and replaced it with
+18 Chicago courts under `test/courts/` (492 tests). Verified by reading
+`test/courts/` and `test/`: no `test/ash_a2a_v1_*` file exists any more. A row
+is `CONFORMANT` only if a live court in `test/courts/` covers it. After that
+commit no row meets that bar, so rows are `UNVERIFIED (no live court)` (the
+requirement text is retained; the former court is cited as history), or
+`PARTIAL` where a live court covers part of the row. Where reality diverges
+from the specification, the divergence is pinned as a `PARTIAL` or `GAP` row.
 
 ## Scope
 
@@ -17,8 +24,7 @@ the divergence is pinned as a `PARTIAL` or `GAP` row, not papered over.
   v1.0.1 clarifications were audited; rows touched by them are
   re-verified only when a court says so.
 - Code now emits `protocolVersion` 1.1 and accepts `A2A-Version` 0.3/1.0/1.1; this
-  statement's rows are witnessed at the v1.0 level. Their courts were re-run on 2026-11-16
-  (see "Re-run of the row courts" under Verification); v1.1 rows live in
+  statement's rows were witnessed at the v1.0 level by the deleted suite; v1.1 rows live in
   `a2a-v1-1-conformance.md`.
 - A2A 0.3 is legacy/compat only (accepted for interop, not a conformance
   target).
@@ -29,140 +35,113 @@ the divergence is pinned as a `PARTIAL` or `GAP` row, not papered over.
   owned `AshA2A.A2ATransport.Plug` — the same surface documented in
   [A2A endpoint contract](a2a-endpoint-contract.md).
 - Out of scope for this statement: push-notification delivery and
-  `tasks/resubscribe` replay (owned-transport features with their own
-  transport tests, not v1 conformance courts), and the gRPC binding
-  (served by `AshA2A.Transport.GRPC.Server`, which landed after these
-  courts ran — see [What is not claimed](#what-is-not-claimed)).
+  `tasks/resubscribe` replay, and the gRPC binding (served by
+  `AshA2A.Transport.GRPC.Server`; see [What is not claimed](#what-is-not-claimed)).
+
+## Live court inventory
+
+The live suite is the 18 files `test/courts/01_*` .. `18_*` (file count read
+from disk; the 492-test count was supplied by the coordinator and not re-run
+by this lane). Courts relevant to the wire contract, read from disk:
+
+- `test/courts/03_langsec_wire_quarantine_court_test.exs` — JSON-RPC request
+  validation (parse errors, `-32600`, `-32601`, oversize and nesting bounds,
+  each leaving no task), gRPC framing and status mapping, HTTP+JSON hostile
+  requests, bearer JWT/API-key/mTLS validators, and a static no-atom-minting
+  scan of `lib/ash_a2a/protocol`.
+- `test/courts/02_spark_skill_projection_court_test.exs` — Spark DSL to skill
+  projection, agent card wire members, card signing round trip.
+- `test/courts/06_task_store_statemachine_court_test.exs` — task state machine
+  terminal refusal over the real store backends.
+- `test/courts/13_semantic_court_test.exs`, `14_graphlaw_court_test.exs`,
+  `15_consequence_kernel_court_test.exs`, `16_sa2a_ontology_court_test.exs`,
+  `17_c2_control_court_test.exs` — semantic/authority surfaces, not the A2A
+  wire rows below.
 
 ## Conformance claims
 
-Legend: `CONFORMANT` — the court passes against the spec requirement.
-`PARTIAL` — implemented, but the observed wire behavior differs from or
-exceeds the spec in a pinned way. `GAP` — the spec requirement is not
-met. "Court" is the specific test in the cited file.
+Legend: `CONFORMANT` — a live court passes against the spec requirement.
+`PARTIAL` — a live court covers part of the row, or the observed wire
+behavior differs from the spec in a pinned way. `GAP` — the spec requirement
+is not met. `UNVERIFIED (no live court)` — the court that once backed the row
+was deleted in `bc852d8d` and no live court covers it; the row makes no
+current claim. "Former court" names the deleted file (does not exist on disk).
 
 | # | Spec requirement (A2A v1.0) | Status | Court / pinned reality |
 | --- | --- | --- | --- |
-| 1 | Parts carry exactly one content member, no `kind` discriminator (App. A.2.1); survive a JSON round-trip | CONFORMANT | `test/ash_a2a_v1_conformance_test.exs` court 1 — text+data parts, `Jason` round-trip to identical structs |
-| 2 | Events encode as a single-member `StreamResponse` oneof with no `kind` and no `final`; finality reconstructed from terminal states | CONFORMANT | same file, court 2 — all 6 terminal states decode `final == true`, all 3 non-terminal states do not; legacy `final: true` frames still decode (decode-only tolerance) |
-| 3 | A2A error codes serialize `google.rpc.ErrorInfo` in `data` (§3.3.2/9.5); no double-wrap | CONFORMANT | same file, court 3 — `-32001..-32004`, `-32602`; relay re-wrap is a no-op; `-32603` keeps free-form data |
-| 4 | Agent card v1.0 shape (§8.2): `supportedInterfaces`, no top-level `url`/`protocolVersion` | CONFORMANT | same file, court 4 — real card served by a real `GET /.well-known/agent-card.json` on `AshA2A.Protocol.Plug` |
-| 5 | Multi-turn: `message/send` parks in `TASK_STATE_INPUT_REQUIRED`; follow-up on the same `taskId` completes (§7.6) | CONFORMANT | same file, court 5 — real two-turn task, `tasks/get` positive control; a follow-up still missing the argument stays parked |
-| 6 | `tasks/list` cursor pagination: `nextPageToken` always present, `""` terminates; pages have no overlap and no gap; `totalSize` counts matches pre-pagination | CONFORMANT | `test/ash_a2a_v1_pagination_test.exs` court A — 3-page sweep over 5 tasks, exact set equality, filter+pagination composition in court C |
-| 7 | `pageSize` integer 1..100; out-of-range refused `-32602` naming the field | CONFORMANT | same file, court B — 0 and 101 refused, 1 and 100 accepted |
-| 8 | `historyLength` on `tasks/get`: last-N truncation; unset = full history; `0` omits the `history` member; negative refused `-32602` | CONFORMANT | same file, court D |
-| 9 | Unknown `status` value and non-string values refused `-32602` | CONFORMANT | same file, court E |
-| 10 | Cancel a COMPLETED task → `-32002 TaskNotCancelable` | CONFORMANT | `test/ash_a2a_v1_cancellation_test.exs` court (a) — `tasks/get` before/after shows the refusal changed nothing |
-| 11 | Cancel an UNKNOWN task id → `-32001 TaskNotFound` | CONFORMANT | same file, court (c) — indistinguishable from `tasks/get` on the same id (§9.5 parity) |
-| 12 | Cancel a non-terminal INPUT_REQUIRED task succeeds → `TASK_STATE_CANCELED` | CONFORMANT | same file, court (d) — cancel succeeds, `tasks/get` and `tasks/list` agree; a follow-up message is refused `-32004` (spec silent; pinned) |
-| 13 | Chunked streaming: one stable `artifactId` across chunk frames, `append: true` on chunks 2..N, `lastChunk: true` on the final chunk only | CONFORMANT | `test/ash_a2a_v1_artifact_streaming_test.exs` court (a)/(c) — 3-chunk stream emits exactly 5 frames; `append`/`lastChunk` are emitter-set, not codec-only |
-| 14 | The completed task carries the accumulated artifact with parts in stream order | CONFORMANT | same file, court (b) — all chunks folded into one artifact, `["chunk 1", "chunk 2", "chunk 3"]` |
-| 15 | A non-streaming reply is one artifact in one frame: `append` absent, `lastChunk: true` (it is the artifact's final chunk) | CONFORMANT | same file, court (d) |
-| 16 | `append`/`lastChunk` are wire booleans, round-trip through the codec for every combination | CONFORMANT | same file, court (e) — all 4 boolean combinations plus both-keys-absent decode-to-nil |
-| 17 | Client-supplied `contextId` honored on turn 1 and preserved on every response; inferred from the task when omitted (§3.4.1/§4.1.4) | CONFORMANT | `test/ash_a2a_v1_context_continuity_test.exs` court (b) — echoed verbatim across 3 turns, including a turn-3 follow-up with no `contextId` |
-| 18 | Conversations with different `contextId`s never see each other's history | CONFORMANT | same file, court (c) — interleaved turns, action-observed `prior_turns` counts (3 vs 5) prove isolation |
-| 19 | `Task.history` accumulates every prior user+agent message in order | CONFORMANT | same file, court (e) — role sequences `user agent` → `user agent user agent` → 6-message thread, content-asserted |
-| 20 | Cancel idempotency (§3.3.1): repeat cancellation has the same effect; a repeat MAY return `TaskNotFound` after purge | CONFORMANT | `test/ash_a2a_v1_cancellation_test.exs` court (e) — the second cancel of an already-canceled task is idempotent success: 200 with the canceled task, and `:ok` at the agent GenServer surface; only an already-terminal non-canceled task still refuses `-32002` |
-| 21 | In-flight cancel: the server attempts cancellation, success not guaranteed (§3.1.5) | IMPLEMENTED | `AshA2A.Agent` path: `AshA2A.Transport.Runtime.cancel_in_flight/3` runs the cancel hook, persists `:canceled`, kills the worker and answers the pending send with the canceled task; `test/ash_a2a_v1_cancellation_test.exs` court (b) asserts this over the wire, court (b') the opt-in `execution: [cancel_in_flight: :refuse]` `-32002`. `AshA2A.Protocol.Agent` path: `interrupt_task_worker/2` in `lib/ash_a2a/protocol/agent.ex` kills the default-path worker after the canceled task is persisted; `test/ash_a2a_protocol_agent_inflight_cancel_test.exs`. W2-03: opt-in `admit_first: true` (+ `notify: pid`) on `AshA2A.Protocol.Agent.call/3` persists a fresh send as a task before its worker starts, so `tasks/get` sees it and cancel by id interrupts it; the owner-gated `handle_cancel` refuses another identity (same test file). Remaining: it is opt-in and no transport sets it, so a default wire `message/send` is still stored only when its worker finishes (the client does not know the id until then); custom `handle_cancel/1` hooks that do not stop their own side effects are still best effort |
-| 22 | `tasks/list` request shape per `ListTasksRequest` | PARTIAL (the gRPC leg is not driven through a live gRPC server) | Lane W2-09: one shared validator `AshA2A.Protocol.ListTasksParams.validate/1` (`lib/ash_a2a/protocol/list_tasks_params.ex`) refuses wrong-typed or out-of-range `pageSize`, `historyLength`, `timelineLength`, `includeArtifacts`, `contextId`, `pageToken`, `status` and `statusTimestampAfter`; it is called from `JSONRPC.Request.validate_params/1` (-32602), the HTTP+JSON `GET /tasks` handler (400 INVALID_ARGUMENT; `includeArtifacts` now only `true`/`false`, other values are refused instead of read as false) and `JSON.decode_list_tasks_request/1` (`{:error, {:invalid_params, msg}}`). The gRPC `ListTasks` path reaches the same validator through `Dispatch` -> `JSONRPC.handle/3` (INVALID_ARGUMENT 3); `grpc/server.ex` was not edited. Test: `test/ash_a2a/protocol/list_tasks_params_bindings_test.exs` (table-driven through the real JSON-RPC plug, HTTP+JSON plug and gRPC dispatch). Remaining: the gRPC test drives `Dispatch.call/4`, not a live gRPC server; proto-typed fields cannot arrive wrong-typed over the real wire. Correction: `historyLength` IS a real `ListTasksRequest` field upstream; response `pageSize` echoes the requested cap (`authorize_task_list` in `lib/ash_a2a/protocol/plug.ex`) |
-| 23 | Final merged artifact id equals the emitted chunk-sequence id | CONFORMANT | `test/ash_a2a_v1_artifact_streaming_test.exs` court (c) — the fold reuses the pre-minted `:stream_artifact_id` end to end (`lib/ash_a2a/protocol/agent.ex` `stream_done`, `lib/ash_a2a/a2a_transport/plug.ex` `stream_parts`); the court asserts `final_id == hd(chunk_ids)` |
-| 24 | Agents MUST reject messages with mismatching `contextId` and `taskId` (§3.4.3/§4.1.4) | CONFORMANT | `test/ash_a2a_v1_context_continuity_test.exs` court (d) — a non-empty request `contextId` differing from the stored one is refused with the typed `-32001` not-found envelope, indistinguishable from an unknown task (§9.5 parity); `tasks/get` agrees the task was never touched |
-| 25 | Agents MAY generate a new `contextId` when the message omits one (§3.4.1) | CONFORMANT | same file, court (a) — the server mints `ctx-` + 128 CSPRNG bits (`AshA2A.Transport.Runtime.secure_context_id/0`), non-empty and stable across follow-ups |
-| 26 | `TASK_STATE_REJECTED` reachable through the wire | CONFORMANT | `test/ash_a2a_v1_rejected_state_test.exs` — real producer path: authority-gate and capability-resolution refusals land the task terminal `:rejected` with a redacted reason, persisted in the agent's real state, encodes as `TASK_STATE_REJECTED`, wire round-trip, follow-up refused `-32004` |
-| 27 | Auth scheme matching is case-insensitive (RFC 7235 §2.1): only `bearer`/`basic` (any case) are extracted; unknown scheme labels still challenge | CONFORMANT | `test/ash_a2a_v1_auth_challenge_test.exs` — lowercase `bearer` and mixed-case `BeArEr` (and lowercase `basic`) prefixes authenticate; `Xauth` still 401s with the `Bearer` challenge |
-| 28 | A 401 with multiple applicable schemes carries a challenge for EACH scheme (RFC 7235 §3.1) | CONFORMANT | same file — the OR-requirement court asserts two per-scheme `WWW-Authenticate` headers (`Bearer` + `Basic`) appended, not one replacing the other |
-| 29 | A raising auth verify callback fails CLOSED: the caller sees a generic 401, exception detail never on the wire | CONFORMANT | same file — a verify callback that raises yields a halted 401 with the exact `Bearer` challenge; the response body never contains the exception text (`safe_verify/4` in `lib/ash_a2a/protocol/plug/auth.ex`) |
+| 1 | Parts carry exactly one content member, no `kind` discriminator (App. A.2.1); survive a JSON round-trip | UNVERIFIED (no live court) | Former court `test/ash_a2a_v1_conformance_test.exs` court 1 (deleted) |
+| 2 | Events encode as a single-member `StreamResponse` oneof with no `kind` and no `final`; finality reconstructed from terminal states | UNVERIFIED (no live court) | Former court: same deleted file, court 2 |
+| 3 | A2A error codes serialize `google.rpc.ErrorInfo` in `data` (§3.3.2/9.5); no double-wrap | UNVERIFIED (no live court) | Former court: same deleted file, court 3. Live court 03 pins JSON-RPC `-32700`/`-32600`/`-32601` refusals only, not ErrorInfo `data` |
+| 4 | Agent card v1.0 shape (§8.2): `supportedInterfaces`, no top-level `url`/`protocolVersion` | PARTIAL | `test/courts/02_spark_skill_projection_court_test.exs` test "wire projection carries the A2A v1 required fields" — encoded card has `name description version skills capabilities defaultInputModes defaultOutputModes supportedInterfaces`, non-empty `supportedInterfaces` with binary `url`. Not covered: absence of top-level `url`/`protocolVersion`, and serving through a real `GET /.well-known/agent-card.json` (former court deleted) |
+| 5 | Multi-turn: `message/send` parks in `TASK_STATE_INPUT_REQUIRED`; follow-up on the same `taskId` completes (§7.6) | UNVERIFIED (no live court) | Former court: same deleted file, court 5 |
+| 6 | `tasks/list` cursor pagination: `nextPageToken` always present, `""` terminates; pages have no overlap and no gap; `totalSize` counts matches pre-pagination | UNVERIFIED (no live court) | Former court `test/ash_a2a_v1_pagination_test.exs` court A/C (deleted) |
+| 7 | `pageSize` integer 1..100; out-of-range refused `-32602` naming the field | UNVERIFIED (no live court) | Former court: same deleted file, court B |
+| 8 | `historyLength` on `tasks/get`: last-N truncation; unset = full history; `0` omits the `history` member; negative refused `-32602` | UNVERIFIED (no live court) | Former court: same deleted file, court D |
+| 9 | Unknown `status` value and non-string values refused `-32602` | UNVERIFIED (no live court) | Former court: same deleted file, court E |
+| 10 | Cancel a COMPLETED task → `-32002 TaskNotCancelable` | UNVERIFIED (no live court) | Former court `test/ash_a2a_v1_cancellation_test.exs` court (a) (deleted) |
+| 11 | Cancel an UNKNOWN task id → `-32001 TaskNotFound` | UNVERIFIED (no live court) | Former court: same deleted file, court (c) |
+| 12 | Cancel a non-terminal INPUT_REQUIRED task succeeds → `TASK_STATE_CANCELED` | UNVERIFIED (no live court) | Former court: same deleted file, court (d) |
+| 13 | Chunked streaming: one stable `artifactId` across chunk frames, `append: true` on chunks 2..N, `lastChunk: true` on the final chunk only | UNVERIFIED (no live court) | Former court `test/ash_a2a_v1_artifact_streaming_test.exs` court (a)/(c) (deleted) |
+| 14 | The completed task carries the accumulated artifact with parts in stream order | UNVERIFIED (no live court) | Former court: same deleted file, court (b) |
+| 15 | A non-streaming reply is one artifact in one frame: `append` absent, `lastChunk: true` | UNVERIFIED (no live court) | Former court: same deleted file, court (d) |
+| 16 | `append`/`lastChunk` are wire booleans, round-trip through the codec for every combination | UNVERIFIED (no live court) | Former court: same deleted file, court (e) |
+| 17 | Client-supplied `contextId` honored on turn 1 and preserved on every response; inferred from the task when omitted (§3.4.1/§4.1.4) | UNVERIFIED (no live court) | Former court `test/ash_a2a_v1_context_continuity_test.exs` court (b) (deleted) |
+| 18 | Conversations with different `contextId`s never see each other's history | UNVERIFIED (no live court) | Former court: same deleted file, court (c) |
+| 19 | `Task.history` accumulates every prior user+agent message in order | UNVERIFIED (no live court) | Former court: same deleted file, court (e) |
+| 20 | Cancel idempotency (§3.3.1): repeat cancellation has the same effect; a repeat MAY return `TaskNotFound` after purge | UNVERIFIED (no live court) | Former court `test/ash_a2a_v1_cancellation_test.exs` court (e) (deleted) |
+| 21 | In-flight cancel: the server attempts cancellation, success not guaranteed (§3.1.5) | UNVERIFIED (no live court) | Implementation exists (`AshA2A.Transport.Runtime.cancel_in_flight/3`, `interrupt_task_worker/2` in `lib/ash_a2a/protocol/agent.ex`; opt-in `admit_first: true`) but its former courts (`test/ash_a2a_v1_cancellation_test.exs` courts (b)/(b'), `test/ash_a2a_protocol_agent_inflight_cancel_test.exs`) are deleted. Remaining as before: opt-in, no transport sets it; custom `handle_cancel/1` hooks are best effort |
+| 22 | `tasks/list` request shape per `ListTasksRequest` | UNVERIFIED (no live court) | Implementation: one shared validator `AshA2A.Protocol.ListTasksParams.validate/1` (`lib/ash_a2a/protocol/list_tasks_params.ex`) called from JSON-RPC, HTTP+JSON and gRPC dispatch. Former court `test/ash_a2a/protocol/list_tasks_params_bindings_test.exs` is deleted. The gRPC leg was never driven through a live gRPC server |
+| 23 | Final merged artifact id equals the emitted chunk-sequence id | UNVERIFIED (no live court) | Former court `test/ash_a2a_v1_artifact_streaming_test.exs` court (c) (deleted) |
+| 24 | Agents MUST reject messages with mismatching `contextId` and `taskId` (§3.4.3/§4.1.4) | UNVERIFIED (no live court) | Former court `test/ash_a2a_v1_context_continuity_test.exs` court (d) (deleted) |
+| 25 | Agents MAY generate a new `contextId` when the message omits one (§3.4.1) | UNVERIFIED (no live court) | Former court: same deleted file, court (a) |
+| 26 | `TASK_STATE_REJECTED` reachable through the wire | UNVERIFIED (no live court) | Former court `test/ash_a2a_v1_rejected_state_test.exs` (deleted). Live court 06 covers terminal refusal in the task state machine, not the wire `TASK_STATE_REJECTED` encoding |
+| 27 | Auth scheme matching is case-insensitive (RFC 7235 §2.1): only `bearer`/`basic` (any case) are extracted; unknown scheme labels still challenge | UNVERIFIED (no live court) | Former court `test/ash_a2a_v1_auth_challenge_test.exs` (deleted). Live court 03 tests bearer JWT/API-key/mTLS validators and scheme routing ("API key, mTLS and scheme-routing validators refuse with typed codes"), not RFC 7235 case-insensitivity |
+| 28 | A 401 with multiple applicable schemes carries a challenge for EACH scheme (RFC 7235 §3.1) | UNVERIFIED (no live court) | Former court: same deleted file |
+| 29 | A raising auth verify callback fails CLOSED: the caller sees a generic 401, exception detail never on the wire | UNVERIFIED (no live court) | Former court: same deleted file (`safe_verify/4` in `lib/ash_a2a/protocol/plug/auth.ex`) |
+
+Totals (read from the table above): 0 CONFORMANT, 1 PARTIAL, 28 UNVERIFIED
+(no live court), 0 GAP. The previous totals line (27 CONFORMANT, 1
+IMPLEMENTED, 1 PARTIAL) described the deleted suite and is withdrawn.
 
 ## Verification
 
-<!-- rerun-2026-11-16:start -->
-### Re-run of the row courts (2026-11-16)
+### Historical re-run (2026-11-16), produced by the DELETED suite
 
-Elixir 1.20.4 / OTP 29.1.1, Postgres on `localhost:55432`. Commit `fea857b5a55fd94d32eb388de2bc218839a6d6aa` (`git rev-parse HEAD`)
-plus 1 uncommitted path in the working tree when the run started
-(`test/generation_gating_courts_test.exs`, not a court of this statement). Each cited file
-was run on its own with `--trace`. A row keeps its status only when the courts it names passed
-in this run; otherwise it is PARTIAL and names the failing test. Totals: 27 CONFORMANT, 1 IMPLEMENTED, 1 PARTIAL.
+On 2026-11-16, at commit `fea857b5a55fd94d32eb388de2bc218839a6d6aa`, each
+former court file was run on its own (Elixir 1.20.4 / OTP 29.1.1): 14 passed
+(`ash_a2a_v1_conformance_test`), 17 (`pagination`), 6 (`cancellation`), 7
+(`artifact_streaming`), 5 (`context_continuity`), 5 (`rejected_state`), 24
+(`auth_challenge`), 3 (`protocol_agent_inflight_cancel`), 37
+(`list_tasks_params_bindings`), all exit 0. Those files no longer exist, so
+this evidence is historical: it does not support any current standing and
+cannot be reproduced at the current tree. Per-row command repetition was
+removed from this document with the rows it supported.
 
-| # | Command and result | Status |
-| --- | --- | --- |
-| 1 | `mix test test/ash_a2a_v1_conformance_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 14 passed | CONFORMANT |
-| 2 | `mix test test/ash_a2a_v1_conformance_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 14 passed | CONFORMANT |
-| 3 | `mix test test/ash_a2a_v1_conformance_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 14 passed | CONFORMANT |
-| 4 | `mix test test/ash_a2a_v1_conformance_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 14 passed | CONFORMANT |
-| 5 | `mix test test/ash_a2a_v1_conformance_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 14 passed | CONFORMANT |
-| 6 | `mix test test/ash_a2a_v1_pagination_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 17 passed | CONFORMANT |
-| 7 | `mix test test/ash_a2a_v1_pagination_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 17 passed | CONFORMANT |
-| 8 | `mix test test/ash_a2a_v1_pagination_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 17 passed | CONFORMANT |
-| 9 | `mix test test/ash_a2a_v1_pagination_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 17 passed | CONFORMANT |
-| 10 | `mix test test/ash_a2a_v1_cancellation_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 6 passed | CONFORMANT |
-| 11 | `mix test test/ash_a2a_v1_cancellation_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 6 passed | CONFORMANT |
-| 12 | `mix test test/ash_a2a_v1_cancellation_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 6 passed | CONFORMANT |
-| 13 | `mix test test/ash_a2a_v1_artifact_streaming_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 7 passed | CONFORMANT |
-| 14 | `mix test test/ash_a2a_v1_artifact_streaming_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 7 passed | CONFORMANT |
-| 15 | `mix test test/ash_a2a_v1_artifact_streaming_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 7 passed | CONFORMANT |
-| 16 | `mix test test/ash_a2a_v1_artifact_streaming_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 7 passed | CONFORMANT |
-| 17 | `mix test test/ash_a2a_v1_context_continuity_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 5 passed | CONFORMANT |
-| 18 | `mix test test/ash_a2a_v1_context_continuity_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 5 passed | CONFORMANT |
-| 19 | `mix test test/ash_a2a_v1_context_continuity_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 5 passed | CONFORMANT |
-| 20 | `mix test test/ash_a2a_v1_cancellation_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 6 passed | CONFORMANT |
-| 21 | `mix test test/ash_a2a_v1_cancellation_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 6 passed; `mix test test/ash_a2a_protocol_agent_inflight_cancel_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 3 passed | IMPLEMENTED |
-| 22 | `mix test test/ash_a2a/protocol/list_tasks_params_bindings_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 37 passed | PARTIAL |
-| 23 | `mix test test/ash_a2a_v1_artifact_streaming_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 7 passed | CONFORMANT |
-| 24 | `mix test test/ash_a2a_v1_context_continuity_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 5 passed | CONFORMANT |
-| 25 | `mix test test/ash_a2a_v1_context_continuity_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 5 passed | CONFORMANT |
-| 26 | `mix test test/ash_a2a_v1_rejected_state_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 5 passed | CONFORMANT |
-| 27 | `mix test test/ash_a2a_v1_auth_challenge_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 24 passed | CONFORMANT |
-| 28 | `mix test test/ash_a2a_v1_auth_challenge_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 24 passed | CONFORMANT |
-| 29 | `mix test test/ash_a2a_v1_auth_challenge_test.exs --include serial --include serial_shard --include serial_solo --trace`: exit 0, 24 passed | CONFORMANT |
-<!-- rerun-2026-11-16:end -->
-
-Run the courts directly (each exits 0 on conformance):
+### Current gate
 
 ```bash
-mix test test/ash_a2a_v1_conformance_test.exs
-mix test test/ash_a2a_v1_pagination_test.exs
-mix test test/ash_a2a_v1_cancellation_test.exs
-mix test test/ash_a2a_v1_artifact_streaming_test.exs
-mix test test/ash_a2a_v1_rejected_state_test.exs
-mix test test/ash_a2a_v1_auth_challenge_test.exs
+mix ash_a2a.v1_conformance_report --out receipts/v1-conformance.json
 ```
 
-`test/ash_a2a_v1_context_continuity_test.exs` is tagged `:serial` (it
-drives a real Bandit loopback listener and a shared transport), and the
-default `mix test` alias excludes `:serial`. Run it either way:
-
-```bash
-mix test test/ash_a2a_v1_context_continuity_test.exs --include serial
-# or, for the whole serial tail:
-mix test.serial
-```
-
-Companion v1 court file (adjacent coverage, not rows above):
-`test/ash_a2a_v1_telemetry_test.exs`.
-
-The previously in-flight lanes landed and are covered by runner courts
-(`test/ash_a2a_v1_io_modes_test.exs` for per-skill `inputModes`/`outputModes`;
-`test/ash_a2a_v1_extended_httpjson_test.exs` and
-`test/ash_a2a_v1_push_httpjson_test.exs` for the extended HTTPJSON push
-routes) — adjacent coverage, not rows in the claims table above. The gRPC
-binding landed after these courts ran (see the TCK section and
-[What is not claimed](#what-is-not-claimed)); the TCK compatibility run
-is reported in the next section.
+The task (`lib/mix/tasks/ash_a2a.v1_conformance_report.ex`) globs
+`test/courts/*_test.exs`, runs each court as a subprocess, and fails closed
+(exit 1, `REFUSED[v1_conformance_vacuous]`) when no court files are found, the
+selection is empty, or zero tests executed; `REFUSED[v1_conformance_failed]`
+when any court fails. It reports courts, not the 29 rows above: passing it
+does not turn any `UNVERIFIED (no live court)` row into `CONFORMANT`. No run
+of it was performed while writing this revision (UNVERIFIED).
 
 Full-suite context: `mix test.all` includes the serial tail; CI runs
-`mix test.all --cover`. Machine verdict across all courts at once:
-`mix ash_a2a.v1_conformance_report --out receipts/v1-conformance.json`
-— `v1_courts/0` in `lib/mix/tasks/ash_a2a.v1_conformance_report.ex` yields
-39 court files at this tree. Historical witnessed runs: 25 PASS / 0 FAIL
-(25 courts) at subject `059ff0e3` (2026-10-05); 26 PASS / 0 FAIL at
-`a9cc903b` and `13622178` (see [TCK suite](tck-suite.md)). The count is
-derived from a glob of `test/ash_a2a_v1_*_test.exs` minus two explicit
-exclusions (41 files on disk, 2 excluded); a court count in prose is
-re-checked by `test/tck_assert_script_test.exs`. Re-run the report to renew
-a verdict at the current head; the gate is `totals.fail == 0`.
+`mix test.all --cover`. Historical witnessed report runs of the old glob
+(25 PASS / 0 FAIL at `059ff0e3`, 26 PASS / 0 FAIL at `a9cc903b` and
+`13622178`) were produced by the deleted suite and are not current.
 
 ## A2A TCK compatibility run
+
+**No TCK run was performed in the session that revised this document.** The
+raw TCK reports are not committed (session-ephemeral under `/tmp`); every
+figure in this section is a historical record taken from earlier notes, not
+re-derived, and not TCK certification.
 
 ### Current run (2026-11-17, TCK `104a7b4a`, subject `ash_a2a` 26.11.13 + working tree)
 
@@ -261,9 +240,9 @@ card advertises `*/*` input modes with library input-mode admission left ON:
 the TCK's MUST probe `CORE-SEND-003` (generic runner, no expected error) needs
 a normal response for an unlisted part mediaType, while the http_json status
 probe expects `ContentTypeNotSupportedError` only for cards that do not
-advertise the type; the library's own refusal path is covered by its own
-tests. Raw reports are session-ephemeral (`/tmp/tck_reports7/run{1,2}/`), not
-committed.
+advertise the type; the library's own refusal path was covered by its own
+tests (since replaced, see above). Raw reports are session-ephemeral
+(`/tmp/tck_reports7/run{1,2}/`), not committed.
 
 **Staleness notice (2026-11-13).** Every TCK figure below the "Current run" subsection
 (including the 79.0% and 73.6% percentages) is bound to the old pin
@@ -498,17 +477,19 @@ suite against the in-tree SUT; the earlier
   0 FAIL) and the earlier 2026-10-05 run was **73.6%**
   overall, 92 PASS / 7 FAIL / 4 SKIPPED / 26 NOT TESTED. Point-in-time
   verdicts, not a standing certification.
-  `CONFORMANT` in the table still means "the pinned court in
-  this repo passes" — not TCK-certified — and the 73.6% figure is a
+  `CONFORMANT` in the table would mean "a live court in this repo
+  passes" — not TCK-certified — and the 73.6% figure is a
   point-in-time verdict, not a standing certification.
 - **A gRPC conformance claim: not made.** The gRPC binding exists —
   `AshA2A.Transport.GRPC.Server` serves the canonical
   `lf.a2a.v1.A2AService` (9 unary + 2 server-streaming RPCs over
   HTTP/2). The 2026-10-13 TCK run reported grpc 68/71 (3 skip, 0
-  failing requirements); the in-repo gRPC court is
-  `test/ash_a2a_v1_grpc_must_test.exs`. The `protocolBinding` advertised
-  in `supportedInterfaces` remains `JSONRPC` only, and no gRPC
-  conformance table rows exist in this statement.
+  failing requirements). Its former in-repo court
+  (`test/ash_a2a_v1_grpc_must_test.exs`) was deleted in `bc852d8d`; the
+  live gRPC framing/status-mapping coverage is in
+  `test/courts/03_langsec_wire_quarantine_court_test.exs`. The
+  `protocolBinding` advertised in `supportedInterfaces` remains `JSONRPC`
+  only, and no gRPC conformance table rows exist in this statement.
 - **Semantic-law suites are different things.** `priv/sa2a_conformance/`
   and `mix ash_a2a.sa2a_conformance` / `mix ash_a2a.chicago` qualify the
   SA2A pipeline, not the A2A wire protocol

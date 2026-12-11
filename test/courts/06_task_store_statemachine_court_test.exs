@@ -118,7 +118,105 @@ defmodule AshA2A.Courts.TaskStoreStateMachineCourtTest do
     assert :erlang.term_to_binary(same) == :erlang.term_to_binary(done)
   end
 
+  defp start_backend(:ets), do: start_ets()
+  defp start_backend(:ekv), do: start_ekv()
+
+  defp task_with(id, state, generation, metadata),
+    do: %Task{task(id, state, generation) | metadata: metadata}
+
+  defp race(store, ref, tasks) do
+    tasks
+    |> Elixir.Task.async_stream(fn t -> store.put(ref, t) end,
+      max_concurrency: length(tasks),
+      ordered: false,
+      timeout: 10_000
+    )
+    |> Enum.map(fn {:ok, result} -> result end)
+  end
+
+  defp bytes_at(store, ref, id) do
+    {:ok, row} = store.get(ref, id)
+    :erlang.term_to_binary(row)
+  end
+
   for backend <- [:ets, :ekv] do
+    test "RED WITNESS: concurrent writers racing a :working write at equal and higher generations never displace a #{backend} terminal row" do
+      {store, ref, _child} = start_backend(unquote(backend))
+      id = "tsk-race"
+
+      assert :ok = store.put(ref, task(id, :submitted, 1))
+      assert :ok = store.put(ref, task(id, :working, 2))
+      assert :ok = store.put(ref, task(id, :completed, 3))
+      completed = bytes_at(store, ref, id)
+
+      attackers =
+        for generation <- [3, 4, 10, 99], copy <- 1..8 do
+          task_with(id, :working, generation, %{"copy" => copy, "gen" => generation})
+        end
+
+      results = race(store, ref, attackers)
+      assert length(results) == length(attackers)
+
+      # every racer is refused; nothing is silently accepted
+      assert Enum.all?(results, &match?({:error, _}, &1)), inspect(results)
+
+      assert Enum.all?(results, fn {:error, reason} ->
+               reason in [:terminal_immutable, :stale_generation]
+             end)
+
+      # the row is byte-identical to the completed one
+      assert bytes_at(store, ref, id) == completed
+      assert {:ok, %Task{status: %Task.Status{state: :completed}, generation: 3}} = store.get(ref, id)
+    end
+
+    test "RED WITNESS: a higher-generation write against a #{backend} terminal row is :terminal_immutable" do
+      {store, ref, _child} = start_backend(unquote(backend))
+      id = "tsk-terminal"
+
+      assert :ok = store.put(ref, task(id, :submitted, 1))
+      assert :ok = store.put(ref, task(id, :completed, 2))
+      completed = bytes_at(store, ref, id)
+
+      assert {:error, :terminal_immutable} = store.put(ref, task(id, :working, 3))
+      assert {:error, :terminal_immutable} = store.put(ref, task(id, :failed, 50))
+      assert bytes_at(store, ref, id) == completed
+    end
+
+    test "equal-generation non-identical writes against a #{backend} row are :stale_generation" do
+      {store, ref, _child} = start_backend(unquote(backend))
+      id = "tsk-equal"
+
+      assert :ok = store.put(ref, task(id, :submitted, 1))
+      assert :ok = store.put(ref, task(id, :working, 2))
+      working = bytes_at(store, ref, id)
+
+      assert {:error, :stale_generation} = store.put(ref, task(id, :input_required, 2))
+      assert {:error, :stale_generation} = store.put(ref, task_with(id, :working, 2, %{"other" => 1}))
+      assert {:error, :stale_generation} = store.put(ref, task(id, :input_required, 1))
+      assert bytes_at(store, ref, id) == working
+
+      # control: a strictly greater generation is still accepted
+      assert :ok = store.put(ref, task(id, :input_required, 3))
+      assert {:ok, %Task{generation: 3}} = store.get(ref, id)
+    end
+
+    test "concurrent equal-generation writers on #{backend}: exactly one wins and the row is that writer's" do
+      {store, ref, _child} = start_backend(unquote(backend))
+      id = "tsk-contend"
+
+      assert :ok = store.put(ref, task(id, :submitted, 1))
+      assert :ok = store.put(ref, task(id, :working, 2))
+
+      candidates = for copy <- 1..12, do: task_with(id, :working, 3, %{"copy" => copy})
+      results = race(store, ref, candidates)
+
+      assert Enum.count(results, &(&1 == :ok)) == 1, inspect(results)
+      assert Enum.all?(results, &(&1 == :ok or &1 == {:error, :stale_generation})), inspect(results)
+
+      assert {:ok, %Task{generation: 3, metadata: %{"copy" => winner}}} = store.get(ref, id)
+      assert winner in 1..12
+    end
+
     test "RED WITNESS: terminal refusal in state machine sequence over the real #{backend} backend and no ETS table leak" do
       before_tables = length(:ets.all())
 

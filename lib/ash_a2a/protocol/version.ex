@@ -9,7 +9,8 @@ defmodule AshA2A.Protocol.Version do
 
   # Single source of truth for the A2A protocol version carried by every
   # emitted Agent Card interface (spec v1.0, sections 4.4/8.2).
-  @protocol_version "1.1"
+  @protocol_version "1.0"
+  @draft_version "1.1"
   @well_known_path "/.well-known/agent-card.json"
 
   @default "1.0"
@@ -22,6 +23,14 @@ defmodule AshA2A.Protocol.Version do
   """
   @spec protocol_version() :: String.t()
   def protocol_version, do: @protocol_version
+
+  @doc """
+  The draft 1.1 version string. Advertised only when a mount explicitly opts in
+  (`protocol_version: "1.1"`); 1.1-only wire fields reach only callers that
+  negotiated it.
+  """
+  @spec draft_version() :: String.t()
+  def draft_version, do: @draft_version
 
   @doc "The well-known Agent Card discovery path (spec v1.0, section 4.4)."
   @spec well_known_path() :: String.t()
@@ -80,17 +89,28 @@ defmodule AshA2A.Protocol.Version do
   """
   @spec from_conn(map()) :: String.t()
   def from_conn(%{req_headers: headers, query_string: query}) do
-    case for({"a2a-version", v} <- headers, do: v) do
+    # Precedence: first NON-BLANK header value, else first non-blank
+    # `A2A-Version` query value (exact key), else "0.3". A blank header never
+    # shadows a valid query value.
+    case for({"a2a-version", v} <- headers, String.trim(v) != "", do: v) do
       [] -> parse_header(query_param(query))
       values -> parse_header(values)
     end
   end
 
   defp query_param(query) when is_binary(query) and query != "" do
-    case Enum.find(String.split(query, "&"), &String.starts_with?(&1, "A2A-Version=")) do
-      "A2A-Version=" <> value -> URI.decode(value)
-      _ -> nil
-    end
+    query
+    |> String.split("&", trim: true)
+    |> Enum.find_value(fn pair ->
+      case String.split(pair, "=", parts: 2) do
+        ["A2A-Version", value] ->
+          decoded = URI.decode_www_form(value)
+          if String.trim(decoded) == "", do: nil, else: decoded
+
+        _ ->
+          nil
+      end
+    end)
   end
 
   defp query_param(_), do: nil

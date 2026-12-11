@@ -1,22 +1,12 @@
 # Standing: PARTIAL
 [receipt]
-timestamp_utc = "2026-12-11T18:19:16Z"
-verdict = "W1_18_COURTS_CHECKPOINT_PASS"
+timestamp_utc = "2026-12-11T19:12:41Z"
+verdict = "W1_REPAIR_WAVE_1_CHECKPOINT_PASS"
 standing = "PARTIAL_ALIVE_CHECKPOINT"
-verdict_note = "18 courts / 492 tests pass 3x with zero warnings; wall-clock budget NOT met (see gates); courts 19-20 and RFC items open"
-git_head_parent = "a9d3f7967a9418a1596656e0240fe379ff28bacd"
+verdict_note = "Repair Wave 1 landed: 18 courts / 517 tests pass 3x with zero warnings and the conformance gate counts real tests; wall-clock budget still NOT met; Wave 2 and RFC items open"
+git_head_parent = "bc852d8d89f99d139f0af0776e8803e5c805cb45"
 preservation_ref = "refs/save/2026-12-11"
-preservation_sha = "5f65819e4bd25d10ab06aeda3724055ad3a9f7a3"
-git_ahead = 43
-git_behind = 12
-dirty_files_count_before_commit =     1336
-supersedes = "HALTED_0xE605 receipt of the first read-only pass"
-
-[toolchain]
-elixir = "1.20.4 (compiled with Erlang/OTP 29)"
-otp = "29 erts-17.1 (.tool-versions 29.1.1)"
-cargo = "1.100.1"
-asdf_shims_used = true
+supersedes = "W1_18_COURTS_CHECKPOINT_PASS (bc852d8d)"
 
 [coordinator_gates]
 dev_compile_warnings_as_errors = "PASS"
@@ -25,37 +15,30 @@ fmam_popcorn_compile_ash_a2a = "PASS"
 fmam_otp_gate = "PASS"
 fmam_otp_calbus_tests_passed = 11
 test_files = 18
-tests_executed = 492
+tests_executed = 517
 tests_failed = 0
 tests_excluded = 0
 tests_skipped = 0
 test_warnings = 0
-burn_in_runs = 4
-burn_in_wall_clock_s = [6.4, 5.9, 6.2, 6.6]
+burn_in_runs = 3
+burn_in_wall_clock_s = [6.7, 6.4, 6.6]
 wall_clock_budget_ms = 5000
 wall_clock_budget_met = false
-wall_clock_note = "real ExUnit time; ~1s is the shared real GraphLaw wasm session in setup_all; test_policy.toml ceiling left unchanged; court 12 does not enforce wall-clock"
-asserted_refusal_tokens = 191
-asserted_refusal_tokens_of = 963
-modules_reached_transitively = 441
-modules_unreached_transitively = 349
-global_env_mutations = 11
-red_witness_policy_ratchet = "planted Process.sleep test -> ratchet failed (9/10); unlinked -> 10/10; git status identical"
-red_witness_authority_expiry = "mutated expired?/1 -> court failed (3/4); restored; diff identical (earlier run)"
+conformance_report = "mix ash_a2a.v1_conformance_report: 18 PASS, 0 FAIL, 517 tests executed (rc 0); first run before the ExUnit 1.20 summary parser fix refused vacuous (rc 1, 0 tests) which proves the gate fails closed"
+hddl_cli_note = "native/hddl_cli/target was missing at run time and was rebuilt (cargo build --release --locked, rc 0); court 10 fails loudly without it"
 
-[closures]
-l07_terminal_immutability = "CLOSED: ETS/Ash/EKV refuse terminal state change; court 06 red witness"
-l08_lease_nonce_and_renew_cap = "CLOSED: nonce ledger, renew validation; court 07"
-l09_command_bus_admission = "CLOSED: Execution.PPlan delegates to CommandBus.admit_gates/2 incl. opt-in replay fence; court 04 red witnesses; engine-side replay dedup remains by run id"
-l11_fmam_popcorn_event_journal = "CLOSED: popcorn compile and otp gate pass"
-l14_hilt_nil_digest_refusal = "CLOSED: nil digest typed refusal; court 05"
+[repairs]
+p0_conformance_gate = "task globs test/courts, fails closed on 0 files/0 tests/failures; 29 doc rows re-pointed or marked UNVERIFIED (28 UNVERIFIED, 1 PARTIAL)"
+p0_vacuous_courts = "courts 13/14 non-empty table guards and exact counts; 08/10/16 witnesses and pins tightened"
+l07_atomic_terminal = "ETS select_replace guards strict generation and terminal exclusion; EKV/Ash strict; typed :terminal_immutable/:stale_generation; courts 06 and 11"
+if_generation_match = "blocking continue writes before spawning the worker (atomic); malformed guard refused -32602/400/INVALID_ARGUMENT; Generation.matches? total; court 03/04"
+version_gating = "absent header treated as 0.3; 1.1-only fields stripped unless A2A-Version 1.1 negotiated; AgentCard default protocolVersion 1.0; court 03"
+provenance = "README and proto-provenance.md rewritten: v1.0.x is published spec, 1.1 is an opt-in draft extension"
 
 [open_backlog]
-courts_19_20 = "AshA2A.Chicago (90 uncovered modules), AshA2A.Semantic (65) refusal matrices; 812 of 963 refusal tokens still unasserted"
-l13 = "AllSA2A.ttl private namespaces (spec.seanchatmangpt.dev, seanchatman.github.io); court 16 pins the known set"
-l04 = "card signing signing-input is not RFC 7515; HS256 default; no ML-DSA-87"
-l15 = "SHA-256-only receipts/cards, ML-DSA-65 alias, non-constant-time digest compares, blake3-only attestation unchecked"
-merge = "origin/main merge (12 behind) deliberately not performed"
-tracked_dirty_remainder = "pre-existing dirty files from earlier sessions are not in this checkpoint"
-coverage_report_caveat = "COVERAGE_DELTA_REPORT dead-support list wrongly names 4 in-use fixtures (fixture.ex, c02/c03/c07 fixtures); do not delete from it"
-tools_note = "static call edges only; module reach is not behavior coverage"
+wave_2 = "fail-open defaults (refuse_replay, kill switch, :observe CommandBus gate, skill pinning, mandatory card verification); stream re-authorization; parked-task deadlines; SHA-512 sealer and ML-DSA-87/SLH-DSA; Inspect redaction; key reuse"
+wall_clock = "5.7-6.8 s real ExUnit time; ~1 s is the shared real GraphLaw wasm session"
+unrun_or_unverified = "GraphLaw appended-custom-section witness depends on Wasmex acceptance (it passed); gRPC ifGenerationMatch refusal and REST push-config downgrade not covered by a court; cluster/handover.ex:893 and agent/state.ex put_task ignore the new stale error"
+docs_leftover = "a2a-v1_1-readiness.md ~38-45 and v1-1-known-divergences.md still say v1.1.0-rc / byte-identical in places"
+bc852d8d_clean_checkout = "not self-contained: pre-existing dirty files from earlier sessions are not committed"
+b107_wafer = "loupe wasm4pm wafer rebuilt; sink gate clean; behavioral smoke test not run"

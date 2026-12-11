@@ -77,13 +77,16 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
   end
 
   @doc """
-  Like `put/2` but reports a stale write: `{:ok, :written}` or `{:ok, :stale}`.
+  Like `put/2` but reports the outcome: `{:ok, :written}` or
+  `{:ok, :unchanged}` (a byte-identical rewrite).
 
-  `put/2` keeps returning plain `:ok` for a stale (older-generation) write so
-  existing callers are unaffected; use this where the distinction matters.
+  A stale write (new generation not strictly greater than the stored one) is
+  `{:error, :stale_generation}`; a state change of a stored terminal task is
+  `{:error, :terminal_immutable}`.
   """
   @spec put_checked(atom(), AshA2A.Protocol.Task.t()) ::
-          {:ok, :written | :stale} | {:error, term()}
+          {:ok, :written | :unchanged}
+          | {:error, :stale_generation | :terminal_immutable | :unavailable}
   def put_checked(table, %AshA2A.Protocol.Task{} = task), do: do_put(table, task)
 
   @impl AshA2A.Protocol.TaskStore
@@ -104,8 +107,9 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
 
   # Every write is atomic: creation via `insert_new` (tracked), replacement
   # via `select_replace`, which only touches an existing row and, for integer
-  # generations, only when the stored generation is <= the new one. The result
-  # is the true outcome of the conditional write: `:written` or `:stale`.
+  # generations, only when the stored generation is strictly < the new one and
+  # a terminal stored state is not changed. The result is the true outcome of
+  # the conditional write: `:written`, `:unchanged`, or a typed error.
   #
   # Resurrection caveat: a write for an ABSENT id (never stored, deleted, or
   # evicted) is a create and succeeds as `:written`, because the store keeps
@@ -121,12 +125,9 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
           do_put(table, task)
         end
 
-      [{_, existing}] when not is_nil(existing) and is_struct(existing, AshA2A.Protocol.Task) ->
-        if AshA2A.Protocol.TaskStore.terminal_immutable?(existing, task) do
-          {:error, :terminal_immutable}
-        else
-          replace_existing(table, task)
-        end
+      # Byte-identical rewrite: nothing to change, never an error.
+      [{_, existing}] when existing == task ->
+        {:ok, :unchanged}
 
       [_existing] ->
         replace_existing(table, task)
@@ -135,19 +136,58 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
     ArgumentError -> {:error, :unavailable}
   end
 
-  defp replace_existing(table, task) do
+  # The terminal-state and strict-generation decisions live inside the
+  # `select_replace` match spec, so they are atomic with the write. When it
+  # replaces nothing, the row is re-read once to classify the refusal.
+  defp replace_existing(table, %AshA2A.Protocol.Task{id: id} = task) do
     case replace(table, task) do
-      1 -> {:ok, :written}
-      # Row still present: the generation guard refused the write.
-      _ -> if :ets.member(table, task.id), do: {:ok, :stale}, else: do_put(table, task)
+      1 ->
+        {:ok, :written}
+
+      _ ->
+        case :ets.lookup(table, id) do
+          [] -> do_put(table, task)
+          [{_, existing}] -> classify_refusal(existing, task)
+        end
     end
   end
+
+  defp classify_refusal(existing, task) do
+    cond do
+      existing == task -> {:ok, :unchanged}
+      AshA2A.Protocol.TaskStore.terminal_immutable?(existing, task) -> {:error, :terminal_immutable}
+      true -> {:error, :stale_generation}
+    end
+  end
+
+  @terminal_states [:completed, :failed, :canceled, :rejected]
+
+  # Guard fragment over `state_var`: the stored state is not terminal, or the
+  # incoming state equals it (an identical-state rewrite).
+  defp terminal_exclusion(state_var, new_state) do
+    terminal =
+      List.to_tuple([:orelse | Enum.map(@terminal_states, &{:"=:=", state_var, &1})])
+
+    {:orelse, {:not, terminal}, {:"=:=", state_var, {:const, new_state}}}
+  end
+
+  defp incoming_state(%AshA2A.Protocol.Task{status: %{state: state}}), do: state
+  defp incoming_state(%AshA2A.Protocol.Task{}), do: nil
 
   defp replace(table, %AshA2A.Protocol.Task{id: id, generation: gen} = task)
        when is_integer(gen) do
     spec = [
-      {{id, %{__struct__: AshA2A.Protocol.Task, generation: :"$1"}},
-       [{:is_integer, :"$1"}, {:"=<", :"$1", gen}], [{:const, {id, task}}]}
+      {{id,
+        %{
+          __struct__: AshA2A.Protocol.Task,
+          generation: :"$1",
+          status: %{state: :"$2"}
+        }},
+       [
+         {:is_integer, :"$1"},
+         {:<, :"$1", gen},
+         terminal_exclusion(:"$2", incoming_state(task))
+       ], [{:const, {id, task}}]}
     ]
 
     case :ets.select_replace(table, spec) do
@@ -161,18 +201,29 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
   defp replace(table, %AshA2A.Protocol.Task{} = task),
     do: replace_non_integer_stored(table, task)
 
-  # Replace only when the stored row has no integer generation (nil, corrupt
-  # or legacy row).
+  # Replace only when the stored row has no integer generation (nil or legacy
+  # task row), still honouring terminal immutability, or when the stored row is
+  # not a map at all (corrupt term).
   defp replace_non_integer_stored(table, %AshA2A.Protocol.Task{id: id} = task) do
-    spec = [
-      {{id, :"$1"},
+    task_spec = [
+      {{id, %{generation: :"$1", status: %{state: :"$2"}}},
        [
-         {:orelse, {:not, {:is_map, :"$1"}},
-          {:not, {:is_integer, {:map_get, :generation, :"$1"}}}}
+         {:not, {:is_integer, :"$1"}},
+         terminal_exclusion(:"$2", incoming_state(task))
        ], [{:const, {id, task}}]}
     ]
 
-    :ets.select_replace(table, spec)
+    case :ets.select_replace(table, task_spec) do
+      1 ->
+        1
+
+      _ ->
+        corrupt_spec = [
+          {{id, :"$1"}, [{:not, {:is_map, :"$1"}}], [{:const, {id, task}}]}
+        ]
+
+        :ets.select_replace(table, corrupt_spec)
+    end
   end
 
   @impl AshA2A.Protocol.TaskStore

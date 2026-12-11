@@ -2,17 +2,23 @@ defmodule AshA2A.Protocol.Downgrade do
   @moduledoc """
   Pure projection of v1.1 wire maps onto the v1.0 shape.
 
-  v1.1-only fields are emitted only when the negotiated version is >= 1.1 or
-  no `A2A-Version` header was sent (`nil`). An explicit version below 1.1 gets
-  the pure 1.0 shape.
+  v1.1-only fields are emitted only when the negotiated version is >= 1.1.
+  Any version below 1.1, and an absent version (`nil`, which is `"0.3"` per
+  spec §3.6.2), gets the pure 1.0 shape. An unparseable string is not
+  downgraded (the version gate rejects it upstream).
   """
 
   alias AshA2A.Protocol.Version
 
   @drop_keys ["generation", "timeline", "startGeneration", "endGeneration"]
 
-  @doc "True iff `version` is a binary strictly below 1.1 (invalid => false)."
+  @doc """
+  True iff `version` is `nil` (absent => "0.3") or a binary strictly below 1.1
+  (invalid => false).
+  """
   @spec applies?(term()) :: boolean()
+  def applies?(nil), do: true
+
   def applies?(version) when is_binary(version) do
     case Regex.run(~r/^\s*\d+\.\d+/, version) do
       nil -> false
@@ -58,9 +64,15 @@ defmodule AshA2A.Protocol.Downgrade do
 
   defp walk(%{} = map) when not is_struct(map) do
     artifact? = Map.has_key?(map, "artifactId")
+    # A push-config carries `url` but no `protocolBinding`; an AgentInterface
+    # (which requires `protocolVersion` in 1.0) always carries `protocolBinding`.
+    push_config? = Map.has_key?(map, "url") and not Map.has_key?(map, "protocolBinding")
 
     map
-    |> Enum.reject(fn {k, _} -> k in @drop_keys or (artifact? and k == "role") end)
+    |> Enum.reject(fn {k, _} ->
+      k in @drop_keys or (artifact? and k == "role") or
+        (push_config? and k == "protocolVersion")
+    end)
     |> Map.new(fn {k, v} -> {k, walk(v)} end)
   end
 

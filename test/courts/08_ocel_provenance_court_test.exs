@@ -74,6 +74,20 @@ defmodule AshA2A.Courts.OcelProvenanceCourtTest do
     )
   end
 
+  defp refuse_boundary(command_id, stage) do
+    OcelForwarder.handle_event(
+      [:ash_a2a, :command_bus, stage],
+      %{},
+      %{
+        command_id: command_id,
+        capability_id: "cap.c08",
+        principal_id: "principal-c08",
+        outcome: :refused
+      },
+      nil
+    )
+  end
+
   # Bounded poll on the file observable (sink delivery is an async task).
   defp read_events(path, n) do
     deadline = System.monotonic_time(:millisecond) + 5_000
@@ -203,20 +217,31 @@ defmodule AshA2A.Courts.OcelProvenanceCourtTest do
     assert_raise FunctionClauseError, fn -> ingest(%{}, malformed) end
   end
 
-  test "RED WITNESS: a store without event_id keying double-stores the redelivery", %{path: path} do
+  test "RED WITNESS: the real boundary redelivery shares one event_id; a different stage or command does not",
+       %{path: path} do
+    refuse_boundary("cmd-red", :target)
     admit_boundary("cmd-red")
     admit_boundary("cmd-red")
-    [a, b] = read_events(path, 2)
+    admit_boundary("cmd-red-other")
 
-    naive = [a, b]
-    assert length(naive) == 2
+    lines = read_events(path, 4)
+    assert length(lines) == 4
 
-    assert_raise ExUnit.AssertionError, fn ->
-      assert_exactly_one!(Map.new(Enum.with_index(naive), fn {l, i} -> {{l["event_id"], i}, l} end), a["event_id"])
-    end
+    same_stage = OcelSink.event_id("cmd-red", "cap.c08", "admission", 0)
+    other_stage = OcelSink.event_id("cmd-red", "cap.c08", "target", 0)
+    other_command = OcelSink.event_id("cmd-red-other", "cap.c08", "admission", 0)
 
-    # control: keyed store passes the same check
-    assert_exactly_one!(ingest_all(%{}, [a, b]), a["event_id"])
+    # the real forwarder->sink path emitted the redelivery twice under one id
+    ids = Enum.map(lines, & &1["event_id"])
+    assert Enum.count(ids, &(&1 == same_stage)) == 2
+    assert Enum.sort(Enum.uniq(ids)) == Enum.sort([same_stage, other_stage, other_command])
+
+    # the event_id-keyed store keeps one for the redelivery, one per distinct
+    # (command, stage): three stored from four delivered lines
+    store = ingest_all(%{}, lines)
+    assert store |> Map.keys() |> Enum.sort() == Enum.sort([same_stage, other_stage, other_command])
+    assert store[other_stage]["event_type"] == "ash_a2a.command.refused"
+    assert store[same_stage]["event_type"] == "ash_a2a.command.admitted"
   end
 
   # ===========================================================================
@@ -250,11 +275,43 @@ defmodule AshA2A.Courts.OcelProvenanceCourtTest do
   end
 
   test "CastleOcel maps every known standing to its event type, observation-only" do
-    for standing <- CastleOcel.known_standings() do
+    refused =
+      for s <- [
+            :refused_identity,
+            :refused_namespace,
+            :refused_structure,
+            :refused_shacl,
+            :refused_rule,
+            :refused_falsifier,
+            :refused_provenance,
+            :refused_profile,
+            :refused_plan,
+            :refused_capability,
+            :refused_authority,
+            :refused_consequence,
+            :refused_receipt,
+            :refused_bounds,
+            :refused_meta_rigor
+          ],
+          do: {s, "refused_observation"}
+
+    expected =
+      [{:admitted, "evidence_admitted"}] ++
+        refused ++
+        [
+          {:blocked_unknown, "ggen_sync_observed"},
+          {:blocked_resource, "ggen_sync_observed"},
+          {:unsupported_profile, "ggen_sync_observed"}
+        ]
+
+    assert length(expected) == 19
+    assert Enum.sort(CastleOcel.known_standings()) == expected |> Keyword.keys() |> Enum.sort()
+
+    for {standing, event_name} <- expected do
       obs = %{standing: standing, subject_id: "subj", time: "2026-01-01T00:00:00Z"}
       assert {:ok, event} = CastleOcel.project_event(obs)
-      assert event["event_type"] == CastleOcel.standing_to_event(standing)
-      assert event["event_type"] in ["evidence_admitted", "refused_observation", "ggen_sync_observed"]
+      assert CastleOcel.standing_to_event(standing) == event_name
+      assert event["event_type"] == event_name
       assert event["attributes"]["authority"] == "none"
       assert event["attributes"]["provenance"] == "observation_only"
       assert event["event_time"] == "2026-01-01T00:00:00Z"

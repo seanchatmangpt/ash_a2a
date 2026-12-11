@@ -326,6 +326,207 @@ defmodule AshA2A.Courts.LangsecWireQuarantineCourtTest do
     assert %{"tasks" => []} = Jason.decode!(conn.resp_body)
   end
 
+  # -- pinned fuzzy statuses (lib/ash_a2a/transport/http_json.ex) -----------------------
+  #
+  # `DELETE /tasks`: only `GET /tasks` is routed for the one-segment path, so a
+  # DELETE falls through every `dispatch/2` clause to `not_found/1` (404, never
+  # 405). `GET /extendedAgentCard` with no `:extended_card` configured answers
+  # `authenticated_extended_card_not_configured` as 400 BEFORE the identity
+  # check; the identity-less 401 branch is reachable only when a card is
+  # configured, which this court's REST plug never does.
+
+  test "pinned statuses: DELETE /tasks is exactly 404; extended card without identity is exactly 400",
+       %{rest: rest} do
+    conn = rest_call(rest, :delete, "/tasks")
+    assert conn.status == 404
+    assert error_body(conn)["status"] == "NOT_FOUND"
+
+    conn = rest_call(rest, :get, "/extendedAgentCard", nil, false)
+    assert conn.status == 400
+    assert error_body(conn)["status"] == "FAILED_PRECONDITION"
+    assert "EXTENDED_AGENT_CARD_NOT_CONFIGURED" in reasons(conn)
+  end
+
+  # -- version gating and ifGenerationMatch validation -----------------------------------
+
+  @gated_keys [
+    "generation",
+    "timeline",
+    "startGeneration",
+    "endGeneration",
+    "protocolVersion",
+    "messageUpdate"
+  ]
+
+  @versions [nil, "0.3", "1.0", "1.1"]
+
+  defp walk_keys(%{} = map), do: Enum.flat_map(map, fn {k, v} -> [k | walk_keys(v)] end)
+  defp walk_keys(list) when is_list(list), do: Enum.flat_map(list, &walk_keys/1)
+  defp walk_keys(_other), do: []
+
+  defp gated_keys_in(term), do: term |> walk_keys() |> Enum.filter(&(&1 in @gated_keys)) |> Enum.uniq()
+
+  defp with_version(conn, nil), do: conn
+  defp with_version(conn, version), do: Plug.Conn.put_req_header(conn, "a2a-version", version)
+
+  defp rpc(plug, body, version) do
+    conn =
+      Plug.Test.conn(:post, "/", Jason.encode!(body))
+      |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> with_version(version)
+      |> ProtocolPlug.call(plug)
+
+    Jason.decode!(conn.resp_body)
+  end
+
+  defp rest_v(rest, method, path, body, version) do
+    conn =
+      Plug.Test.conn(method, path, body && Jason.encode!(body))
+      |> Plug.Conn.put_req_header("content-type", "application/json")
+      |> with_version(version)
+      |> Auth.put_identity(%{identity: "alice"})
+
+    HTTPJSON.call(conn, rest)
+  end
+
+  defp task_of(%{"task" => %{} = task}), do: task
+  defp task_of(%{} = task), do: task
+
+  defp continue_params(task, configuration) do
+    message =
+      send_params()["message"]
+      |> Map.put("taskId", task["id"])
+      |> Map.put("contextId", task["contextId"])
+
+    %{"message" => message, "configuration" => configuration}
+  end
+
+  defp seed_rpc_task(plug) do
+    assert %{"result" => result} = rpc(plug, send_request(%{"id" => "seed"}), "1.1")
+    task_of(result)
+  end
+
+  defp seed_rest_task(rest) do
+    conn = rest_v(rest, :post, "/message:send", %{"message" => send_params()["message"]}, "1.1")
+    assert conn.status == 200
+    task_of(Jason.decode!(conn.resp_body))
+  end
+
+  test "JSON-RPC version gating: no header, 0.3 and 1.0 carry no v1.1 fields; 1.1 does",
+       %{plug: plug} do
+    task = seed_rpc_task(plug)
+
+    for version <- @versions do
+      get = rpc(plug, envelope(%{"id" => 1, "method" => "tasks/get", "params" => %{"id" => task["id"]}}), version)
+      assert %{"result" => got} = get, inspect(version)
+
+      list = rpc(plug, envelope(%{"id" => 2}), version)
+      assert %{"result" => %{"tasks" => [_ | _]} = listed} = list, inspect(version)
+
+      sent = rpc(plug, send_request(%{"id" => 3}), version)
+      assert %{"result" => _} = sent, inspect(version)
+
+      if version == "1.1" do
+        assert "generation" in gated_keys_in(got)
+        assert "generation" in gated_keys_in(listed)
+      else
+        assert gated_keys_in(got) == [], inspect(version)
+        assert gated_keys_in(listed) == [], inspect(version)
+        assert gated_keys_in(sent) == [], inspect(version)
+      end
+    end
+  end
+
+  test "HTTP+JSON version gating: no header, 0.3 and 1.0 carry no v1.1 fields; 1.1 does",
+       %{rest: rest} do
+    task = seed_rest_task(rest)
+
+    for version <- @versions do
+      got = rest_v(rest, :get, "/tasks/#{task["id"]}", nil, version)
+      assert got.status == 200, inspect(version)
+      got_body = Jason.decode!(got.resp_body)
+
+      listed = rest_v(rest, :get, "/tasks", nil, version)
+      assert listed.status == 200, inspect(version)
+      listed_body = Jason.decode!(listed.resp_body)
+
+      sent = rest_v(rest, :post, "/message:send", %{"message" => send_params()["message"]}, version)
+      assert sent.status == 200, inspect(version)
+      sent_body = Jason.decode!(sent.resp_body)
+
+      if version == "1.1" do
+        assert "generation" in gated_keys_in(got_body)
+        assert "generation" in gated_keys_in(listed_body)
+      else
+        assert gated_keys_in(got_body) == [], inspect(version)
+        assert gated_keys_in(listed_body) == [], inspect(version)
+        assert gated_keys_in(sent_body) == [], inspect(version)
+      end
+    end
+  end
+
+  # A PRESENT non-integer, negative, float, boolean or > int64 value is invalid
+  # params; absent/null is "no guard".
+  @malformed_generation_matches [
+    "abc",
+    "-1",
+    "1.5",
+    -1,
+    1.5,
+    true,
+    false,
+    9_223_372_036_854_775_808,
+    [1],
+    %{"a" => 1}
+  ]
+
+  test "JSON-RPC: malformed ifGenerationMatch is -32602 and leaves the task unchanged",
+       %{plug: plug} do
+    task = seed_rpc_task(plug)
+    get = envelope(%{"id" => "g", "method" => "tasks/get", "params" => %{"id" => task["id"]}})
+    assert %{"result" => before} = rpc(plug, get, "1.1")
+
+    for value <- @malformed_generation_matches do
+      request =
+        send_request(%{
+          "id" => "m",
+          "params" => continue_params(task, %{"ifGenerationMatch" => value})
+        })
+
+      assert %{"error" => %{"code" => -32_602}} = rpc(plug, request, "1.1"), inspect(value)
+      assert %{"result" => ^before} = rpc(plug, get, "1.1"), inspect(value)
+    end
+
+    # red witness: absent and null are no guard, never invalid params
+    for configuration <- [%{}, %{"ifGenerationMatch" => nil}] do
+      request = send_request(%{"id" => "n", "params" => continue_params(task, configuration)})
+      message = get_in(rpc(plug, request, "1.1"), ["error", "message"]) || ""
+      refute message =~ "ifGenerationMatch", inspect(configuration)
+    end
+  end
+
+  test "HTTP+JSON: malformed ifGenerationMatch is 400 INVALID_ARGUMENT and leaves the task unchanged",
+       %{rest: rest} do
+    task = seed_rest_task(rest)
+    before = rest_v(rest, :get, "/tasks/#{task["id"]}", nil, "1.1").resp_body
+
+    for value <- @malformed_generation_matches do
+      conn =
+        rest_v(rest, :post, "/message:send", continue_params(task, %{"ifGenerationMatch" => value}), "1.1")
+
+      assert conn.status == 400, inspect(value)
+      assert error_body(conn)["status"] == "INVALID_ARGUMENT", inspect(value)
+      assert rest_v(rest, :get, "/tasks/#{task["id"]}", nil, "1.1").resp_body == before, inspect(value)
+    end
+
+    # red witness: absent and null are no guard, never invalid params
+    for configuration <- [%{}, %{"ifGenerationMatch" => nil}] do
+      conn = rest_v(rest, :post, "/message:send", continue_params(task, configuration), "1.1")
+      message = get_in(Jason.decode!(conn.resp_body), ["error", "message"]) || ""
+      refute message =~ "ifGenerationMatch", inspect(configuration)
+    end
+  end
+
   # -- credential validators ----------------------------------------------------------
 
   @secret "c03-hs256-secret-c03-hs256-secret"

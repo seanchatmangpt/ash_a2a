@@ -103,10 +103,28 @@ defmodule AshA2A.Protocol.Task.Generation do
     {%{task | generation: gen, artifacts: artifacts}, stored}
   end
 
-  @doc "True when `expected` is nil or equals the task's generation."
-  @spec matches?(T.t(), integer() | nil) :: boolean()
+  @max_guard 9_223_372_036_854_775_807
+
+  @doc """
+  True when `expected` is a valid guard (non-negative integer within int64)
+  that is, a `nil` guard, or equals the task's generation. Total: any other
+  term (float, negative, oversized, string, ...) is a mismatch, never a raise.
+  """
+  @spec matches?(T.t(), term()) :: boolean()
   def matches?(_task, nil), do: true
-  def matches?(task, expected) when is_integer(expected), do: generation_of(task) == expected
+
+  def matches?(task, expected) when is_integer(expected) and expected >= 0,
+    do: valid_guard?(expected) and generation_of(task) == expected
+
+  def matches?(_task, _invalid), do: false
+
+  @doc """
+  True only for a non-negative integer no greater than 2^63 - 1. `nil` (no
+  guard) is not a valid guard value; callers treat `nil` as "absent" first.
+  """
+  @spec valid_guard?(term()) :: boolean()
+  def valid_guard?(value) when is_integer(value), do: value >= 0 and value <= @max_guard
+  def valid_guard?(_value), do: false
 
   @doc """
   Truncates the timeline to the last `n` entries (nil keeps all, 0 none).

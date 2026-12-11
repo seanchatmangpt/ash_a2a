@@ -18,7 +18,7 @@ this page is the operator instrument over it.
 
 | Surface | What it judges | Where |
 | --- | --- | --- |
-| In-repo v1 conformance courts | that the pinned court for each spec requirement passes, executed as real OS subprocesses | `test/ash_a2a_v1_*.exs`, run by `lib/mix/tasks/ash_a2a.v1_conformance_report.ex` |
+| In-repo v1 conformance courts | that the pinned court for each spec requirement passes, executed as real OS subprocesses | `test/courts/*_test.exs`, run by `lib/mix/tasks/ash_a2a.v1_conformance_report.ex` |
 | Official A2A TCK (`a2aproject/a2a-tck`) | external, point-in-time wire compatibility across all three bindings | external repo, run against the in-tree SUT (`tck_sut.exs`) |
 
 A full-PASS in-repo report is NOT TCK certification, and a TCK
@@ -31,13 +31,13 @@ certification. Both framings are pinned in
 ```bash
 mix ash_a2a.v1_conformance_report
 mix ash_a2a.v1_conformance_report --out receipts/v1-conformance.json
-mix ash_a2a.v1_conformance_report --only v1_pagination
+mix ash_a2a.v1_conformance_report --only 03_langsec
 ```
 
 Mechanics (`lib/mix/tasks/ash_a2a.v1_conformance_report.ex`):
 
-1. Derives the court list by glob of `test/ash_a2a_v1_*_test.exs` minus
-   the explicit exclusions.
+1. Derives the court list by glob of `test/courts/*_test.exs` (no
+   exclusions; the old `test/ash_a2a_v1_*` suite was deleted in `bc852d8d`).
 2. Verifies each entry against the real filesystem at runtime; a court
    file that no longer exists becomes an entry with `verdict: "FAIL"`
    and `exit_code: null` (a court you cannot execute is not a court
@@ -46,36 +46,35 @@ Mechanics (`lib/mix/tasks/ash_a2a.v1_conformance_report.ex`):
    (`mix test <file> --include serial`), capturing exit code and the
    ExUnit summary line.
 4. Emits one JSON document: `%{generated_at, elixir_version, courts,
-   totals}` with `courts` = `%{file, exit_code, summary_line, verdict}`
-   and `totals` = `%{pass, fail, total}`.
+   totals}` with `courts` = `%{file, exit_code, summary_line, tests, verdict}`
+   and `totals` = `%{pass, fail, total, tests}`.
 
-The task is a REPORT, not a gate: it always exits 0. The gate is the
-JSON itself — `totals.fail == 0`.
+The task fails closed: after writing the JSON it exits 1 with
+`REFUSED[v1_conformance_vacuous]` when the glob matched 0 files, the
+selection is empty, or 0 tests executed, and with
+`REFUSED[v1_conformance_failed]` when any court failed. A court that exits 0
+with 0 tests is a FAIL.
 
 Runtime expectation: minutes to tens of minutes (the serial tail drives
 real Bandit loopback listeners and shared transports). Use `--only` to
 iterate on a subset.
 
-The external v1.1.0-rc protobuf/gRPC oracle (`test/support/a2a_v1_1_oracle/oracle.py`, driven by
-`test/ash_a2a_byte_server_conformance_test.exs`) runs in the `oracle` CI job with uv on PATH; see
+The external v1.1.0-rc protobuf/gRPC oracle (`test/support/a2a_v1_1_oracle/oracle.py`; its former
+driver `test/ash_a2a_byte_server_conformance_test.exs` no longer exists on disk, UNVERIFIED whether
+any live court drives it) was run by the `oracle` CI job with uv on PATH; see
 [A2A v1.1 conformance statement](a2a-v1-1-conformance.md).
 
-## Court inventory (39 courts)
+## Court inventory (18 courts)
 
-The court set is **39 files**: the 41 files matching
-`test/ash_a2a_v1_*_test.exs` minus the 2 explicit exclusions below. It is
-derived by glob at run time (`v1_courts/0` in
+The court set is the **18 files** `test/courts/01_*` .. `18_*` (count read
+from disk), derived by glob at run time (`v1_courts/0` in
 `lib/mix/tasks/ash_a2a.v1_conformance_report.ex`); there is no
-hand-maintained list, and `test/tck_assert_script_test.exs` re-checks this
-count against the disk.
+hand-maintained list and no exclusions. The earlier 39-court inventory
+described the `test/ash_a2a_v1_*` suite deleted in `bc852d8d`. The courts
+are not a one-to-one map of the 29 rows in the conformance statement; see
+[the statement](a2a-v1-conformance.md) for per-row standing.
 
-Deliberately NOT in the list (see the module's comment block):
-`test/ash_a2a_v1_conformance_report_test.exs` (the runner's own
-self-test; listing it would recurse),
-`test/ash_a2a_v1_check_gate_serial_test.exs` (build-gate self-check,
-not protocol behavior), and `test/ash_a2a_zach_courts_test.exs`
-(adversarial extension courts over the DSL/executor surface, not v1.0
-protocol conformance). There is no `test/tck/` directory; TCK
+There is no `test/tck/` directory; TCK
 configuration lives in `tck_sut.exs`, `tck_sut_auth.exs`,
 `priv/tck/test_dy4_auth_lanes.py`, and the `tck` job in
 `.github/workflows/ci.yml`, which runs the official suite at the pin in
@@ -89,8 +88,8 @@ uv downloads the Python 3.15 interpreter the TCK requires, so no extra
 third-party action is added), runs `run_tck.py` from that venv, reads
 `reports/compatibility.json`, and asserts with `scripts/tck_assert.py`
 (fails on any failed MUST requirement; prints pass/fail/not_tested/skipped/
-manual counts; court `test/tck_assert_script_test.exs`, fixture
-`test/fixtures/tck/compatibility_sample.json`). The CI job was reproduced
+manual counts; fixture `test/fixtures/tck/compatibility_sample.json`; its former
+court `test/tck_assert_script_test.exs` is deleted, UNVERIFIED). The CI job was reproduced
 step by step locally at the pin (SUT on `TCK_SUT_PORT`, gRPC on port+1): the
 assert line is `pass=99 fail=1 not_tested=18 skipped=6 manual=9 must_fail=0
 expected_fail=1 unexpected_fail=0`, assert exit 0, `run_tck.py` exit 1 (the
@@ -114,8 +113,8 @@ legitimate value satisfies both and the MUST wins. The failure is recorded in
 spec sections, TCK commits). `scripts/tck_assert.py PATH --expected-failures
 scripts/tck_expected_failures.json --tck-sha SHA` tolerates only listed ids
 that still fail on the named TCK commits, and exits 1 for any unlisted failure
-or for a listed id that starts passing, so the list cannot rot (court:
-`test/tck_assert_script_test.exs`). The `tck` job's assertion step uses it and
+or for a listed id that starts passing, so the list cannot rot (its former court
+`test/tck_assert_script_test.exs` is deleted; UNVERIFIED). The `tck` job's assertion step uses it and
 accepts `run_tck.py` exit 1 only when the assert passed with at least one
 expected failure. The unposted report text is
 [tck-upstream-issue-draft.md](tck-upstream-issue-draft.md). Witnessed

@@ -582,13 +582,16 @@ defmodule AshA2A.Protocol.Agent do
                   state
                 )
 
+              AshA2A.Protocol.Task.terminal?(task) ->
+                {:reply, {:error, :not_continuable}, state}
+
+              # Blocking continuation: the guard check above and the
+              # generation-bumping write below happen in this one call, so a
+              # second send carrying the same guard sees the new generation
+              # and gets `:generation_mismatch`. The worker runs the
+              # already-admitted task (the message is not appended twice).
               true ->
-                spawn_task_worker(
-                  {:continue, message, task, extensions},
-                  from,
-                  task.id,
-                  state
-                )
+                admit_continue_blocking(message, task, extensions, from, state)
             end
 
           {:error, :not_found} ->
@@ -1056,6 +1059,20 @@ defmodule AshA2A.Protocol.Agent do
       {:ok, state} ->
         state = AshA2A.Protocol.Agent.State.track_context(state, task)
         if is_pid(notify), do: send(notify, {:ash_a2a_task_admitted, task.id})
+        spawn_task_worker({:admitted, message, task, extensions}, from, task.id, state)
+
+      {:error, reason} ->
+        {:reply, {:error, store_write_error(reason)}, state}
+    end
+  end
+
+  defp admit_continue_blocking(message, task, extensions, from, state) do
+    task = AshA2A.Protocol.Task.Generation.append_message(task, message)
+    task = AshA2A.Protocol.Agent.State.transition(task, :working)
+
+    case AshA2A.Protocol.Agent.State.put_task_checked(state, task) do
+      {:ok, state} ->
+        state = AshA2A.Protocol.Agent.State.track_context(state, task)
         spawn_task_worker({:admitted, message, task, extensions}, from, task.id, state)
 
       {:error, reason} ->

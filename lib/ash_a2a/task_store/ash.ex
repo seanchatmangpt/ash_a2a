@@ -90,7 +90,8 @@ defmodule AshA2A.TaskStore.Ash do
   def put(ref, %Task{} = task), do: do_put(ref, task, :any)
 
   @doc "Upsert guarded by `expected_version:` (`0` = must not exist yet)."
-  @spec put(term(), Task.t(), keyword()) :: :ok | {:error, :version_conflict}
+  @spec put(term(), Task.t(), keyword()) ::
+          :ok | {:error, :version_conflict | :terminal_immutable | :stale_generation}
   def put(ref, %Task{} = task, opts) when is_list(opts),
     do: do_put(ref, task, Keyword.get(opts, :expected_version, :any))
 
@@ -204,10 +205,14 @@ defmodule AshA2A.TaskStore.Ash do
         terminal_immutable?(existing, task) ->
           {:error, :terminal_immutable}
 
-        # Stale write: a lower generation never overwrites a higher stored one
-        # (no-op, `:ok`, version not bumped).
-        stale_generation?(existing, task) ->
+        # Byte-identical rewrite: no-op `:ok`, version not bumped.
+        identical?(existing, task) ->
           :ok
+
+        # Stale write: a generation not strictly greater than the stored one
+        # is refused.
+        stale_generation?(existing, task) ->
+          {:error, :stale_generation}
 
         true ->
           attrs = columns(task, current + 1)
@@ -315,9 +320,14 @@ defmodule AshA2A.TaskStore.Ash do
 
   defp stale_generation?(%TaskRow{payload: %Task{generation: stored}}, %Task{generation: new})
        when is_integer(stored) and is_integer(new),
-       do: new < stored
+       do: new <= stored
 
   defp stale_generation?(_, _), do: false
+
+  defp identical?(%TaskRow{payload: %Task{} = stored}, %Task{} = incoming),
+    do: stored == at_rest(incoming)
+
+  defp identical?(_, _), do: false
 
   defp columns(%Task{} = task, version) do
     stored = at_rest(task)

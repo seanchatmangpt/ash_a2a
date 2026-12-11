@@ -50,6 +50,72 @@ defmodule AshA2A.Courts.SemanticCourt13Test do
   alias AshA2A.Semantic.LlmBoundary
   alias AshA2A.Semantic.Unknown
 
+  # -- Anti-vacuity: a shrunken table generates fewer tests, never zero silently --
+
+  describe "vector tables are non-vacuous" do
+    test "every generated table keeps at least its current real vector count" do
+      tables = [
+        {:bounds_new_vectors, C13.bounds_new_vectors(), 5},
+        {:bounds_admit_vectors, C13.bounds_admit_vectors(), 5},
+        {:bounds_consume_vectors, C13.bounds_consume_vectors(), 3},
+        {:bounds_delegate_vectors, C13.bounds_delegate_vectors(), 8},
+        {:iri_validate_vectors, C13.iri_validate_vectors(), 11},
+        {:mint_vectors, C13.mint_vectors(), 10},
+        {:llm_claim_vectors, C13.llm_claim_vectors(), 11},
+        {:perimeter_claim_vectors, C13.perimeter_claim_vectors(), 3},
+        {:allocate_vectors, C13.allocate_vectors(), 6},
+        {:allocator_new_vectors, C13.allocator_new_vectors(), 6}
+      ]
+
+      shrunk =
+        for {name, vectors, minimum} <- tables, length(vectors) < minimum do
+          {name, length(vectors), minimum}
+        end
+
+      assert shrunk == []
+    end
+
+    test "bounds_new_vectors keeps >= 5 rows" do
+      assert length(C13.bounds_new_vectors()) >= 5
+    end
+
+    test "bounds_admit_vectors keeps >= 5 rows" do
+      assert length(C13.bounds_admit_vectors()) >= 5
+    end
+
+    test "bounds_consume_vectors keeps >= 3 rows" do
+      assert length(C13.bounds_consume_vectors()) >= 3
+    end
+
+    test "bounds_delegate_vectors keeps >= 8 rows" do
+      assert length(C13.bounds_delegate_vectors()) >= 8
+    end
+
+    test "iri_validate_vectors keeps >= 11 rows" do
+      assert length(C13.iri_validate_vectors()) >= 11
+    end
+
+    test "mint_vectors keeps >= 10 rows" do
+      assert length(C13.mint_vectors()) >= 10
+    end
+
+    test "llm_claim_vectors keeps >= 11 rows" do
+      assert length(C13.llm_claim_vectors()) >= 11
+    end
+
+    test "perimeter_claim_vectors keeps >= 3 rows" do
+      assert length(C13.perimeter_claim_vectors()) >= 3
+    end
+
+    test "allocate_vectors keeps >= 6 rows" do
+      assert length(C13.allocate_vectors()) >= 6
+    end
+
+    test "allocator_new_vectors keeps >= 6 rows" do
+      assert length(C13.allocator_new_vectors()) >= 6
+    end
+  end
+
   # -- Bounds ------------------------------------------------------------
 
   describe "Bounds refusals" do

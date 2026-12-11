@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 defmodule Mix.Tasks.AshA2a.V1ConformanceReport do
-  @shortdoc "Runs every A2A v1.0 conformance court plus the v1.1 court list and emits a machine-readable JSON verdict report"
+  @shortdoc "Runs every court under test/courts and emits a machine-readable JSON verdict report (fails closed on vacuous runs)"
 
   @moduledoc """
   One command that runs every A2A v1.0 conformance court in this repo and
@@ -33,23 +33,27 @@ defmodule Mix.Tasks.AshA2a.V1ConformanceReport do
 
   ## What it does
 
-  1. Derives the court list from a glob of `test/ash_a2a_v1_*_test.exs`
-     minus the explicit exclusions (`excluded_v1_files/0`); there is no
-     hand-maintained list or count, so a new court file is run, never
-     silently skipped.
+  1. Derives the court list from a glob of `test/courts/*_test.exs`
+     minus the explicit exclusions (`excluded_v1_files/0`, currently empty);
+     there is no hand-maintained list or count, so a new court file is run,
+     never silently skipped. (The former `test/ash_a2a_v1_*_test.exs`
+     suite was deleted in commit bc852d8d and replaced by the 18 courts
+     under `test/courts/`.)
   2. Verifies each entry against the real filesystem at runtime; an entry
      that no longer exists on disk becomes a court-status entry with
      `verdict: "FAIL"` and `exit_code: null` (a court you cannot execute is
      not a court that passed).
   3. Runs each existing court as a REAL OS subprocess
      (`mix test <file> --include serial`), capturing the exit code and the
-     ExUnit summary line.
-  4. Adds the explicit A2A v1.1 court list (`v1_1_courts/0`: `x1`..`x5`,
-     `v1_1_codec`, `v2`..`v14` generation/live files, `b3_v11_courts`,
-     `t1_downgrade_wire`), subject to the same runtime existence check.
+     ExUnit summary line. A court that exits 0 but executed 0 tests is a
+     FAIL.
+  4. Adds the explicit extra court list (`v1_1_courts/0`, currently empty:
+     every file it formerly named was deleted), subject to the same runtime
+     existence check.
   5. Writes the JSON report: `%{generated_at, elixir_version, courts,
      totals}`, where `courts` is a list of `%{file, exit_code, summary_line,
-     verdict: "PASS" | "FAIL"}` and `totals` is `%{pass, fail, total}`.
+     tests, verdict: "PASS" | "FAIL"}` and `totals` is `%{pass, fail, total,
+     tests}`.
 
   ## Options
 
@@ -59,16 +63,17 @@ defmodule Mix.Tasks.AshA2a.V1ConformanceReport do
       into the report's `tck` key. An unreadable/unrecognized file is
       recorded as `tck: %{source, error}`, never silently dropped.
     * `--only SUBSTRING` -- run only courts whose file name contains
-      SUBSTRING. Used for iteration; also the documented empty-result path:
-      a substring matching no court produces a valid report with
-      `courts: []` and `totals.total == 0` and still exits 0, because a
-      report over zero selected courts is a well-formed empty report, not
-      an error.
+      SUBSTRING. Used for iteration. A substring matching no court is a
+      vacuous selection and fails closed like any other empty run.
 
   ## Exit status
 
-  This is a REPORT task, not a gate: it always exits 0. The gate is the
-  JSON itself -- `totals.fail == 0` is the operator's conformance check.
+  This task FAILS CLOSED. The JSON report (stdout and `--out`) is always
+  written first; then the task raises (exit 1) with a typed
+  `REFUSED[v1_conformance_vacuous]` message when the glob matched 0 files,
+  the court list is empty, the selection is empty, or the executed test
+  count is 0, and with `REFUSED[v1_conformance_failed]` when
+  `totals.fail > 0`. A run with zero executed tests never passes.
 
   ## Runtime expectation
 
@@ -81,31 +86,21 @@ defmodule Mix.Tasks.AshA2a.V1ConformanceReport do
 
   ## Maintaining the court list
 
-  Nothing to maintain: `v1_courts/0` globs `test/ash_a2a_v1_*_test.exs`
+  Nothing to maintain: `v1_courts/0` globs `test/courts/*_test.exs`
   (relative to the working directory, the repo root) and subtracts
-  `excluded_v1_files/0`. A new v1 court file is picked up automatically;
+  `excluded_v1_files/0`. A new court file is picked up automatically;
   a file that should not be a court must be added to the exclusion list
   below with a reason.
   """
 
   use Mix.Task
 
-  @v1_glob "test/ash_a2a_v1_*_test.exs"
+  @v1_glob "test/courts/*_test.exs"
 
-  # Deliberately NOT courts (see `@excluded_v1_files` below):
-  #
-  #   * test/ash_a2a_v1_conformance_report_test.exs -- the runner's own
-  #     self-test (it invokes THIS task as a subprocess); not a v1.0 protocol
-  #     conformance court, and listing it would make the report recurse.
-  #
-  #   * test/ash_a2a_v1_check_gate_serial_test.exs -- exercises the serial
-  #     check-gate tooling (mix alias / CI gate wiring), not A2A v1.0 protocol
-  #     behavior; it is a build-gate self-check, not a protocol conformance court.
-  #
-  #   * test/ash_a2a_zach_courts_test.exs -- adversarial extension courts over
-  #     the DSL/executor surface (non-vacuity, ToA2AError totality, executor
-  #     dispatch). They exercise v1.0 APIs but are extension courts, not v1.0
-  #     protocol conformance; the report's scope is protocol conformance only.
+  # No file under test/courts/ is excluded: every court is a real court.
+  # The former exclusions (ash_a2a_v1_conformance_report_test.exs,
+  # ash_a2a_v1_check_gate_serial_test.exs, ash_a2a_zach_courts_test.exs) were
+  # deleted in commit bc852d8d.
 
   @switches [out: :string, only: :string, tck_report: :string]
 
@@ -131,7 +126,8 @@ defmodule Mix.Tasks.AshA2a.V1ConformanceReport do
     totals = %{
       pass: Enum.count(courts, &(&1.verdict == "PASS")),
       fail: Enum.count(courts, &(&1.verdict == "FAIL")),
-      total: length(courts)
+      total: length(courts),
+      tests: courts |> Enum.map(& &1.tests) |> Enum.sum()
     }
 
     report = %{
@@ -160,12 +156,53 @@ defmodule Mix.Tasks.AshA2a.V1ConformanceReport do
     end
 
     Mix.shell().info(
-      "totals: #{totals.pass} PASS, #{totals.fail} FAIL, #{totals.total} total " <>
-        "(report task: exit 0 regardless; the gate is totals.fail == 0)"
+      "totals: #{totals.pass} PASS, #{totals.fail} FAIL, #{totals.total} total, " <>
+        "#{totals.tests} tests executed (fail-closed gate)"
     )
 
-    :ok
+    case gate(all_courts, selected, totals) do
+      :ok -> :ok
+      {:refused, message} -> Mix.raise(message)
+    end
   end
+
+  @doc """
+  Fail-closed verdict over a run: `:ok` or `{:refused, typed_message}`.
+
+  Vacuity is refused before failures: no court files, an empty selection or
+  zero executed tests never pass.
+
+      iex> Mix.Tasks.AshA2a.V1ConformanceReport.gate([], [], %{fail: 0, tests: 0})
+      {:refused, "REFUSED[v1_conformance_vacuous]: no court files found (glob test/courts/*_test.exs and the explicit list are both empty)"}
+      iex> Mix.Tasks.AshA2a.V1ConformanceReport.gate(["a"], [], %{fail: 0, tests: 0})
+      {:refused, "REFUSED[v1_conformance_vacuous]: the selection matched 0 of 1 court files"}
+      iex> Mix.Tasks.AshA2a.V1ConformanceReport.gate(["a"], ["a"], %{fail: 0, tests: 0})
+      {:refused, "REFUSED[v1_conformance_vacuous]: 0 tests executed"}
+      iex> Mix.Tasks.AshA2a.V1ConformanceReport.gate(["a"], ["a"], %{fail: 1, tests: 3})
+      {:refused, "REFUSED[v1_conformance_failed]: 1 court(s) failed"}
+      iex> Mix.Tasks.AshA2a.V1ConformanceReport.gate(["a"], ["a"], %{fail: 0, tests: 3})
+      :ok
+  """
+  def gate([], _selected, _totals) do
+    {:refused,
+     "REFUSED[v1_conformance_vacuous]: no court files found " <>
+       "(glob #{@v1_glob} and the explicit list are both empty)"}
+  end
+
+  def gate(all, [], _totals) do
+    {:refused,
+     "REFUSED[v1_conformance_vacuous]: the selection matched 0 of #{length(all)} court files"}
+  end
+
+  def gate(_all, _selected, %{tests: 0}) do
+    {:refused, "REFUSED[v1_conformance_vacuous]: 0 tests executed"}
+  end
+
+  def gate(_all, _selected, %{fail: fail}) when fail > 0 do
+    {:refused, "REFUSED[v1_conformance_failed]: #{fail} court(s) failed"}
+  end
+
+  def gate(_all, _selected, _totals), do: :ok
 
   # Runs one court as a real OS subprocess. A missing court file becomes a
   # FAIL court-status entry (nothing was executed, so nothing passed).
@@ -175,6 +212,7 @@ defmodule Mix.Tasks.AshA2a.V1ConformanceReport do
         file: court,
         exit_code: nil,
         summary_line: "court file missing on disk",
+        tests: 0,
         verdict: "FAIL"
       }
     else
@@ -184,13 +222,38 @@ defmodule Mix.Tasks.AshA2a.V1ConformanceReport do
           env: mix_subprocess_env()
         )
 
+      tests = executed_tests(output)
+
       %{
         file: court,
         exit_code: exit_code,
         summary_line: summary_line(output),
-        verdict: if(exit_code == 0, do: "PASS", else: "FAIL")
+        tests: tests,
+        verdict: if(exit_code == 0 and tests > 0, do: "PASS", else: "FAIL")
       }
     end
+  end
+
+  # Executed test count from ExUnit's summary line ("N tests"/"N properties");
+  # 0 when no summary was printed (compile error, nothing ran).
+  @doc false
+  def executed_tests(output) do
+    output
+    |> String.split("\n")
+    |> Enum.reverse()
+    |> Enum.find_value(0, fn line ->
+      cond do
+        m = Regex.run(~r/(\d+) (?:tests?|properties), \d+ failures?/, line) ->
+          String.to_integer(Enum.at(m, 1))
+
+        # ExUnit 1.20 summary: "Result: N passed" or "Result: P/N passed, K invalid".
+        m = Regex.run(~r/Result:\s+(?:\d+\/)?(\d+)\s+passed/, line) ->
+          String.to_integer(Enum.at(m, 1))
+
+        true ->
+          nil
+      end
+    end)
   end
 
   # The subprocess reuses the parent's MIX_BUILD_ROOT when the parent set
@@ -224,50 +287,25 @@ defmodule Mix.Tasks.AshA2a.V1ConformanceReport do
     end
   end
 
-  # Explicit exclusions from the census (see the comment above for
-  # reasons). Every test/ash_a2a_v1_*_test.exs file is a court unless it is
-  # listed here.
-  @excluded_v1_files [
-    "test/ash_a2a_v1_check_gate_serial_test.exs",
-    "test/ash_a2a_v1_conformance_report_test.exs"
-  ]
+  # Explicit exclusions from the census. Every test/courts/*_test.exs file is
+  # a court unless it is listed here (none are).
+  @excluded_v1_files []
 
   @doc false
   def excluded_v1_files, do: @excluded_v1_files
 
-  # A2A v1.1 court files outside the `ash_a2a_v1_*` glob. Listed explicitly;
-  # the runtime existence check in `run_court/1` turns a missing entry into a
-  # FAIL, so a renamed or deleted file is never a silent pass.
-  @v1_1_courts [
-    "test/generation_gating_courts_test.exs",
-    "test/protocol_downgrade_wire_test.exs",
-    "test/protocol_codec_v1_1_test.exs",
-    "test/grpc_live_session_test.exs",
-    "test/client_generation_support_test.exs",
-    "test/client_live_transport_test.exs",
-    "test/generation_plug_wiring_test.exs",
-    "test/sse_generation_frames_test.exs",
-    "test/http_json_live_session_test.exs",
-    "test/task_generation_lifecycle_test.exs",
-    "test/ash_agent_generation_test.exs",
-    "test/push_config_protocol_version_test.exs",
-    "test/stream_generation_frames_test.exs",
-    "test/live_session_streaming_test.exs",
-    "test/task_generation_guards_test.exs",
-    "test/http_json_generation_stream_test.exs",
-    "test/artifact_only_generation_guard_test.exs",
-    "test/grpc_generation_gaps_test.exs",
-    "test/email_replay_rate_limit_test.exs",
-    "test/agent_state_and_longpoll_test.exs",
-    "test/generation_store_durability_test.exs"
-  ]
+  # Extra court files outside the glob. Empty: every file this list formerly
+  # named (generation/live/downgrade files under test/) was deleted in
+  # commit bc852d8d. Add an entry only for a file that exists; the runtime
+  # existence check in `run_court/1` still turns a missing entry into a FAIL.
+  @v1_1_courts []
 
-  @doc "A2A v1.1 court files outside the `ash_a2a_v1_*` glob (explicit list)."
+  @doc "Extra court files outside the glob (explicit list, currently empty)."
   def v1_1_courts, do: @v1_1_courts
 
   @doc """
-  Court files: the v1 glob minus the explicit exclusions (sorted). The report
-  runs `all_courts/0` (this list plus the explicit v1.1 list).
+  Court files: the glob minus the explicit exclusions (sorted). The report
+  runs `all_courts/0` (this list plus the explicit extra list).
   """
   def v1_courts do
     (Path.wildcard(@v1_glob) -- @excluded_v1_files) |> Enum.sort()

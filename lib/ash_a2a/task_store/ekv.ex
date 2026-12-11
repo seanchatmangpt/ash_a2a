@@ -124,8 +124,8 @@ defmodule AshA2A.TaskStore.Ekv do
   end
 
   defp do_put(name, key, %AshA2A.Protocol.Task{id: _task_id} = task, attempts) do
-    # Stale write: a lower generation never overwrites a higher stored one
-    # (no-op, `:ok`). Uses EKV.lookup/2 + if_vsn: CAS so concurrent writers
+    # Stale write: a generation not strictly greater than the stored one is
+    # refused with `{:error, :stale_generation}`. Uses EKV.lookup/2 + if_vsn: CAS so concurrent writers
     # cannot interleave between the generation check and the write.
     case EKV.lookup(name, key) do
       # Terminal-state immutability: refuse without writing.
@@ -143,9 +143,11 @@ defmodule AshA2A.TaskStore.Ekv do
 
   defp do_put_found(name, key, task, found, attempts) do
     case found do
-      {%AshA2A.Protocol.Task{generation: stored}, _vsn}
-      when is_integer(stored) and is_integer(task.generation) and task.generation < stored ->
-        :ok
+      # Strict generation: new must be > stored, otherwise refused as stale,
+      # except a byte-identical rewrite, which is a no-op `:ok`.
+      {%AshA2A.Protocol.Task{generation: stored} = stored_task, _vsn}
+      when is_integer(stored) and is_integer(task.generation) and task.generation <= stored ->
+        if stored_task == at_rest(task), do: :ok, else: {:error, :stale_generation}
 
       {_existing, vsn} ->
         put_cas(name, key, task, vsn, attempts)

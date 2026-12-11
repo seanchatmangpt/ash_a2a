@@ -92,7 +92,7 @@ defmodule AshA2A.Transport.HTTPJSON do
                                                         {"taskId", "pushNotificationConfig"}
                                                         shape
       GET  /tasks/{id}/pushNotificationConfigs          200 [TaskPushNotificationConfig]
-      GET  /tasks/{id}/pushNotificationConfigs/{cid}    200 config | 400 when missing
+      GET  /tasks/{id}/pushNotificationConfigs/{cid}    200 config | 404 when missing
       DELETE /tasks/{id}/pushNotificationConfigs/{cid}  200 `null`
 
   The four push verbs delegate to the very same `AshA2A.A2ATransport.PushConfigRPC`
@@ -100,9 +100,9 @@ defmodule AshA2A.Transport.HTTPJSON do
   list,delete}` against the named `:transport`'s `PushConfigStore`), so both
   bindings answer identical error envelopes by construction: unknown or foreign
   task -> `-32001` (404 here), refused webhook URL -> `-32602` with the
-  `refused_webhook_*` detail, missing config on get -> `-32602` with the
-  "push notification config not found" detail (delete is idempotent per TCK
-  PUSH-DEL-002 and answers success on a miss). When push notifications are not
+  `refused_webhook_*` detail, missing config on get -> `-32001` TaskNotFound
+  (spec 3.1.8, as `PushConfigRPC` answers it; 404 here; delete is idempotent
+  per TCK PUSH-DEL-002 and answers success on a miss). When push notifications are not
   enabled (`:push_notifications` false, the default, or no running `:transport`)
   every push route answers `400` with the `-32003`
   `PUSH_NOTIFICATION_NOT_SUPPORTED` `ErrorInfo` -- never a 404, so the routes'
@@ -1102,11 +1102,12 @@ defmodule AshA2A.Transport.HTTPJSON do
 
   # A non-negative int64 query/body value (integer or numeric string).
   defp nonneg(nil, _name), do: {:ok, nil}
-  defp nonneg(n, _name) when is_integer(n) and n >= 0, do: {:ok, n}
+  defp nonneg(n, _name) when is_integer(n) and n >= 0 and n <= 9_223_372_036_854_775_807,
+    do: {:ok, n}
 
   defp nonneg(s, name) when is_binary(s) do
     case Integer.parse(s) do
-      {n, ""} when n >= 0 -> {:ok, n}
+      {n, ""} when n >= 0 and n <= 9_223_372_036_854_775_807 -> {:ok, n}
       _ -> {:error, Error.invalid_params("\"#{name}\" must be a non-negative integer")}
     end
   end
@@ -1378,7 +1379,15 @@ defmodule AshA2A.Transport.HTTPJSON do
         end
 
       event, conn ->
-        {:cont, send_frame(conn, event)}
+        {:ok, encoded} = AshA2A.Protocol.JSON.encode_stream_response(event)
+
+        # These events come from the agent fan-out, not the transport log, so
+        # no log seq exists; the task generation (strictly increasing per task,
+        # the same cursor `?lastSeenGeneration=` resumes from) is the `id:`.
+        case write_raw_frame(conn, encoded, AshA2A.A2ATransport.TaskEvents.generation_of(encoded)) do
+          {:ok, conn} -> {:cont, conn}
+          {:error, conn} -> {:halt, conn}
+        end
     end)
   end
 
@@ -1395,16 +1404,24 @@ defmodule AshA2A.Transport.HTTPJSON do
   end
 
   defp send_raw_frame(conn, encoded) do
+    {_status, conn} = write_raw_frame(conn, encoded, nil)
+    conn
+  end
+
+  # `{:error, conn}` means the client is gone: callers stop their loop. A
+  # logged event carries its seq as the SSE `id:` line (Last-Event-ID resume).
+  defp write_raw_frame(conn, encoded, seq) do
     case AshA2A.Protocol.DowngradeWire.frame(conn, encoded) do
       :drop ->
-        conn
+        {:ok, conn}
 
       {:ok, encoded} ->
-        data = "data: " <> Jason.encode!(encoded) <> "\n\n"
+        id_line = if is_integer(seq), do: "id: #{seq}\n", else: ""
+        data = id_line <> "data: " <> Jason.encode!(encoded) <> "\n\n"
 
         case chunk(conn, data) do
-          {:ok, conn} -> conn
-          {:error, _closed} -> conn
+          {:ok, conn} -> {:ok, conn}
+          {:error, _closed} -> {:error, conn}
         end
     end
   end
@@ -1621,6 +1638,9 @@ defmodule AshA2A.Transport.HTTPJSON do
       {:error, :invalid_page_token} ->
         send_error(conn, 400, Error.invalid_params("\"pageToken\" is invalid"))
 
+      {:error, :invalid_filter} ->
+        send_error(conn, 400, Error.invalid_params("\"statusTimestampAfter\" is invalid"))
+
       {:error, reason} ->
         error = error_for(reason)
         send_error(conn, status_for(error), error)
@@ -1749,8 +1769,13 @@ defmodule AshA2A.Transport.HTTPJSON do
     {conn, last, final?, st} =
       Enum.reduce_while(backlog, {conn, 0, false, st}, fn {seq, _kind, payload, final?},
                                                           {conn, _last, _, st} ->
-        {conn, st} = send_logged(conn, payload, st)
-        if final?, do: {:halt, {conn, seq, true, st}}, else: {:cont, {conn, seq, false, st}}
+        {conn, st} = send_logged(conn, seq, payload, st)
+
+        cond do
+          Map.get(st, :closed, false) -> {:halt, {conn, seq, true, st}}
+          final? -> {:halt, {conn, seq, true, st}}
+          true -> {:cont, {conn, seq, false, st}}
+        end
       end)
 
     # A resume behind the stored task with no logged events to replay: the
@@ -1773,18 +1798,25 @@ defmodule AshA2A.Transport.HTTPJSON do
           {conn, st}
       end
 
-    conn = if final?, do: conn, else: follow_subscription(conn, task.id, last, 0, st)
-    if transport?, do: AshA2A.A2ATransport.TaskEvents.unsubscribe(transport, task.id)
-    conn
+    try do
+      if final?, do: conn, else: follow_subscription(conn, task.id, last, 0, st)
+    after
+      if transport?, do: AshA2A.A2ATransport.TaskEvents.unsubscribe(transport, task.id)
+    end
   end
 
   # A logged transport event: delivered unless the client already holds its
   # generation.
-  defp send_logged(conn, payload, st) do
+  defp send_logged(conn, seq, payload, st) do
     if frame_allowed?(payload, st) do
       gen = payload_generation(payload)
       floor = if is_integer(gen), do: max(gen, st.floor), else: st.floor
-      {send_raw_frame(conn, payload), %{st | floor: floor, seen: max(st.seen, floor)}}
+      st = %{st | floor: floor, seen: max(st.seen, floor)}
+
+      case write_raw_frame(conn, payload, seq) do
+        {:ok, conn} -> {conn, st}
+        {:error, conn} -> {conn, Map.put(st, :closed, true)}
+      end
     else
       {conn, st}
     end
@@ -1853,8 +1885,15 @@ defmodule AshA2A.Transport.HTTPJSON do
         follow_subscription(conn, task_id, last, idle, st)
 
       {:a2a_task_event, ^task_id, seq, _kind, payload, final?} when is_integer(seq) ->
-        {conn, st} = send_logged(conn, payload, st)
-        if final?, do: conn, else: follow_subscription(conn, task_id, seq, 0, st)
+        {conn, st} = send_logged(conn, seq, payload, st)
+
+        if final? or Map.get(st, :closed, false),
+          do: conn,
+          else: follow_subscription(conn, task_id, seq, 0, st)
+
+      # Evicted by the events server (mailbox over cap): typed :slow_consumer.
+      {:a2a_slow_consumer, ^task_id} ->
+        conn
 
       {:a2a_task_event, ^task_id, %AshA2A.Protocol.Task{} = task} ->
         {conn, st} = send_delta(conn, AshA2A.Protocol.Task.Delta.events(st.prev, task), st)
@@ -2155,6 +2194,11 @@ defmodule AshA2A.Transport.HTTPJSON do
     }
 
   # -- POST /tasks/{id}:cancel -------------------------------------------------
+
+  defp handle_cancel(conn, _opts, "") do
+    error = Error.invalid_params("task id must be a non-empty string")
+    send_error(conn, 400, error)
+  end
 
   defp handle_cancel(conn, opts, task_id) do
     principal = scoped_caller(conn)

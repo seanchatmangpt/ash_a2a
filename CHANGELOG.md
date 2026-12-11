@@ -11,6 +11,12 @@ are unverified. See `docs/reference/a2a-v1-1-conformance.md` for row-level statu
 
 ## [Unreleased]
 
+- Docs: corrected spec-vintage claims. README and the v1.1 conformance statement no longer
+  say conformance is pinned to upstream tag `v1.1.0-rc`, byte-for-byte upstream parity, or
+  "12/12 RPCs including SendLiveMessage". v1.0.x is the published spec; the 1.1 surface is
+  an opt-in draft extension (negotiated via `A2A-Version` 1.1). Added
+  `docs/reference/proto-provenance.md` (paths, sizes, SHA-512 of the three vendored protos).
+  `docs/reference/a2a-v1_1-readiness.md` retargeted likewise.
 - gRPC: an auth interceptor returning `:ok` (no identity) is anonymous and is now refused
   (UNAUTHENTICATED) unless `allow_anonymous` is set. The gRPC supervisor deletes its
   `allow_anonymous` env value on stop and on a start that omits the option. HTTPJSON serves

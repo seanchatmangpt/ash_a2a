@@ -4,21 +4,35 @@ defmodule AshA2A.Transport.GRPC.Downgrade do
 
   `strip(struct, version)` clears the v1.1-only fields (Task `generation` /
   `timeline`, Artifact `start_generation` / `end_generation` / `role`, event
-  and timeline-entry `generation`) to their pb zero values when the negotiated
-  version is explicitly below 1.1 (`AshA2A.Protocol.Downgrade.applies?/1`).
+  and timeline-entry `generation`) to their pb zero values unless the client
+  negotiated version >= 1.1.
   A `StreamResponse` carrying only a `message_update` is `:drop`ped. Any other
-  version (including `nil`, no header) returns the struct unchanged.
+  version (including `nil`, no header) is treated as v1.0 and stripped; only an
+  explicit version >= 1.1 returns the struct unchanged.
   """
 
-  alias AshA2A.Protocol.Downgrade
   alias Lf.A2a.V1
 
   @spec strip(term(), String.t() | nil) :: term() | :drop
   def strip(struct, version) do
-    if Downgrade.applies?(version), do: do_strip(struct), else: struct
+    if extension?(version), do: struct, else: do_strip(struct)
   end
 
-  defp do_strip(%V1.StreamResponse{payload: {:message_update, _}}), do: :drop
+  @doc """
+  True only when the client explicitly negotiated version >= 1.1. A nil or
+  unknown version is baseline v1.0.
+  """
+  @spec extension?(term()) :: boolean()
+  def extension?(version) when is_binary(version),
+    do: AshA2A.Protocol.Version.at_least?(version, "1.1")
+
+  def extension?(_), do: false
+
+  defp do_strip(%V1.StreamResponseExt{payload: {kind, _}}) when kind in [:message_update, :error],
+    do: :drop
+
+  defp do_strip(%V1.StreamResponseExt{payload: {kind, inner}} = resp),
+    do: %{resp | payload: {kind, do_strip(inner)}}
 
   defp do_strip(%V1.StreamResponse{payload: {kind, inner}} = resp),
     do: %{resp | payload: {kind, do_strip(inner)}}

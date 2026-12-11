@@ -6,6 +6,12 @@ defmodule AshA2A.Protocol.TaskStore do
   receives a store reference (opaque term) that the implementation uses
   to locate its storage — e.g., an ETS table name or a connection PID.
 
+  ## Write contract
+
+  `c:put/2` enforces terminal immutability and strictly increasing
+  generations, returning the typed errors `{:error, :terminal_immutable}` and
+  `{:error, :stale_generation}`; see `c:put/2`.
+
   ## Implementing a Custom Store
 
       defmodule MyApp.RedisTaskStore do
@@ -90,10 +96,21 @@ defmodule AshA2A.Protocol.TaskStore do
   @doc """
   Stores or updates a task.
 
-  A write that changes the state of a stored terminal task is refused with
-  `{:error, :terminal_immutable}` (see `terminal_immutable?/2`).
+  Write contract, shared by every backend:
+
+    * **Terminal immutable.** A write that changes the state of a stored
+      terminal task is refused with `{:error, :terminal_immutable}` (see
+      `terminal_immutable?/2`). A terminal task may only be rewritten with the
+      same state at a strictly greater generation.
+    * **Strict generation.** When both stored and incoming generations are
+      integers, the incoming one must be strictly greater. Otherwise the write
+      is refused with `{:error, :stale_generation}` and storage is untouched.
+    * **Idempotent rewrite.** A byte-identical rewrite of the stored task
+      returns `:ok` without change.
+    * No tombstones: a write for an absent id is a create.
   """
-  @callback put(ref(), AshA2A.Protocol.Task.t()) :: :ok | {:error, term()}
+  @callback put(ref(), AshA2A.Protocol.Task.t()) ::
+              :ok | {:error, :terminal_immutable | :stale_generation | term()}
 
   @doc """
   Deletes a task by ID.

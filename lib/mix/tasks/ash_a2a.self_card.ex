@@ -25,7 +25,7 @@ defmodule Mix.Tasks.AshA2a.SelfCard do
   Each skill's description is derived from the compiled module docs
   (`Code.fetch_docs/1`) of the corresponding module — never invented. The
   card is served-shape: the builder normalizes `supported_interfaces`
-  to `AshA2A.Protocol.Version.protocol_version/0` (currently `"1.1"`).
+  to `AshA2A.Protocol.Version.protocol_version/0` (currently `"1.0"`).
 
   ## Usage
 

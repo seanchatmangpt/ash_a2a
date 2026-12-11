@@ -5,13 +5,17 @@
 [![CI](https://github.com/seanchatmangpt/ash_a2a/actions/workflows/ci.yml/badge.svg)](https://github.com/seanchatmangpt/ash_a2a/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-`AshA2A` is a `Spark.Dsl.Extension` for [Ash Framework](https://ash-hq.org/) that exposes public `Ash.Resource` and `Ash.Domain` actions as [A2A v1.1.0-rc](https://github.com/a2aproject/A2A) agent skills.
+`AshA2A` is a `Spark.Dsl.Extension` for [Ash Framework](https://ash-hq.org/) that exposes public `Ash.Resource` and `Ash.Domain` actions as [A2A](https://github.com/a2aproject/A2A) agent skills (published spec: v1.0.x).
 
 - **Ash is the source of truth:** public actions compile into A2A skills and a verified `AgentCard` (`/.well-known/agent-card.json`), while Ash policies and authority grants govern every invocation.
-- **Full A2A v1.1.0-rc wire surface:** JSON-RPC, HTTP+JSON, and gRPC bindings over `lf.a2a.v1.A2AService` (`12/12` RPCs), including `SendLiveMessage`, task generations/timeline (`ADR-002`), `ifGenerationMatch` (`-32010` / `409` / `ABORTED`), `lastSeenGeneration` replay, `userArtifacts` / `artifactUpdates`, and push notifications.
+- **A2A v1.0.x wire surface plus an opt-in 1.1 draft extension:** JSON-RPC, HTTP+JSON, and gRPC bindings over `lf.a2a.v1.A2AService`. The draft extension (task generations/timeline, `ifGenerationMatch` (`-32010` / `409` / `ABORTED`), `currentGeneration` long-poll, `lastSeenGeneration` resume, `userArtifacts` / `artifactUpdates`, and `SendLiveMessage`) is implemented ahead of any final spec and is only emitted to callers that negotiate `A2A-Version` 1.1.
 - **Compile-time verification:** Spark DSL verifiers catch invalid skill declarations, unserializable types, and misconfigured transports at compile time.
 
-> **Normative spec vintage:** Conformance is pinned to upstream `a2aproject/A2A` tag `v1.1.0-rc` (`priv/a2a_v1_1_spec_corpus/a2a.proto`, SHA-256 `8d9c363f8654205780654306af307355a7a34dcf96a8e221caf251268deab127`).
+> **Spec vintage:** the published upstream spec is v1.0.0 / v1.0.1. The 1.1 surface comes
+> from SDK tracker issues and unmerged proposals, not a normative release; `SendLiveMessage`
+> is an unmerged upstream proposal. No upstream commit SHA is recorded for the vendored
+> protos. See [proto provenance](docs/reference/proto-provenance.md) and
+> [known divergences](docs/reference/v1-1-known-divergences.md).
 
 ## Installation
 
@@ -83,7 +87,7 @@ config :ash_a2a, :agents, [MyApp.EchoAgent]
 
 Your AgentCard is served at `GET http://localhost:4000/.well-known/agent-card.json`. See the [Getting Started tutorial](docs/tutorials/getting-started.md) for calling it with `AshA2A.Protocol.Client`.
 
-## A2A v1.1.0-rc Surface
+## A2A 1.1 Draft Extension Surface (opt-in, `A2A-Version` 1.1)
 
 | Capability | Binding / Entrypoint | Reference |
 |---|---|---|
@@ -108,7 +112,7 @@ mix test
 # Full suite (default + serial)
 mix test.all
 
-# Byte-for-byte wire parity against upstream v1.1.0-rc protobuf/gRPC reference (12/12 RPCs)
+# Parity run against the vendored protobuf/gRPC reference (not an upstream byte-equality claim)
 scripts/a2a_v1_1_parity/setup.sh
 ulimit -n 4096 && mix ash_a2a.sim --parity --strict
 ```

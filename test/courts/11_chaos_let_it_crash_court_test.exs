@@ -296,7 +296,16 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
       )
       |> Enum.map(fn {:ok, r} -> r end)
 
-    assert Enum.all?(race, &(&1 in [{:ok, :written}, {:ok, :stale}, {:error, :terminal_immutable}]))
+    allowed = [
+      {:ok, :written},
+      {:ok, :unchanged},
+      {:error, :stale_generation},
+      {:error, :terminal_immutable}
+    ]
+
+    assert Enum.all?(race, &(&1 in allowed))
+    # Exactly one racer performs the working -> terminal move; the rest are refused or no-ops.
+    assert Enum.count(race, &(&1 == {:ok, :written})) == 1
 
     assert {:ok, settled} = Store.get(ctx.store, id)
     assert %AshA2A.Protocol.Task{id: ^id, generation: 2} = settled

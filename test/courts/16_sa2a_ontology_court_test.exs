@@ -300,9 +300,28 @@ defmodule AshA2A.Courts.SA2AOntologyCourtTest do
         assert File.regular?(Path.join(corpus.dir, rel)), rel
       end
 
-      for v <- Corpus.vectors(corpus) do
-        assert v.expected_admission in [:admitted, :refused]
-        assert v.conformance in [:holds, :failing_on_pinned_engine, :host_gate_required]
+      # vector name => {expected_admission, conformance, refusal code | nil},
+      # read from priv/sa2a_conformance/**/*.expected.json
+      expected = %{
+        "base" => {:admitted, :holds, nil},
+        "base_bnode_relabelled" => {:admitted, :failing_on_pinned_engine, nil},
+        "falsifier_positive" => {:refused, :holds, :sa2a_denial_fired},
+        "malformed" => {:refused, :host_gate_required, :sa2a_malformed_graph},
+        "one_triple_changed" => {:admitted, :holds, nil},
+        "shacl_violation" => {:refused, :holds, :sa2a_shacl_violation},
+        "shacl_violation_and_warning" => {:refused, :holds, :sa2a_shacl_violation},
+        "shacl_warning_only" => {:admitted, :holds, nil},
+        "shex_structure" => {:refused, :holds, :sa2a_shex_nonconformant},
+        "unadmitted_predicate" => {:refused, :holds, :sa2a_unadmitted_predicate}
+      }
+
+      vectors = Corpus.vectors(corpus)
+      assert length(vectors) == 10
+      assert vectors |> Enum.map(& &1.name) |> Enum.sort() == expected |> Map.keys() |> Enum.sort()
+
+      for v <- vectors do
+        refusal_code = if v.expected_refusal, do: v.expected_refusal.code, else: nil
+        assert {v.expected_admission, v.conformance, refusal_code} == Map.fetch!(expected, v.name), v.name
       end
     end
   end
@@ -359,7 +378,16 @@ defmodule AshA2A.Courts.SA2AOntologyCourtTest do
       missing_wasm = Path.join(System.tmp_dir!(), "c16_missing_#{System.unique_integer([:positive])}.wasm")
 
       assert {:unavailable, reason} = Graphlaw.available?(wasm_path: missing_wasm)
-      assert reason in [:node_not_installed, :driver_missing, :wasm_not_built]
+      # The missing prerequisite is determined by the host: no node binary wins,
+      # else the committed driver (present in this repo), else the absent wasm.
+      expected_reason =
+        cond do
+          System.find_executable("node") == nil -> :node_not_installed
+          not File.exists?(Graphlaw.driver_path()) -> :driver_missing
+          true -> :wasm_not_built
+        end
+
+      assert reason == expected_reason
 
       assert {:error, %{code: :sa2a_graphlaw_unavailable, detail: ^reason}} =
                Graphlaw.measure(scratch("gl"), wasm_path: missing_wasm)
@@ -603,8 +631,9 @@ defmodule AshA2A.Courts.SA2AOntologyCourtTest do
 
       {:ok, other} = DurableFile.open(dir, key: String.duplicate("z", 32))
 
-      assert {:error, code} = DurableFile.claim("d1", 1, other)
-      assert code in [:claim_record_corrupt, :claim_log_corrupt]
+      # audit/2 reads every record before the head; the record MAC under the
+      # other key fails first, so the code is exactly :claim_record_corrupt.
+      assert {:error, :claim_record_corrupt} = DurableFile.claim("d1", 1, other)
 
       # the original key still reads the untouched record
       assert {:ok, %{state: :claimed}} = DurableFile.fetch("d1", h)

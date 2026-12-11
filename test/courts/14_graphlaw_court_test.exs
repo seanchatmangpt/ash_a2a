@@ -167,15 +167,20 @@ defmodule AshA2A.Courts.GraphLawCourtTest do
   test "refusal vector table: concrete codes, artifact and tmp state unchanged", ctx do
     before_sha = Fx.sha256_hex(ctx.real_bytes)
     rows = vectors(ctx)
-    assert length(rows) >= 37
+    assert length(rows) == 38
 
-    failures =
-      for {label, expected, fun} <- rows,
-          got = code(fun.()),
-          got != expected,
-          do: {label, expected, got}
+    results = for {label, expected, fun} <- rows, do: {label, expected, code(fun.())}
+    assert length(results) == 38
 
+    failures = for {label, expected, got} <- results, got != expected, do: {label, expected, got}
     assert failures == []
+
+    unexpected =
+      for {label, _expected, got} <- results,
+          got == :ok_unexpected or match?({:unexpected_shape, _}, got),
+          do: {label, got}
+
+    assert unexpected == []
 
     assert Fx.sha256_hex(File.read!(GraphLaw.wasm_path())) == before_sha
     assert before_sha == EngineLoad.pinned_sha256()
@@ -186,6 +191,11 @@ defmodule AshA2A.Courts.GraphLawCourtTest do
     tampered_bytes = Fx.flip_last_byte(ctx.real_bytes)
     refute tampered_bytes == ctx.real_bytes
     tampered = Fx.write!(ctx.tmp, "tampered.wasm", tampered_bytes)
+
+    # A structurally valid tamper: a trailing custom section (id 0, size 2,
+    # name "x") compiles, so only the pin can refuse it.
+    valid_tamper_bytes = ctx.real_bytes <> <<0, 2, 1, ?x>>
+    valid_tamper = Fx.write!(ctx.tmp, "valid_tamper.wasm", valid_tamper_bytes)
     claim = Fx.manifest_for(ctx.real_bytes)
     real = Fx.write!(ctx.tmp, "real.wasm", ctx.real_bytes)
 
@@ -197,10 +207,17 @@ defmodule AshA2A.Courts.GraphLawCourtTest do
              Manifest.verify_digests(claim, tampered)
 
     # the in-BEAM host never yields a session for the tampered bytes
-    assert {:error, %{code: refused}} =
+    assert {:error, %{code: :graphlaw_wasm_digest_mismatch}} =
+             WasmexSession.open(
+               wasm_path: valid_tamper,
+               expected_sha256: EngineLoad.pinned_sha256()
+             )
+
+    # a byte-flipped engine never yields a session either (invalid or mismatch)
+    assert {:error, %{code: flipped_code}} =
              WasmexSession.open(wasm_path: tampered, expected_sha256: EngineLoad.pinned_sha256())
 
-    assert refused in [:graphlaw_wasm_invalid, :graphlaw_wasm_digest_mismatch]
+    assert flipped_code in [:graphlaw_wasm_invalid, :graphlaw_wasm_digest_mismatch]
 
     # and the real artifact still opens, pinned, and answers the BLAKE3 vector
     assert ctx.shared_digest == EngineLoad.pinned_sha256()

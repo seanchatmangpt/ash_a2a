@@ -22,8 +22,9 @@ triaged here against that v1.0 surface.
 
 ## v1.1 compatibility target (wave 2)
 
-Target is A2A **v1.1.0** (upstream tag `v1.1.0-rc`, not yet a GitHub release;
-corpus `priv/a2a_v1_1_spec_corpus/a2a.proto`, SHA-256
+Target is an opt-in DRAFT 1.1 extension of A2A v1.0.x (a `v1.1.0-rc` tag is reported by one
+secondary source only; unconfirmed on GitHub releases; byte equality to upstream not
+verified, see [proto provenance](proto-provenance.md); corpus `priv/a2a_v1_1_spec_corpus/a2a.proto`, SHA-256
 `8d9c363f8654205780654306af307355a7a34dcf96a8e221caf251268deab127`,
 pinned by `test/ash_a2a_v1_1_proto_corpus_test.exs`).
 v1.0.1 remains supported; 0.3 is decode-only legacy. The per-item statement

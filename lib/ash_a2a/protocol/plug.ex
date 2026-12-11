@@ -91,7 +91,7 @@ if Code.ensure_loaded?(Plug) do
       and in the JSON-RPC handler context as `:a2a_version`, so code can gate
       behaviour with `AshA2A.Protocol.Version.at_least?(version, "1.1")`.
       `"0.3"` and `"1.0"` are accepted-not-advertised: the card's
-      `supportedInterfaces` carry only protocolVersion `"1.1"`.
+      `supportedInterfaces` carry protocolVersion `"1.0"` by default (a mount may opt in to `"1.1"`).
     - `:sign_with` — `[key: key, alg: :ES256 | :RS256 | :HS256, kid: kid]`
       forwarded to `AshA2A.Protocol.CardSigner.sign/2`. The served card gets a
       detached JWS entry in `signatures`; the signed body is memoised so the
@@ -846,6 +846,9 @@ if Code.ensure_loaded?(Plug) do
 
         {:error, :invalid_page_token} ->
           {:error, Error.invalid_params("\"pageToken\" is invalid")}
+
+        {:error, :invalid_filter} ->
+          {:error, Error.invalid_params("\"statusTimestampAfter\" is invalid")}
 
         {:error, reason} ->
           {:error, internal_error(reason)}

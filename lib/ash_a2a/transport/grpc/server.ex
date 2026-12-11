@@ -331,13 +331,51 @@ defmodule AshA2A.Transport.GRPC.Server do
   # Same explicit-version downgrade as stream_loop/1 and dispatch_unary/6: an
   # explicit <1.1 client never sees v1.1 fields on the live path.
   defp do_send_live_event(mat, event) do
-    frame = to_pb!(Pb.StreamResponse, AshA2A.Transport.Live.encode(event))
-
-    case Downgrade.strip(frame, wire_version(mat)) do
+    case stream_frame(AshA2A.Transport.Live.encode(event), wire_version(mat)) do
       :drop -> :ok
-      stripped -> GRPC.Server.send_reply(mat, stripped)
+      frame -> GRPC.Server.send_reply(mat, frame)
     end
   end
+
+  # Baseline (no explicit version >= 1.1): the frame is a canonical
+  # `StreamResponse` (fields 1-4). A message update has no canonical field and
+  # is dropped; a stream error ends the call with a grpc-status, no payload.
+  # With the extension negotiated the frame is a `StreamResponseExt`.
+  defp stream_frame(payload, wire) do
+    if Downgrade.extension?(wire) do
+      to_pb!(Pb.StreamResponseExt, payload)
+    else
+      json = payload |> Jason.encode!() |> Jason.decode!()
+
+      case json do
+        %{"error" => err} ->
+          raise GRPC.RPCError.exception(
+                  status: stream_error_status(err),
+                  message: to_string(is_map(err) && err["message"] || "stream error")
+                )
+
+        %{"messageUpdate" => _} ->
+          :drop
+
+        _ ->
+          Downgrade.strip(to_pb!(Pb.StreamResponse, json), wire)
+      end
+    end
+  end
+
+  defp stream_error_status(%{"code" => code}) do
+    case code do
+      "INVALID_ARGUMENT" -> 3
+      "NOT_FOUND" -> 5
+      "FAILED_PRECONDITION" -> 9
+      "UNAVAILABLE" -> 14
+      "UNAUTHENTICATED" -> 16
+      "PERMISSION_DENIED" -> 7
+      _ -> 2
+    end
+  end
+
+  defp stream_error_status(_), do: 2
 
   defp last_seen_generation(params) do
     case Map.get(params, "lastSeenGeneration") do
@@ -412,7 +450,7 @@ defmodule AshA2A.Transport.GRPC.Server do
     wire = wire_version(mat)
 
     Enum.each(events, fn {payload, _seq} ->
-      case Downgrade.strip(to_pb!(Pb.StreamResponse, payload), wire) do
+      case stream_frame(payload, wire) do
         :drop -> :ok
         frame -> GRPC.Server.send_reply(mat, frame)
       end
@@ -655,7 +693,8 @@ defmodule AshA2A.Transport.GRPC.Server do
 
     with :ok <- owned_continuation(agent, message, ctx),
          {:ok, push_config} <- inline_push(params, ctx),
-         call_opts = params |> call_opts(message, ctx, auth) |> Follow.admit_opts(),
+         {:ok, raw_opts} <- call_opts(params, message, ctx, auth),
+         call_opts = Follow.admit_opts(raw_opts),
          {:ok, result} <- Protocol.call(agent, message, call_opts) do
       case result do
         %AshA2A.Protocol.Task{} = task ->
@@ -691,27 +730,46 @@ defmodule AshA2A.Transport.GRPC.Server do
 
     configuration = if is_map(params["configuration"]), do: params["configuration"], else: nil
 
-    []
-    |> put_opt(:task_id, message.task_id)
-    |> put_opt(:context_id, message.context_id)
-    |> put_opt(:metadata, if(metadata == %{}, do: nil, else: metadata))
-    |> put_opt(:return_immediately, if(Request.return_immediately(configuration), do: true))
-    |> put_opt(:accepted_output_modes, Request.accepted_output_modes(configuration))
-    |> put_opt(:if_generation_match, if_generation_match(configuration))
-  end
+    case if_generation_match(configuration) do
+      {:ok, generation} ->
+        {:ok,
+         []
+         |> put_opt(:task_id, message.task_id)
+         |> put_opt(:context_id, message.context_id)
+         |> put_opt(:metadata, if(metadata == %{}, do: nil, else: metadata))
+         |> put_opt(:return_immediately, if(Request.return_immediately(configuration), do: true))
+         |> put_opt(:accepted_output_modes, Request.accepted_output_modes(configuration))
+         |> put_opt(:if_generation_match, generation)}
 
-  # v1.1 `configuration.ifGenerationMatch` (an int64: a number or its decimal
-  # string in ProtoJSON).
-  defp if_generation_match(%{"ifGenerationMatch" => n}) when is_integer(n) and n >= 0, do: n
-
-  defp if_generation_match(%{"ifGenerationMatch" => s}) when is_binary(s) do
-    case Integer.parse(s) do
-      {n, ""} when n >= 0 -> n
-      _ -> nil
+      :error ->
+        {:error,
+         GRPC.RPCError.exception(
+           status: 3,
+           message: "\"ifGenerationMatch\" must be a non-negative integer"
+         )}
     end
   end
 
-  defp if_generation_match(_configuration), do: nil
+  # v1.1 `configuration.ifGenerationMatch` (an int64: a number or its decimal
+  # string in ProtoJSON). Present-but-malformed is refused, never coerced to
+  # "no guard".
+  @max_int64 9_223_372_036_854_775_807
+
+  defp if_generation_match(%{"ifGenerationMatch" => nil}), do: {:ok, nil}
+
+  defp if_generation_match(%{"ifGenerationMatch" => n})
+       when is_integer(n) and n >= 0 and n <= @max_int64,
+       do: {:ok, n}
+
+  defp if_generation_match(%{"ifGenerationMatch" => s}) when is_binary(s) do
+    case Integer.parse(s) do
+      {n, ""} when n >= 0 and n <= @max_int64 -> {:ok, n}
+      _ -> :error
+    end
+  end
+
+  defp if_generation_match(%{"ifGenerationMatch" => _other}), do: :error
+  defp if_generation_match(_configuration), do: {:ok, nil}
 
   # A raw agent refusal as its typed A2A error (status + ErrorInfo, spec 10.6);
   # anything the table does not know is an opaque INTERNAL.
@@ -1266,7 +1324,12 @@ defmodule AshA2A.Transport.GRPC.Server do
   defp normalize_params(params, _req), do: params
 
   defp to_pb!(resp_mod, result_map) do
-    result_map |> Jason.encode!() |> Protobuf.JSON.decode!(resp_mod)
+    result_map
+    |> Jason.encode!()
+    |> Jason.decode!()
+    |> integral_numbers()
+    |> Jason.encode!()
+    |> Protobuf.JSON.decode!(resp_mod)
   end
 end
 
