@@ -92,16 +92,38 @@ defmodule AshA2A.GraphLaw do
   def artifact_name, do: @artifact
 
   @doc """
-  Fence: admits only exports that have a conformance vector for the vendored artifact; any other
-  export is refused with a typed `:graphlaw_out_of_corpus` error before dispatch.
+  Corpus fence for wasm export names.
+
+  Admits only function names that appear as `"fn"` in the vendored
+  `priv/graphlaw/conformance_vectors.json` suite (the finite set with a
+  recorded passing expectation against this artifact). Anything else is
+  refused as `:graphlaw_out_of_corpus` with the admitted corpus listed for
+  diagnosis. Used by `AshA2A.SA2A.Conformance.fenced_call/4`.
   """
   @spec fence(String.t()) :: :ok | {:error, map()}
   def fence(fun) when is_binary(fun) do
-    {:ok, jobs} = AshA2A.GraphLaw.ConformanceVectors.jobs()
-    corpus = jobs |> Enum.map(&elem(&1, 0)) |> Enum.uniq()
+    corpus = corpus()
 
-    if fun in corpus,
-      do: :ok,
-      else: {:error, %{code: :graphlaw_out_of_corpus, function: fun, corpus: corpus}}
+    if fun in corpus do
+      :ok
+    else
+      {:error, %{code: :graphlaw_out_of_corpus, function: fun, corpus: corpus}}
+    end
+  end
+
+  @doc false
+  @spec corpus() :: [String.t()]
+  def corpus do
+    case AshA2A.GraphLaw.ConformanceVectors.vectors() do
+      {:ok, vectors} ->
+        vectors
+        |> Enum.map(& &1["fn"])
+        |> Enum.filter(&is_binary/1)
+        |> Enum.uniq()
+        |> Enum.sort()
+
+      {:error, _} ->
+        []
+    end
   end
 end
