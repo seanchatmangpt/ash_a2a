@@ -7,9 +7,10 @@ defmodule AshA2A.Protocol.JSONRPC.Error do
 
   A2A-specific errors (-32001..-32010) serialize with a `google.rpc.ErrorInfo`
   object inside a `"data"` array, as the spec requires. Invalid params
-  (-32602) also carries an `ErrorInfo` (reason `INVALID_PARAMS`); the other 4
-  standard JSON-RPC codes have no defined `reason` and keep free-form `data`
-  (-32603 internal stays ref-only/redacted — see `AshA2A.ToA2AError`).
+  (-32602) also carries an `ErrorInfo` (reason `INVALID_PARAMS`), as do -32700,
+  -32600 and -32601 (library reasons `JSON_PARSE`, `INVALID_REQUEST`,
+  `METHOD_NOT_FOUND`); -32603 internal keeps free-form `data` and stays
+  ref-only/redacted — see `AshA2A.ToA2AError`.
 
   ## Example
 
@@ -477,10 +478,11 @@ defmodule AshA2A.Protocol.JSONRPC.Error do
   @doc """
   Converts an error struct to a JSON-ready map.
 
-  For A2A-specific codes (-32001..-32009) and for -32602 `"data"` is always
-  an array carrying a `google.rpc.ErrorInfo` object; any free-form data is
-  preserved under its `"metadata"`. For the remaining standard JSON-RPC codes
-  `"data"` is passed through as-is and omitted when nil.
+  For A2A-specific codes (-32001..-32010) and for -32700, -32600, -32601 and
+  -32602 `"data"` is always an array carrying a `google.rpc.ErrorInfo` object;
+  any free-form data is preserved under its `"metadata"`. For the remaining
+  codes (-32603, -32000, unknown) `"data"` is passed through as-is and omitted
+  when nil.
 
       iex> error = AshA2A.Protocol.JSONRPC.Error.internal_error("boom")
       iex> AshA2A.Protocol.JSONRPC.Error.to_map(error)

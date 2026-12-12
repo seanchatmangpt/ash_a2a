@@ -8,10 +8,10 @@
 # test/optional_deps_matrix_test.exs enforces that.
 set -euo pipefail
 
-OPTIONAL_DEPS="oban ash_oban ash_state_machine postgrex flame durable_server req_llm bandit simple_sat"
+OPTIONAL_DEPS="ash_state_machine flame durable_server req_llm bandit simple_sat"
 
 # Top-level module names of the optional deps, as they appear in a warning.
-OPTIONAL_MODULES="Oban|AshOban|AshStateMachine|Postgrex|FLAME|DurableServer|ReqLLM|Bandit|SimpleSat"
+OPTIONAL_MODULES="AshStateMachine|FLAME|DurableServer|ReqLLM|Bandit|SimpleSat"
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 

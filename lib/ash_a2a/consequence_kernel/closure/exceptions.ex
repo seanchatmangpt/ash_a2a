@@ -196,6 +196,7 @@ defmodule AshA2A.ConsequenceKernel.Closure.Exceptions do
             {"confirm_execution/5", "?:confirm_claim/3"},
             {"mark_standing/2", "?:durable?/0"},
             {"release_actuation/6", "?:release_actuation/2"},
+            {"run_admission_adapter/4", "?:admit/3"},
             {"standing_with_broker/3", "?:granted?/3"},
             {"verify_with_broker/3", "?:verify/2"}
           ] do
@@ -247,7 +248,12 @@ defmodule AshA2A.ConsequenceKernel.Closure.Exceptions do
             {"AshA2A.Semantic.Conformance.run_requirement/1", "apply/3"},
             {"AshA2A.Telemetry.Metrics.metrics/0", "apply/3"},
             {"AshA2A.Topology.Group.invoke/2", "apply/3"},
-            {"AshA2A.Topology.Presence.invoke/3", "apply/3"}
+            {"AshA2A.Topology.Presence.invoke/3", "apply/3"},
+            # Durable delivery runs the configured {m, f, a} deliver callback with the payload;
+            # the callback is operator config and never names a DO entry.
+            {"AshA2A.Delivery.Durable.run_deliver/2", "apply/3"},
+            # OCEL sink calls :ingest on the configured accumulator module (log append only).
+            {"AshA2A.Telemetry.OcelSink.ingest_event/3", "apply/3"}
           ] do
         dyn(
           "callback-#{caller}-#{site}",
@@ -260,7 +266,25 @@ defmodule AshA2A.ConsequenceKernel.Closure.Exceptions do
         )
       end
 
-    callback_sites ++
+    graphlaw_adapter = "AshA2A.CommandBus.AdmissionAdapter.GraphLaw"
+
+    graphlaw_sites =
+      for {fun, site} <- [
+            {"engine_available?/1", "?:available?/0"},
+            {"validate/3", "?:validate_shacl/2"}
+          ] do
+        dyn(
+          "admission-adapter-graphlaw-#{fun}-#{site}",
+          :behaviour_dispatch,
+          "#{graphlaw_adapter}.#{fun}",
+          site,
+          "configured graphlaw engine module (read-only SHACL validation, no DO effect)",
+          "test/ash_a2a/command_bus_test.exs"
+        )
+      end
+
+    graphlaw_sites ++
+      callback_sites ++
       [
         dyn(
           "agent-receipt-store",

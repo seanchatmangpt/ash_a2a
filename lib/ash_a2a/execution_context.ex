@@ -9,9 +9,9 @@ defmodule AshA2A.ExecutionContext do
   never constructed directly from raw `AshA2A.Protocol.Message` metadata at a call site
   (ash_a2a PRD/ARD §3.5).
 
-  Field shape mirrors the opts `AshAi.Tool.Execution.build_opts/2` feeds into
-  `Ash.Changeset.for_create/3` / `Ash.Query.for_read/3` / `Ash.ActionInput.for_action/3`
-  (`~/xaas/deps/ash_ai/lib/ash_ai/tool/execution.ex:100-107`), plus `domain` since
+  Field shape mirrors the opts a tool-execution layer feeds into
+  `Ash.Changeset.for_create/3` / `Ash.Query.for_read/3` / `Ash.ActionInput.for_action/3`,
+  plus `domain` since
   ash_a2a threads the domain explicitly rather than closing over it, and
   `history` since ash_a2a threads the caller's `AshA2A.Protocol.Agent` task transcript
   explicitly rather than discarding it (see `AshA2A.Dispatcher.dispatch/4`).

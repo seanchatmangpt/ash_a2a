@@ -907,6 +907,14 @@ defmodule AshA2A.Semantic.Refusal do
     insufficient_replay_identity: :refused_receipt,
     receipt_digest_mismatch: :refused_receipt,
     unclaimed_actuation: :refused_receipt,
+    # Blob / JSON / stream / OCEL sink / delivery codes.
+    accumulator_unavailable: :blocked_resource,
+    deliver_timeout: :blocked_resource,
+    ocel_jsonl_path_unset: :blocked_resource,
+    stream_idle_timeout: :blocked_resource,
+    input_required_unsupported: :unsupported_profile,
+    invalid_loupe_frame: :refused_structure,
+    missing_digest: :refused_structure,
     # REFUSED_STRUCTURE
     canonical_digest_expected_triples: :refused_structure,
     canonical_digest_unknown_format: :refused_structure,

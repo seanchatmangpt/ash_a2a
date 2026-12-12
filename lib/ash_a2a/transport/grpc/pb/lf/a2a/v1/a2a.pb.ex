@@ -921,6 +921,33 @@ defmodule Lf.A2a.V1.StreamResponse do
     type: Lf.A2a.V1.TaskArtifactUpdateEvent,
     json_name: "artifactUpdate",
     oneof: 0
+end
+
+# EXTENSION (v1.1): superset of StreamResponse, emitted only when the client
+# negotiated version >= 1.1. Mirrors `message StreamResponseExt` in
+# priv/proto/a2a.proto; regenerate with protoc if that block changes.
+defmodule Lf.A2a.V1.StreamResponseExt do
+  @moduledoc false
+
+  use Protobuf,
+    full_name: "lf.a2a.v1.StreamResponseExt",
+    protoc_gen_elixir_version: "0.17.0",
+    syntax: :proto3
+
+  oneof(:payload, 0)
+
+  field :task, 1, type: Lf.A2a.V1.Task, oneof: 0
+  field :message, 2, type: Lf.A2a.V1.Message, oneof: 0
+
+  field :status_update, 3,
+    type: Lf.A2a.V1.TaskStatusUpdateEvent,
+    json_name: "statusUpdate",
+    oneof: 0
+
+  field :artifact_update, 4,
+    type: Lf.A2a.V1.TaskArtifactUpdateEvent,
+    json_name: "artifactUpdate",
+    oneof: 0
 
   field :message_update, 5,
     type: Lf.A2a.V1.TaskMessageUpdateEvent,

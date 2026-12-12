@@ -77,16 +77,20 @@ defmodule AshA2A.A2ATransport.SSE do
       backlog =
         TaskEvents.subscribe(transport, task.id, version: negotiated_version(conn, sse_opts))
 
-      conn
-      |> start_sse()
-      |> replay_and_follow(
-        transport,
-        task.id,
-        id,
-        backlog,
-        0,
-        Keyword.put(sse_opts, :agent, agent)
-      )
+      try do
+        conn
+        |> start_sse()
+        |> replay_and_follow(
+          transport,
+          task.id,
+          id,
+          backlog,
+          0,
+          Keyword.put(sse_opts, :agent, agent)
+        )
+      after
+        TaskEvents.unsubscribe(transport, task.id)
+      end
     else
       {:message, %AshA2A.Protocol.Message{} = reply} ->
         # Spec §3.1.2: a message-only stream is exactly one Message, then close.
@@ -278,52 +282,72 @@ defmodule AshA2A.A2ATransport.SSE do
          :ok <- Ownership.authorize(Keyword.get(sse_opts, :authorize), :resubscribe, task),
          {:ok, last_gen} <- last_seen_generation(params) do
       version = negotiated_version(conn, sse_opts)
-      backlog = TaskEvents.subscribe(transport, task_id, version: version)
+      subscribed = TaskEvents.subscribe(transport, task_id, version: version)
 
-      # The resubscriber's snapshot replaces logged "task" events.
-      backlog = Enum.reject(backlog, fn {_, kind, _, _} -> kind == "task" end)
+      # Subscribe and unsubscribe share one frame: anything raising between
+      # (backlog reads, generation replay) can never leak the registry entry.
+      try do
+        # Highest seq logged AT subscribe time: events after it are in the
+        # mailbox, so it (not a later re-read) bounds a Last-Event-ID overshoot.
+        logged_max = max_seq(subscribed)
 
-      # v1.1 lastSeenGeneration: when set, no Task snapshot is sent; only events
-      # with generation > last_gen are replayed (then live). When the log no
-      # longer retains that range, fall back to a snapshot (never an error).
-      # Unset: snapshot + Last-Event-ID (seq) replay, as before.
-      {backlog, after_seq, snapshot?} =
-        with gen when is_integer(gen) <- last_gen,
-             {:ok, replay, cursor} <-
-               transport
-               |> TaskEvents.backlog(task_id)
-               |> TaskEvents.replay_from_generation(gen, Map.get(task, :generation)) do
-          {TaskEvents.visible(replay, version), cursor, false}
-        else
-          _ -> {backlog, last_event_id(conn), true}
-        end
+        # The resubscriber's snapshot replaces logged "task" events.
+        backlog = Enum.reject(subscribed, fn {_, kind, _, _} -> kind == "task" end)
 
-      retained_final? =
-        transport
-        |> TaskEvents.backlog(task_id)
-        |> Enum.any?(fn {_, kind, _, final?} -> final? and kind != "task" end)
-
-      # Decided BEFORE the SSE response starts: a TERMINAL task with no
-      # retained final event to replay is refused with -32004 (spec §3.1.6,
-      # STREAM-SUB-003 MUST). A retained log is replayed (STREAM-SUB-002's
-      # missed-events semantics). A task paused for input stays subscribed —
-      # it can still reach a terminal state later (STREAM-SUB-002).
-      cond do
-        AshA2A.Protocol.Task.terminal?(task) and not retained_final? ->
-          TaskEvents.unsubscribe(transport, task_id)
-          send_json(conn, Response.error(id, Error.unsupported_operation()))
-
-        true ->
-          conn = start_sse(conn)
-          conn = if snapshot?, do: write_frame(conn, id, nil, encode_task(task)), else: conn
-
-          # Nothing newer than last_gen exists and the task is terminal: there
-          # is nothing left to follow.
-          if not snapshot? and backlog == [] and AshA2A.Protocol.Task.terminal?(task) do
-            done(conn, transport, task_id)
+        # v1.1 lastSeenGeneration: when set, no Task snapshot is sent; only events
+        # with generation > last_gen are replayed (then live). When the log no
+        # longer retains that range, fall back to a snapshot (never an error).
+        # Unset: snapshot + Last-Event-ID (seq) replay, as before.
+        {backlog, after_seq, snapshot?} =
+          with gen when is_integer(gen) <- last_gen,
+               {:ok, replay, cursor} <-
+                 transport
+                 |> TaskEvents.backlog(task_id)
+                 |> TaskEvents.replay_from_generation(gen, Map.get(task, :generation)) do
+            {TaskEvents.visible(replay, version), cursor, false}
           else
-            resubscribe_follow(conn, transport, agent, task_id, id, backlog, after_seq, sse_opts)
+            _ -> {backlog, last_event_id(conn), true}
           end
+
+        retained_final? =
+          transport
+          |> TaskEvents.backlog(task_id)
+          |> Enum.any?(fn {_, kind, _, final?} -> final? and kind != "task" end)
+
+        sse_opts = Keyword.put(sse_opts, :logged_max, logged_max)
+
+        # Decided BEFORE the SSE response starts: a TERMINAL task with no
+        # retained final event to replay is refused with -32004 (spec §3.1.6,
+        # STREAM-SUB-003 MUST). A retained log is replayed (STREAM-SUB-002's
+        # missed-events semantics). A task paused for input stays subscribed —
+        # it can still reach a terminal state later (STREAM-SUB-002).
+        cond do
+          AshA2A.Protocol.Task.terminal?(task) and not retained_final? ->
+            send_json(conn, Response.error(id, Error.unsupported_operation()))
+
+          true ->
+            conn = start_sse(conn)
+            conn = if snapshot?, do: write_frame(conn, id, nil, encode_task(task)), else: conn
+
+            # Nothing newer than last_gen exists and the task is terminal: there
+            # is nothing left to follow.
+            if not snapshot? and backlog == [] and AshA2A.Protocol.Task.terminal?(task) do
+              done(conn, transport, task_id)
+            else
+              resubscribe_follow(
+                conn,
+                transport,
+                agent,
+                task_id,
+                id,
+                backlog,
+                after_seq,
+                sse_opts
+              )
+            end
+        end
+      after
+        TaskEvents.unsubscribe(transport, task_id)
       end
     else
       {:error, %Error{} = error} -> send_json(conn, Response.error(id, error))
@@ -510,6 +534,15 @@ defmodule AshA2A.A2ATransport.SSE do
   # agent subscriber fan-out (3-tuple, TCK STREAM-SUB-002) when the caller
   # registered with the agent (resubscribe); message/stream never receives it.
   defp replay_and_follow(%Plug.Conn{} = conn, transport, task_id, id, backlog, after_seq, opts) do
+    # Unsubscribe ALWAYS runs (raise, exit, throw, closed client, normal end).
+    try do
+      do_replay_and_follow(conn, transport, task_id, id, backlog, after_seq, opts)
+    after
+      TaskEvents.unsubscribe(transport, task_id)
+    end
+  end
+
+  defp do_replay_and_follow(conn, transport, task_id, id, backlog, after_seq, opts) do
     Enum.reduce_while(backlog, {conn, after_seq}, fn {seq, _kind, payload, final?},
                                                      {conn, last} ->
       cond do
@@ -537,15 +570,19 @@ defmodule AshA2A.A2ATransport.SSE do
       {conn, last} ->
         # A Last-Event-ID beyond the log (overshoot) only bounds the backlog replay;
         # live events (seq > anything logged so far) must still be delivered.
-        logged_max =
-          transport
-          |> TaskEvents.backlog(task_id)
-          |> Enum.reduce(0, fn {seq, _, _, _}, acc ->
-            if is_integer(seq), do: max(seq, acc), else: acc
-          end)
+        # Bounded by the subscribe-time snapshot (never a later log re-read: an
+        # event published after subscribe sits in the mailbox and a re-read
+        # would count it as already delivered).
+        logged_max = Keyword.get_lazy(opts, :logged_max, fn -> max_seq(backlog) end)
 
         follow(conn, transport, task_id, id, min(last, logged_max), opts, 0)
     end
+  end
+
+  defp max_seq(events) do
+    Enum.reduce(events, 0, fn {seq, _, _, _}, acc ->
+      if is_integer(seq), do: max(seq, acc), else: acc
+    end)
   end
 
   defp follow(conn, transport, task_id, id, last, opts, idle) do
@@ -566,6 +603,11 @@ defmodule AshA2A.A2ATransport.SSE do
           {:ok, conn} -> follow(conn, transport, task_id, id, seq, opts, 0)
           {:error, conn} -> done(conn, transport, task_id)
         end
+
+      # Evicted by the events server: this process's mailbox exceeded the cap.
+      # Typed :slow_consumer termination; the stream closes.
+      {:a2a_slow_consumer, ^task_id} ->
+        done(conn, transport, task_id)
 
       # StreamError for THIS stream (TaskEvents.send_stream_error/3): written as
       # a frame without an id and the stream stays open.

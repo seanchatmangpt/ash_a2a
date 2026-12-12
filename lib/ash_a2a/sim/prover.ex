@@ -1839,6 +1839,16 @@ if Code.ensure_loaded?(Bandit) do
 
     defp grpc_stream!({:ok, replies}, _what) do
       Enum.map(replies, fn
+        # v1.1 frames carrying fields 5/6 (messageUpdate / error) arrive in the
+        # baseline stub's unknown fields (payload nil); re-decode the same bytes
+        # as the StreamResponseExt superset.
+        {:ok, %Pb.StreamResponse{payload: nil} = frame} ->
+          frame
+          |> Protobuf.encode()
+          |> IO.iodata_to_binary()
+          |> Pb.StreamResponseExt.decode()
+          |> unpb()
+
         {:ok, frame} ->
           unpb(frame)
 

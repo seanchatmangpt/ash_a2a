@@ -335,6 +335,8 @@ defmodule AshA2A.Chicago.Fixtures.EnvelopeNegotiationTransport do
             agent: agent,
             base_url: base_url,
             authorize_task: :allow_all,
+            # Explicit opt-in: with no auth configured the fixture is deliberately anonymous.
+            allow_anonymous: is_nil(auth),
             agent_card_opts: card_opts(advertise, base_url)
           )
         )

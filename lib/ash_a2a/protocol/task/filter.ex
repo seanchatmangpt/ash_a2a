@@ -21,12 +21,36 @@ defmodule AshA2A.Protocol.Task.Filter do
   - `:include_artifacts` — keep artifacts (default false)
   """
   @spec apply([AshA2A.Protocol.Task.t()], keyword()) ::
-          {:ok, map()} | {:error, :invalid_page_token}
+          {:ok, map()} | {:error, :invalid_page_token | :invalid_filter}
   def apply(tasks, opts \\ []) do
+    case normalize_timestamp(Keyword.get(opts, :status_timestamp_after)) do
+      {:ok, timestamp_after} -> do_apply(tasks, opts, timestamp_after)
+      :error -> {:error, :invalid_filter}
+    end
+  end
+
+  # `status_timestamp_after` is a DateTime, an ISO8601 string, or nil.
+  defp normalize_timestamp(nil), do: {:ok, nil}
+  defp normalize_timestamp(%DateTime{} = dt), do: {:ok, dt}
+
+  defp normalize_timestamp(str) when is_binary(str) do
+    case DateTime.from_iso8601(str) do
+      {:ok, dt, _offset} -> {:ok, dt}
+      _ -> :error
+    end
+  end
+
+  defp normalize_timestamp(_), do: :error
+
+  defp do_apply(tasks, opts, timestamp_after) do
     context_id = Keyword.get(opts, :context_id)
     status = Keyword.get(opts, :status)
-    timestamp_after = Keyword.get(opts, :status_timestamp_after)
-    page_size = Keyword.get(opts, :page_size, 50)
+    page_size =
+      case Keyword.get(opts, :page_size) do
+        n when is_integer(n) and n > 0 -> min(n, 100)
+        _ -> 50
+      end
+
     page_token = Keyword.get(opts, :page_token)
     history_length = Keyword.get(opts, :history_length, 0)
     include_artifacts = Keyword.get(opts, :include_artifacts, false)
@@ -113,6 +137,8 @@ defmodule AshA2A.Protocol.Task.Filter do
         {:ok, Enum.filter(tasks, &(sort_key(&1) < key))}
 
       :error ->
+        # Not a validly signed cursor: only a raw task id present in the
+        # (filtered) list is honoured; a forged or tampered cursor never is.
         case Enum.split_while(tasks, &(&1.id != token)) do
           {_before, [_match | rest]} -> {:ok, rest}
           {_, []} -> {:error, :invalid_page_token}
@@ -122,19 +148,65 @@ defmodule AshA2A.Protocol.Task.Filter do
 
   defp paginate(_tasks, _token), do: {:error, :invalid_page_token}
 
+  # Signed cursor: `base64url("<timestamp_us>:<id>") <> "." <> base64url(HMAC)`.
   defp encode_cursor(task) do
     {ts, id} = sort_key(task)
-    Base.url_encode64("#{ts}:#{id}", padding: false)
+    payload = Base.url_encode64("#{ts}:#{id}", padding: false)
+    payload <> "." <> Base.url_encode64(mac(payload), padding: false)
   end
 
   defp decode_cursor(token) do
-    with {:ok, raw} <- Base.url_decode64(token, padding: false),
+    with [payload, sig] <- String.split(token, ".", parts: 2),
+         {:ok, sig_raw} <- Base.url_decode64(sig, padding: false),
+         expected = mac(payload),
+         true <- byte_size(sig_raw) == byte_size(expected),
+         true <- :crypto.hash_equals(sig_raw, expected),
+         {:ok, raw} <- Base.url_decode64(payload, padding: false),
          [ts, id] when id != "" <- String.split(raw, ":", parts: 2),
          {ts_int, ""} <- Integer.parse(ts) do
       {:ok, {ts_int, id}}
     else
       _ -> :error
     end
+  end
+
+  defp mac(payload), do: :crypto.mac(:hmac, :sha256, page_token_key(), payload)
+
+  # Per-node HMAC key: `config :ash_a2a, :page_token_key`, else a key generated
+  # once per BEAM boot (cursors then do not survive a restart).
+  defp page_token_key do
+    case Application.get_env(:ash_a2a, :page_token_key) do
+      key when is_binary(key) and key != "" ->
+        key
+
+      _ ->
+        case :persistent_term.get({__MODULE__, :page_token_key}, nil) do
+          nil -> init_key()
+          key -> key
+        end
+    end
+  end
+
+  # Single-writer init: the lock serializes racers and the in-lock re-check
+  # means exactly one key is ever generated and put per boot.
+  defp init_key do
+    pt_key = {__MODULE__, :page_token_key}
+
+    {:global, result} =
+      {:global,
+       :global.trans({{__MODULE__, :page_token_key_init}, self()}, fn ->
+         case :persistent_term.get(pt_key, nil) do
+           nil ->
+             key = :crypto.strong_rand_bytes(32)
+             :persistent_term.put(pt_key, key)
+             key
+
+           key ->
+             key
+         end
+       end, [node()], :infinity)}
+
+    result
   end
 
   defp maybe_strip_artifacts(task, true), do: task

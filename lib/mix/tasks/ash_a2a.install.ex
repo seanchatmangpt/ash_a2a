@@ -336,7 +336,7 @@ if Code.ensure_loaded?(Igniter) do
 
     # Emits (or appends to) a marker-checked `usage-rules.md` at the consumer
     # project root -- the ash-ecosystem convention (`deps/ash/usage-rules.md`,
-    # `deps/ash_ai/usage-rules.md`, ...): packages ship a rules file so AI
+    # `deps/ash_json_api/usage-rules.md`, ...): packages ship a rules file so AI
     # tools and newcomers get correct-usage guidance, combined into a project's
     # own rules file via `mix usage_rules.sync`. Idempotent by the version
     # marker, exactly like add_agents_md/1 above: an existing marked section

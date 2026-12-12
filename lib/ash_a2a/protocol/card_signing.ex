@@ -290,6 +290,14 @@ defmodule AshA2A.Protocol.CardSigning do
   defp verify_entry(_entry, _key, _jcs_bytes, _digest, index),
     do: {:error, {:malformed, %{index: index, reason: :not_a_map}}}
 
+  # RFC 7797 (`b64`) is unsupported and RFC 7515 4.1.11 `crit` lists
+  # extensions this verifier does not understand (it understands none).
+  defp check_alg(%{"b64" => _}, index),
+    do: {:error, {:malformed, %{index: index, reason: :unsupported_b64}}}
+
+  defp check_alg(%{"crit" => _}, index),
+    do: {:error, {:malformed, %{index: index, reason: :unsupported_crit}}}
+
   defp check_alg(%{"alg" => alg}, _index) when alg in @algs, do: :ok
 
   defp check_alg(%{"alg" => alg}, index),
@@ -309,7 +317,23 @@ defmodule AshA2A.Protocol.CardSigning do
           | [key_or_keys()]
 
   # HS256: the positional key must be the shared secret.
-  defp resolve_key(%{"alg" => "HS256"}, key, _index) when is_binary(key), do: {:ok, key}
+  # Alg is bound to key type: HS256 takes only a symmetric secret (a bare
+  # non-PEM binary or an explicit oct JWK), never PEM / public-key material.
+  defp resolve_key(%{"alg" => "HS256"}, key, index) when is_binary(key) do
+    if pem_framed?(key),
+      do: {:error, {:malformed, %{index: index, reason: :key_type_mismatch, alg: "HS256"}}},
+      else: {:ok, key}
+  end
+
+  defp resolve_key(%{"alg" => "HS256"}, %{"kty" => "oct", "k" => k}, index) when is_binary(k) do
+    case Base.url_decode64(k, padding: false) do
+      {:ok, secret} -> {:ok, secret}
+      :error -> {:error, {:malformed, %{index: index, reason: :bad_base64url}}}
+    end
+  end
+
+  defp resolve_key(%{"alg" => "HS256"}, %{"kty" => _}, index),
+    do: {:error, {:malformed, %{index: index, reason: :key_type_mismatch, alg: "HS256"}}}
 
   defp resolve_key(%{"alg" => "HS256"}, _key_or_keys, index),
     do: {:error, {:malformed, %{index: index, reason: :missing_key}}}
@@ -349,6 +373,8 @@ defmodule AshA2A.Protocol.CardSigning do
   # Single asymmetric key material given positionally.
   defp resolve_key(%{"alg" => alg}, material, _index),
     do: {:ok, public_material(alg, material)}
+
+  defp pem_framed?(bin), do: String.starts_with?(String.trim_leading(bin), "-----BEGIN")
 
   defp find_kid(keys, kid) when is_map(keys) and not is_map_key(keys, "keys") do
     case Map.fetch(keys, kid) do

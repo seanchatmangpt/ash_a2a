@@ -28,12 +28,10 @@ defmodule AshA2A.Dispatcher do
     * the real Ash action is invoked with the non-bang `{:ok, _} | {:error, _}`
       `Ash.Changeset.for_create/3` / `Ash.Query.for_read/3` /
       `Ash.ActionInput.for_action/3` APIs, per the PRD §3.5 deviation from
-      `ash_ai`'s bang-then-rescue execution style
-      (`~/xaas/deps/ash_ai/lib/ash_ai/tool/execution.ex:83-96`, which wraps
+      the bang-then-rescue execution style (wrapping
       `Ash.create!`/`Ash.bulk_update!`/`Ash.run_action!` in one outer
-      `try/rescue/catch`) — this module builds the same `opts` shape
-      (`~/xaas/deps/ash_ai/lib/ash_ai/tool/execution.ex:100-107`) but resolves
-      each step through its non-bang counterpart instead.
+      `try/rescue/catch`) — this module builds the usual Ash `opts` shape
+      but resolves each step through its non-bang counterpart instead.
 
   The reply shapes returned match `AshA2A.Protocol.Agent`'s `reply()` type exactly
   (`~/xaas/deps/a2a/lib/a2a/agent.ex:160-164`):
@@ -187,16 +185,32 @@ defmodule AshA2A.Dispatcher do
         opts \\ []
       )
       when is_list(history) and is_list(opts) do
-    AshA2A.ConsequenceKernel.Dispatch.DispatcherFence.enter(fn ->
-      dispatch(
-        skill_name,
-        message,
-        resource_or_domain,
-        history,
-        auth_identity,
-        Keyword.put(opts, :observation_only, true)
-      )
-    end)
+    result =
+      AshA2A.ConsequenceKernel.Dispatch.DispatcherFence.enter(fn ->
+        dispatch(
+          skill_name,
+          message,
+          resource_or_domain,
+          history,
+          auth_identity,
+          Keyword.put(opts, :observation_only, true)
+        )
+      end)
+
+    # W08: command-less observation event. `seq` is the message id when present,
+    # else a per-invocation unique monotonic integer: observe ids are unique per
+    # invocation (identical content never collides); boundary ids are
+    # deterministic per (command, stage).
+    :telemetry.execute(
+      [:ash_a2a, :dispatch, :observe],
+      %{system_time: System.system_time()},
+      Map.merge(correlation_meta(message, opts), %{
+        skill_name: skill_name,
+        seq: Map.get(message, :message_id) || System.unique_integer([:monotonic, :positive])
+      })
+    )
+
+    result
   end
 
   defp dispatch_admitted(
@@ -682,8 +696,7 @@ defmodule AshA2A.Dispatcher do
   # `AshA2A.CapabilityIndex.skill()`, capability_index.ex:23-29). `action` here is the real,
   # already-resolved `%Ash.Resource.Actions.*{}` struct (via `fetch_action/1`
   # -> `Ash.Resource.Info.action/2`), so `action.type`/`action.name` are
-  # available exactly as ash_ai branches on them at
-  # `~/xaas/deps/ash_ai/lib/ash_ai/tool/execution.ex:79`. `exec_context` is an
+  # available for branching on them. `exec_context` is an
   # `%AshA2A.ExecutionContext{}` per PRD §3.5 carrying
   # `actor`/`tenant`/`context`/`domain`/`history` resolved from the message,
   # with `domain` being the `resource_or_domain` the dispatcher itself was
@@ -727,7 +740,21 @@ defmodule AshA2A.Dispatcher do
   # Neither source is guaranteed present -- most skills (e.g. `:run_phase`,
   # a pure stateless echo) have no real object identity at all, and this
   # returns `nil` for them rather than inventing one.
-  defp object_id({:ok, %resource{} = record}, _input) when resource != AshA2A.Artifacts do
+  defp object_id({:ok, %resource{} = record}, input)
+       when resource != AshA2A.Artifacts and resource != AshA2A.Blob do
+    if Ash.Resource.Info.resource?(resource),
+      do: record_object_id(resource, record),
+      else: object_id(:no_record, input)
+  end
+
+  defp object_id(_result, input) when is_map(input) do
+    case AshA2A.MetadataKey.fetch(input, :plan_name) do
+      {:ok, value} -> to_string(value)
+      :error -> nil
+    end
+  end
+
+  defp record_object_id(resource, record) do
     case Ash.Resource.Info.primary_key(resource) do
       [field] ->
         case Map.get(record, field) do
@@ -740,19 +767,11 @@ defmodule AshA2A.Dispatcher do
     end
   end
 
-  defp object_id(_result, input) when is_map(input) do
-    case AshA2A.MetadataKey.fetch(input, :plan_name) do
-      {:ok, value} -> to_string(value)
-      :error -> nil
-    end
-  end
-
   # (the old `defp object_id(_result, _input), do: nil` catch-all was dead:
   # every caller passes an `input` that is a map, so the two live clauses
   # above already cover the full success type)
 
-  # Same opts shape as `AshAi.Tool.Execution.build_opts/2`
-  # (`~/xaas/deps/ash_ai/lib/ash_ai/tool/execution.ex:100-107`), sourced from
+  # Standard Ash action opts shape, sourced from
   # the resolved `AshA2A.ExecutionContext` rather than a raw context map.
   #
   # `domain` prefers the skill's own persisted `domain` field (populated by
@@ -978,8 +997,12 @@ defmodule AshA2A.Dispatcher do
   # `results` list, one `AshA2A.Protocol.Part.Data.t()` at a time.
   defp to_reply({:stream_ok, stream}) do
     {:stream,
-     Stream.map(stream, fn record ->
-       Part.Data.new(wrap_for_part_data(encode_result(record)))
+     Stream.map(stream, fn
+       %AshA2A.Blob{} = blob ->
+         AshA2A.Blob.to_part(blob)
+
+       record ->
+         Part.Data.new(wrap_for_part_data(encode_result(record)))
      end)}
   end
 
@@ -1182,6 +1205,15 @@ defmodule AshA2A.Dispatcher do
   # non-struct value (e.g. a plain integer/boolean) -- neither is a map, so
   # both must be wrapped before reaching `Part.Data.new/2`. A result that is
   # already a map (the common single-record case) passes through unchanged.
+  defp to_reply_plain({:ok, %AshA2A.Blob{} = blob}), do: {:reply, [AshA2A.Blob.to_part(blob)]}
+
+  defp to_reply_plain({:ok, {:aod_slab, bin, meta}}) when is_binary(bin) do
+    mt = if is_map(meta), do: Map.get(meta, :media_type, "application/octet-stream")
+    name = if is_map(meta), do: Map.get(meta, :name)
+    blob = %AshA2A.Blob{bytes: bin, media_type: mt || "application/octet-stream", name: name}
+    {:reply, [AshA2A.Blob.to_part(blob)]}
+  end
+
   defp to_reply_plain({:ok, result}) do
     {:reply, [Part.Data.new(wrap_for_part_data(encode_result(result)))]}
   end

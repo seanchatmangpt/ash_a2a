@@ -200,7 +200,7 @@ defmodule AshA2A.Transport.Live.Session do
         %{task_id: id, last_seen_generation: seen} = r.payload
         tenant = r.tenant || st.tenant
 
-        case Ownership.fetch_strict(st.agent, id, {st.principal, tenant}) do
+        case Ownership.fetch_strict(st.agent, id, owner_subject(st.principal, tenant)) do
           {:ok, task} ->
             reply_ok(st, mode)
             {st, task} = bind(%{st | tenant: tenant}, task)
@@ -296,7 +296,7 @@ defmodule AshA2A.Transport.Live.Session do
   defp check_owned(_st, nil, _tenant), do: :ok
 
   defp check_owned(st, task_id, tenant) do
-    case Ownership.fetch_strict(st.agent, task_id, {st.principal, tenant}) do
+    case Ownership.fetch_strict(st.agent, task_id, owner_subject(st.principal, tenant)) do
       {:ok, _} -> :ok
       {:error, _} = error -> error
     end
@@ -703,7 +703,7 @@ defmodule AshA2A.Transport.Live.Session do
   defp current_task(%{task_id: nil}), do: nil
 
   defp current_task(st) do
-    case Ownership.fetch_strict(st.agent, st.task_id, {st.principal, st.tenant}) do
+    case Ownership.fetch_strict(st.agent, st.task_id, owner_subject(st.principal, st.tenant)) do
       {:ok, task} -> Live.wire(task)
       _ -> st.last
     end
@@ -827,10 +827,16 @@ defmodule AshA2A.Transport.Live.Session do
     end
   end
 
+  # The session principal may already be tenant-scoped ({key, tenant}) when the
+  # HTTP layer built it on a tenanted path; reduce to the bare key first so the
+  # ownership subject is never a nested tuple.
+  defp owner_subject({key, _tenant}, tenant), do: Principal.scope(key, tenant)
+  defp owner_subject(key, tenant), do: Principal.scope(key, tenant)
+
   defp owned(_agent, nil, _principal, _tenant), do: :ok
 
   defp owned(agent, task_id, principal, tenant) do
-    case Ownership.fetch_strict(agent, task_id, {principal, tenant}) do
+    case Ownership.fetch_strict(agent, task_id, owner_subject(principal, tenant)) do
       {:ok, _} -> :ok
       {:error, _} = error -> error
     end

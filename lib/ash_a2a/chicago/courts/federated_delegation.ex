@@ -199,6 +199,7 @@ defmodule AshA2A.Chicago.Courts.FederatedDelegation do
         committed_count(ctx, f) >= 2 and match?({^label, ^granted}, peer_b_row),
       evidence: %{
         "reply" => short(reply),
+        "status_text" => status_text(reply),
         "peer_b_row" => inspect(peer_b_row),
         "admissions" => count(ctx, f, "brce.admission"),
         "commits" => committed_count(ctx, f)
@@ -382,4 +383,11 @@ defmodule AshA2A.Chicago.Courts.FederatedDelegation do
   end
 
   defp short(term), do: inspect(term, limit: 8, printable_limit: 240)
+
+  # Full terminal-status message of a task reply, so a failed hop is diagnosable
+  # from the verdict evidence instead of being truncated by `short/1`.
+  defp status_text({:ok, %{status: %{message: message}}}) when not is_nil(message),
+    do: inspect(message, limit: :infinity, printable_limit: 2000)
+
+  defp status_text(other), do: inspect(other, limit: 20, printable_limit: 2000)
 end

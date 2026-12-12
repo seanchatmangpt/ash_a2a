@@ -26,8 +26,86 @@ defmodule AshA2A.Domain.Verifiers.VerifyExecution do
 
   @cancel_values [:refuse, :interrupt, :default, nil]
 
+  @consequences [:observe, :change, :external_do, :unknown]
+
+  @doc "The closed consequence set."
+  @spec consequences() :: [atom()]
+  def consequences, do: @consequences
+
+  # Verifies persisted config: every skill override resolves to an existing
+  # public action, its consequence is in the closed set, and any persisted
+  # `:ash_a2a_execution` keyword passes `validate/2`. A state carrying no
+  # persisted overrides (e.g. a bare map) has nothing to verify.
   @impl true
-  def verify(_dsl_state), do: :ok
+  def verify(dsl_state) do
+    module = persisted(dsl_state, :module, nil)
+    overrides = persisted(dsl_state, :ash_a2a_skill_overrides, nil)
+    execution = persisted(dsl_state, :ash_a2a_execution, nil)
+
+    with :ok <- check_skills(overrides, dsl_state, module) do
+      if is_list(execution), do: validate(execution, module), else: :ok
+    end
+  end
+
+  defp persisted(dsl_state, key, default) do
+    Spark.Dsl.Verifier.get_persisted(dsl_state, key, default)
+  rescue
+    _ -> default
+  end
+
+  defp check_skills(overrides, dsl_state, module) when is_list(overrides) do
+    kind = persisted(dsl_state, :ash_a2a_subject_kind, nil)
+
+    Enum.find_value(overrides, :ok, fn skill ->
+      case check_skill(skill, kind, dsl_state, module) do
+        :ok -> nil
+        error -> error
+      end
+    end)
+  end
+
+  defp check_skills(_other, _dsl_state, _module), do: :ok
+
+  defp check_skill(skill, kind, dsl_state, module) do
+    consequence = Map.get(skill, :consequence)
+
+    cond do
+      not is_nil(consequence) and consequence not in @consequences ->
+        {:error,
+         error(
+           module,
+           [:a2a, skill.name, :consequence],
+           "refused_consequence_unknown_value: skill #{inspect(skill.name)} consequence " <>
+             "#{inspect(consequence)} is not one of #{inspect(@consequences)}"
+         )}
+
+      is_nil(resolve(skill, kind, dsl_state)) ->
+        {:error,
+         error(
+           module,
+           [:a2a, skill.name, :action],
+           "refused_action_not_found: skill #{inspect(skill.name)} names action " <>
+             "#{inspect(skill.action)} which is not an existing public Ash action"
+         )}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp resolve(skill, kind, dsl_state) do
+    action =
+      if kind == :resource,
+        do: Ash.Resource.Info.action(dsl_state, skill.action),
+        else: Ash.Resource.Info.action(skill.resource, skill.action)
+
+    case action do
+      %{public?: true} = a -> a
+      _ -> nil
+    end
+  rescue
+    _ -> nil
+  end
 
   @doc """
   Validates an `execution:` keyword. Returns `:ok` or

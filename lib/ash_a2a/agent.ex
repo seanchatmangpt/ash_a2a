@@ -147,6 +147,12 @@ defmodule AshA2A.Agent do
       use AshA2A.Protocol.Agent, unquote(Macro.escape(card_opts))
 
       @ash_a2a_resource_or_domain unquote(resource_or_domain)
+
+      # Accessor so `Transport.Runtime` can resolve the dispatched skill against the bound
+      # resource or domain (needed to resolve `supports_input_required?: :auto`).
+      @doc false
+      def __ash_a2a_resource_or_domain__, do: @ash_a2a_resource_or_domain
+
       @ash_a2a_execution unquote(Macro.escape(execution_opts))
       @ash_a2a_dispatch_opts unquote(Macro.escape(dispatch_opts))
 
@@ -312,7 +318,7 @@ defmodule AshA2A.Agent do
   # outcome. Before this change, the default `AshA2A.Protocol.Agent` path -- the only
   # path any deployed agent actually uses -- called `Dispatcher.dispatch/6`
   # directly and left `CommandBus` reachable only from the parallel,
-  # opt-in `Reactor.ExecuteCommand`/`Delivery.Oban`/`Execution.FLAME` routes,
+  # opt-in `Reactor.ExecuteCommand`/`Delivery.Durable`/`Execution.FLAME` routes,
   # so no default-path invocation ever left a receipt and `CommandBus` was
   # not, in fact, the sole DO path its own moduledoc claims to be.
   #
@@ -321,7 +327,7 @@ defmodule AshA2A.Agent do
   # rationale), not a fresh id generated per call -- so a genuine client
   # retry (same `message_id`) engages `CommandBus`'s real replay/conflict
   # detection through this default path too, the same as it always did for
-  # `Reactor.ExecuteCommand`/`Delivery.Oban` callers that already construct
+  # `Reactor.ExecuteCommand`/`Delivery.Durable` callers that already construct
   # a `Command` with a stable, caller-chosen id. The gains for every
   # default-path dispatch here are: (1) a persisted `AshA2A.Receipt` for
   # every consequence-bearing outcome, where none existed before; (2) a

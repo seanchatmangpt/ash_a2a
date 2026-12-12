@@ -1,5 +1,5 @@
 // Vendored verbatim from: https://raw.githubusercontent.com/a2aproject/A2A/main/specification/a2a.proto (ref v1.1.0-rc)
-// Upstream SHA-256: 8d9c363f8654205780654306af307355a7a34dcf96a8e221caf251268deab127
+// Upstream SHA-256: 2de4bfa93a664b8e12a24459bdca4306a745ff6933ceb7e18915a8699a525983
 // Vendored: 2026-11-13 (v1.1.0-rc, commit 78e1d6a1) by the v1.1 wave coordinator.
 //
 // REGENERATION (do not hand-edit the generated projection):
@@ -986,6 +986,18 @@ message StreamResponse {
     // An event indicating a task status update.
     TaskStatusUpdateEvent status_update = 3;
     // An event indicating a task artifact update.
+    TaskArtifactUpdateEvent artifact_update = 4;
+  }
+}
+
+// EXTENSION (v1.1) -- NOT part of the baseline lf.a2a.v1.A2AService contract.
+// Superset of StreamResponse emitted only when the client negotiated an
+// explicit version >= 1.1. Fields 1-4 are identical to StreamResponse.
+message StreamResponseExt {
+  oneof payload {
+    Task task = 1;
+    Message message = 2;
+    TaskStatusUpdateEvent status_update = 3;
     TaskArtifactUpdateEvent artifact_update = 4;
     // An event indicating a new message was appended to the task (e.g. client input).
     TaskMessageUpdateEvent message_update = 5;

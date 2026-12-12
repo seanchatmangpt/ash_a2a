@@ -114,7 +114,8 @@ defmodule AshA2A.Transport.Plug do
     %{
       body_too_large: :refused_bounds,
       parse_error: :refused_structure,
-      invalid_page_token: :refused_structure
+      invalid_page_token: :refused_structure,
+      invalid_filter: :refused_structure
     }
   end
 
@@ -710,6 +711,9 @@ defmodule AshA2A.Transport.Plug do
 
       {:error, :invalid_page_token} ->
         {:error, Error.invalid_params("\"pageToken\" is invalid")}
+
+      {:error, :invalid_filter} ->
+        {:error, Error.invalid_params("\"statusTimestampAfter\" is invalid")}
 
       {:error, reason} ->
         {:error, wire_error(reason)}

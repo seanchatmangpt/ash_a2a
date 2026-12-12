@@ -7,7 +7,7 @@ defmodule AshA2A.LLMProfiles do
   Role-based LLM provider resolution: an Ash action declares an abstract
   role (e.g. `:semantic_reasoner`), never a provider/model string directly.
   `config :ash_a2a, :llm_profiles` maps that role to a concrete
-  `req_llm`/`ash_ai` model spec + call options at runtime.
+  `req_llm` model spec + call options at runtime.
 
   This is the seal between capability semantics and provider identity:
 

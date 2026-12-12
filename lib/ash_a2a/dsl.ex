@@ -136,6 +136,26 @@ defmodule AshA2A.Dsl do
           "`[%{\"token\" => []}]`. Every key must name a `security_scheme` declared on " <>
           "the domain (verified at compile time when the domain is resolvable)."
     ],
+    idempotent?: [
+      type: :boolean,
+      default: false,
+      doc: "Declares repeated identical calls have no additional effect (MCP idempotentHint)."
+    ],
+    untrusted_content?: [
+      type: :boolean,
+      required: false,
+      doc:
+        "Whether results carry untrusted content. Unset derives: true for :observe and " <>
+          ":external_do, false for :change."
+    ],
+    supports_input_required?: [
+      type: {:one_of, [true, false, :auto]},
+      default: :auto,
+      doc:
+        "A2A input-required support. `:auto` resolves lazily at PPlan dispatch to true iff " <>
+          "the bound plan contains an Await step; `false` fails closed on Await; `true` always " <>
+          "supports. Dynamic plans must set it explicitly."
+    ],
     streaming?: [
       type: :boolean,
       default: false,
@@ -154,7 +174,7 @@ defmodule AshA2A.Dsl do
   @argument %Spark.Dsl.Entity{
     name: :argument,
     describe:
-      "Deprecated compatibility-only argument declaration; canonical arguments come from Ash.",
+      "Deprecated: declaring it is a compile-time DslError; canonical arguments come from Ash.",
     target: AshA2A.Argument,
     schema: @argument_schema,
     args: [:name, :type],
@@ -246,17 +266,17 @@ defmodule AshA2A.Dsl do
         doc:
           "Default admission gate applied to consequence-bearing actions. Enforced " <>
             "value: `:disabled` (the dispatcher refuses every consequence-bearing " <>
-            "skill with `:authority_gate_disabled`). `:two_port` and `:open` leave " <>
-            "the sole-DO anchor and kernel fence as the gate, so they differ only " <>
-            "as declarations. `AshA2A.Verify` warns when it is set without effect."
+            "skill with `:authority_gate_disabled`). `:two_port` leaves the sole-DO " <>
+            "anchor and kernel fence as the gate. `:open` has no defined behavior and " <>
+            "is refused at compile time by `AshA2A.Verify`."
       ],
       lease_duration_ms: [
         type: :pos_integer,
         default: 60_000,
         doc:
-          "Declared-only: default lease lifetime in milliseconds. No dispatch code " <>
-            "reads it; leases are minted by the configured authority broker. Kept " <>
-            "for source compatibility and flagged inert by `AshA2A.Verify`."
+          "Default lease lifetime in milliseconds: `AshA2A.Authority.Lease.for_command/2` " <>
+            "given `subject: module` sets `expires_at = issued_at + " <>
+            "AshA2A.Info.lease_duration_ms(module)` (an explicit `:ttl_ms` wins)."
       ]
     ]
   }

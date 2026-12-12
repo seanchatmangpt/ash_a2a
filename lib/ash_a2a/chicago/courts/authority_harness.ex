@@ -251,7 +251,11 @@ defmodule AshA2A.Chicago.Courts.AuthorityHarness do
               AshA2A.Protocol.Plug.init(
                 agent: agent_name,
                 base_url: "http://localhost:4000/a2a",
-                authorize_task: :allow_all
+                authorize_task: :allow_all,
+                # The Plug fails closed (401) without an upstream identity; the
+                # "no transport auth wired" probes (SA2A-AUTH-015) opt in explicitly
+                # so the request reaches the authority gate under test.
+                allow_anonymous: is_nil(Keyword.get(opts, :tokens))
               )
             )
       end)

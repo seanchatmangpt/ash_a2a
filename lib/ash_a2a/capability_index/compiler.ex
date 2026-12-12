@@ -82,6 +82,18 @@ defmodule AshA2A.CapabilityIndex.Compiler do
       output_modes: override_value(override, :output_modes, nil),
       security_requirements: override_value(override, :security_requirements, nil),
       streaming?: override_field(override, :streaming?, false),
+      idempotent?: override_field(override, :idempotent?, false),
+      supports_input_required?: override_field(override, :supports_input_required?, :auto),
+      untrusted_content?:
+        override_field(
+          override,
+          :untrusted_content?,
+          AshA2A.ConsequenceClass.default_untrusted(
+            AshA2A.ConsequenceClass.normalize(
+              override_value(override, :consequence, default_consequence(action.type))
+            )
+          )
+        ),
       reply: override_value(override, :reply, :task)
     }
   end
@@ -234,6 +246,20 @@ defmodule AshA2A.CapabilityIndex.Compiler do
         security_requirements:
           override_value(incoming, :security_requirements, base.security_requirements),
         streaming?: incoming.streaming? || base.streaming?,
+        # nil-aware, but Skill's struct default is `false`, so an unset incoming
+        # entry is indistinguishable from an explicit false until that default
+        # becomes nil (skill.ex); `||` is kept so unset never unsets a true.
+        idempotent?: incoming.idempotent? || base.idempotent?,
+        supports_input_required?:
+          if(incoming.supports_input_required? in [true, false],
+            do: incoming.supports_input_required?,
+            else: base.supports_input_required?
+          ),
+        untrusted_content?:
+          if(is_nil(incoming.untrusted_content?),
+            do: base.untrusted_content?,
+            else: incoming.untrusted_content?
+          ),
         reply: if(incoming.reply not in [nil, :task], do: incoming.reply, else: base.reply)
     }
   end

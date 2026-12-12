@@ -157,13 +157,9 @@ defmodule AshA2A.Application do
     end
   end
 
-  @handler_ids [
-    {AshA2A.Telemetry.OcelForwarder, :dispatch_stop},
-    {AshA2A.Telemetry.OcelForwarder, :dispatch_exception},
-    {AshA2A.Telemetry.OcelForwarder, :receipt_committed},
-    {AshA2A.Telemetry.OcelForwarder, :receipt_outboxed},
-    "ash-a2a-otel"
-  ]
+  # The OCEL forwarder owns its full handler-id set (including the boundary,
+  # cancel and observe handlers); `OcelForwarder.detach/0` removes all of them.
+  @handler_ids ["ash-a2a-otel"]
 
   @impl true
   def stop(_state) do
@@ -176,7 +172,18 @@ defmodule AshA2A.Application do
   # `{:error, :not_found}` is ignored.
   @spec detach_all() :: :ok
   def detach_all do
-    Enum.each(@handler_ids, fn id ->
+    _ = AshA2A.Telemetry.OcelForwarder.detach()
+
+    # Sweep the live handler table too: any OcelForwarder-owned tuple id
+    # (including ids a future attach path adds that `detach/0` does not
+    # enumerate) and the fixed ids are removed, so none can outlive stop/1.
+    live_ids =
+      for %{id: id} <- :telemetry.list_handlers([]),
+          id in @handler_ids or
+            (is_tuple(id) and tuple_size(id) > 0 and elem(id, 0) == AshA2A.Telemetry.OcelForwarder),
+          do: id
+
+    Enum.each(Enum.uniq(@handler_ids ++ live_ids), fn id ->
       _ = :telemetry.detach(id)
     end)
   end
@@ -467,7 +474,16 @@ defmodule AshA2A.Application do
   defp authority_broker_ekv_opts(broker_opts) do
     default_data_dir = Path.join(System.tmp_dir!(), "ash_a2a_authority_broker_ekv")
 
-    broker_opts
+    # Host-level `config :ash_a2a, :authority_broker_ekv_opts, [...]` is the
+    # base; explicit `{Broker.Ekv, opts}` tuple options override it.
+    configured =
+      case Application.get_env(:ash_a2a, :authority_broker_ekv_opts, []) do
+        kw when is_list(kw) -> if Keyword.keyword?(kw), do: kw, else: []
+        _ -> []
+      end
+
+    configured
+    |> Keyword.merge(broker_opts)
     |> Keyword.put_new(:name, AshA2A.Authority.Broker.Ekv)
     |> Keyword.put_new(:data_dir, default_data_dir)
     |> Keyword.put_new(:cluster_size, 1)

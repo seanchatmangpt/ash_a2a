@@ -10,11 +10,11 @@ defmodule Mix.Tasks.AshA2a.VerifyAdapters do
 
   Runs `AshA2A.ArchitectureVerifier.Adapters.checks/0` -- five real,
   file-content checks (see that module's moduledoc for full detail) proving
-  that none of the five optional runtime adapters (Reactor, Oban, FLAME,
+  that none of the five optional runtime adapters (Reactor, Durable delivery, FLAME,
   DurableServer, Group+Presence) has regained a direct `AshA2A.Dispatcher`
   reference, and that each still real-wraps its mutating operations in its
   own already-established evidence contract (`AshA2A.CommandBus.run(` for
-  Reactor, `Delivery.new(` for Oban, both for FLAME, `RuntimeReceipt.new(`
+  Reactor, `Delivery.new(` for Durable, both for FLAME, `RuntimeReceipt.new(`
   for DurableServer/Group/Presence).
 
   Deliberately a standalone task, separate from `mix

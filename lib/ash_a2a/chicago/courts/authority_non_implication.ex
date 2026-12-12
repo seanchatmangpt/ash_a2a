@@ -11,7 +11,7 @@ defmodule AshA2A.Chicago.Courts.AuthorityNonImplication do
   `AshA2A.Protocol.Agent` dispatch path (`AshA2A.Agent.__dispatch__` ->
   `AshA2A.Authority.Grant.authorize/3` -> `AshA2A.CommandBus`), the real
   `AshA2A.Protocol.Plug.Auth` + `AshA2A.Protocol.Plug` HTTP transport, or a direct
-  `AshA2A.CommandBus.run/4` exactly as `Reactor`/`Oban` callers reach it -- and
+  `AshA2A.CommandBus.run/4` exactly as `Reactor`/durable-delivery callers reach it -- and
   must be observed REACHING the authority boundary (`authority.decision`,
   `brce.admission`, `bounds.delegate`) before its refusal can count (§12).
   Consequence is read independently from the real

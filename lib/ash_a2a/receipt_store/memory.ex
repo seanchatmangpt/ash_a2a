@@ -258,7 +258,9 @@ defmodule AshA2A.ReceiptStore.Memory do
 
           # A committed receipt is never overwritten: byte-equal is an
           # idempotent no-op, anything else is a typed conflict.
-          match?(%Receipt{}, entry.receipt) ->
+          # The one lawful replacement: a finalized/reconciled receipt with the
+          # same receipt id supersedes its own pending anchor (RFC-SA2A-002 §70).
+          match?(%Receipt{}, entry.receipt) and not supersedes_pending?(receipt, entry.receipt) ->
             if entry.receipt == receipt,
               do: {:reply, :ok, state},
               else: {:reply, {:error, :receipt_conflict}, state}
@@ -461,9 +463,13 @@ defmodule AshA2A.ReceiptStore.Memory do
 
     # Abandoned actuation claims (receipt nil) past the TTL are evictable;
     # committed actuation entries are only ever swept via the committed path.
+    # An actuation claim whose command's committed primary is still held is
+    # the pair `ActuationClaimLease.decide/3` needs to answer `{:duplicate, _}`:
+    # neither half is swept.
     abandoned =
-      for {{:actuation, _} = key, %{receipt: nil, claimed_ms: at}} <- state.entries,
+      for {{:actuation, _} = key, %{receipt: nil, claimed_ms: at} = entry} <- state.entries,
           is_integer(at) and at <= cutoff,
+          not primary_committed?(state.entries, entry),
           do: key
 
     expired = expired ++ abandoned
@@ -539,6 +545,12 @@ defmodule AshA2A.ReceiptStore.Memory do
         do: Identity.external(command_id)
   end
 
+  defp primary_committed?(entries, %{command_id: %Identity{} = command_id}) do
+    match?(%{receipt: %Receipt{}}, Map.get(entries, Identity.external(command_id)))
+  end
+
+  defp primary_committed?(_entries, _entry), do: false
+
   defp put_entry(state, key, entry), do: %{state | entries: Map.put(state.entries, key, entry)}
 
   # The eviction queue is only consumed by `enforce_max_entries/1`; without a
@@ -566,6 +578,15 @@ defmodule AshA2A.ReceiptStore.Memory do
   end
 
   defp now_ms, do: System.monotonic_time(:millisecond)
+
+  defp supersedes_pending?(%Receipt{receipt_id: id, status: status}, %Receipt{
+         receipt_id: id,
+         status: :pending
+       })
+       when status != :pending,
+       do: true
+
+  defp supersedes_pending?(_receipt, _stored), do: false
 
   defp actuation_key(%Actuation{actuation_id: actuation_id}),
     do: {:actuation, Identity.external(actuation_id)}

@@ -1,4 +1,26 @@
 if Code.ensure_loaded?(GRPC) do
+  # Client-side service view for the streaming RPCs: same wire paths as
+  # `lf.a2a.v1.A2AService`, but frames decode as the `StreamResponseExt`
+  # superset so v1.1 `messageUpdate` / `error` frames are not dropped. Frames
+  # sent under 1.0 never carry fields 5/6, so they decode identically.
+  defmodule AshA2A.Protocol.Client.GRPC.ExtService.Service do
+    @moduledoc false
+
+    use GRPC.Service, name: "lf.a2a.v1.A2AService", protoc_gen_elixir_version: "0.17.0"
+
+    rpc(:SendStreamingMessage, Lf.A2a.V1.SendMessageRequest, stream(Lf.A2a.V1.StreamResponseExt))
+
+    rpc(:SendLiveMessage, stream(Lf.A2a.V1.StreamRequest), stream(Lf.A2a.V1.StreamResponseExt))
+
+    rpc(:SubscribeToTask, Lf.A2a.V1.SubscribeToTaskRequest, stream(Lf.A2a.V1.StreamResponseExt))
+  end
+
+  defmodule AshA2A.Protocol.Client.GRPC.ExtStub do
+    @moduledoc false
+
+    use GRPC.Stub, service: AshA2A.Protocol.Client.GRPC.ExtService.Service
+  end
+
   defmodule AshA2A.Protocol.Client.GRPC do
     @moduledoc """
     gRPC binding of the A2A client (`lf.a2a.v1.A2AService`).
@@ -62,6 +84,7 @@ if Code.ensure_loaded?(GRPC) do
     alias AshA2A.Protocol.JSON
     alias Lf.A2a.V1, as: Pb
     alias Lf.A2a.V1.A2AService.Stub
+    alias AshA2A.Protocol.Client.GRPC.ExtStub
 
     @default_timeout 15_000
     @long_poll_margin 5_000
@@ -322,9 +345,9 @@ if Code.ensure_loaded?(GRPC) do
       do: Stub.get_extended_agent_card(ch, req, o)
 
     defp stub_stream(:send_streaming_message, ch, req, o),
-      do: Stub.send_streaming_message(ch, req, o)
+      do: ExtStub.send_streaming_message(ch, req, o)
 
-    defp stub_stream(:subscribe_to_task, ch, req, o), do: Stub.subscribe_to_task(ch, req, o)
+    defp stub_stream(:subscribe_to_task, ch, req, o), do: ExtStub.subscribe_to_task(ch, req, o)
 
     defp call_unary(client, rpc, request, opts) do
       result =
@@ -387,6 +410,7 @@ if Code.ensure_loaded?(GRPC) do
     end
 
     defp frames({:ok, %Pb.StreamResponse{} = frame}, mode), do: decode_frame(frame, mode)
+    defp frames({:ok, %Pb.StreamResponseExt{} = frame}, mode), do: decode_frame(frame, mode)
     defp frames({:error, error}, _mode), do: [{:error, map_error(error)}]
     defp frames(_other, _mode), do: []
 
@@ -443,7 +467,7 @@ if Code.ensure_loaded?(GRPC) do
 
         result =
           try do
-            stream = Stub.send_live_message(channel, call_opts(client, opts, @stream_timeout))
+            stream = ExtStub.send_live_message(channel, call_opts(client, opts, @stream_timeout))
             stream = GRPC.Stub.send_request(stream, request)
 
             case GRPC.Stub.recv(stream, timeout: timeout) do

@@ -28,6 +28,7 @@ if Code.ensure_loaded?(Req) do
     @max_event_bytes 16 * 1024 * 1024
 
     @type state :: %{
+            max: pos_integer(),
             pending: iodata(),
             size: non_neg_integer(),
             nl?: boolean(),
@@ -38,8 +39,11 @@ if Code.ensure_loaded?(Req) do
     @doc """
     Creates a new SSE parser state.
     """
-    @spec new() :: state()
-    def new, do: %{pending: [], size: 0, nl?: false, skip_lf?: false, head: ""}
+    @spec new(pos_integer() | nil) :: state()
+    def new(max \\ nil) do
+      max = if is_integer(max) and max > 0, do: max, else: @max_event_bytes
+      %{max: max, pending: [], size: 0, nl?: false, skip_lf?: false, head: ""}
+    end
 
     @doc """
     Feeds a chunk of data into the parser.
@@ -104,6 +108,22 @@ if Code.ensure_loaded?(Req) do
       end
     end
 
+    @doc """
+    Flushes the buffered tail at end of stream: a final event with no trailing
+    blank line is decoded rather than dropped. Returns `{events, state}`.
+    """
+    @spec flush(state()) :: {[map()], state()}
+    def flush(state) do
+      tail = state.pending |> Enum.reverse() |> IO.iodata_to_binary()
+      tail = if state.nl?, do: tail <> "\n", else: tail
+      cleared = %{state | pending: [], size: 0, nl?: false, skip_lf?: false}
+
+      case String.trim(tail) do
+        "" -> {[], cleared}
+        _ -> {decode_events([tail]), cleared}
+      end
+    end
+
     # Stores `text` as the pending tail, peeling a trailing "\n" into `nl?`.
     defp keep(state, text) do
       size = state.size + byte_size(text)
@@ -120,10 +140,10 @@ if Code.ensure_loaded?(Req) do
       end
     end
 
-    defp bound(%{size: size} = state) when size > @max_event_bytes do
+    defp bound(%{size: size, max: max} = state) when size > max do
       Logger.warning(
         "AshA2A.Protocol.Client.SSE: discarded #{size} bytes of an unterminated SSE event " <>
-          "(limit #{@max_event_bytes})"
+          "(limit #{max})"
       )
 
       %{state | pending: [], size: 0, nl?: false}

@@ -394,10 +394,15 @@ defmodule AshA2A.Verifiers.VerifySkills do
 
   defp deprecated_argument_result(%{arguments: [_ | _]} = skill) do
     [
-      {:warn,
-       "skill #{inspect(skill.name)} uses the deprecated nested `argument` entity; it is " <>
-         "ignored by capability compilation (arguments are derived from the Ash action). " <>
-         "Remove it."}
+      {:error,
+       Spark.Error.DslError.exception(
+         path: [:a2a, skill.name, :argument],
+         message:
+           "refused_deprecated_argument_entity: skill #{inspect(skill.name)} uses the " <>
+             "deprecated nested `argument` entity; it is ignored by capability compilation " <>
+             "(arguments are derived from the Ash action). Remove it.",
+         location: Spark.Dsl.Entity.anno(skill)
+       )}
     ]
   end
 

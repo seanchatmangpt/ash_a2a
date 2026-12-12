@@ -52,6 +52,15 @@ defmodule AshA2A.Telemetry.OcelForwarder do
   @receipt_handler_id {__MODULE__, :receipt_committed}
   @outboxed_handler_id {__MODULE__, :receipt_outboxed}
   @exception_handler_id {__MODULE__, :dispatch_exception}
+  @boundary_stages [
+    :admission,
+    :target,
+    :work_order,
+    :preflight,
+    :kill_switch,
+    :lease_gate,
+    :conservation_gate
+  ]
   # ONE `:persistent_term` key holding `{counters_ref, atomics_ref}`, created
   # exactly once under a `:global.trans/3` lock (see `state/0`). The counters
   # array slots: 1 = delivered, 2 = failed, 3 = warnings suppressed by the
@@ -141,6 +150,13 @@ defmodule AshA2A.Telemetry.OcelForwarder do
     :ok = attach(@exception_handler_id, [:ash_a2a, :dispatch, :exception])
     :ok = attach(@receipt_handler_id, [:ash_a2a, :receipt, :committed])
     :ok = attach(@outboxed_handler_id, [:ash_a2a, :receipt, :outboxed])
+
+    for stage <- @boundary_stages do
+      :ok = attach({__MODULE__, :boundary, stage}, [:ash_a2a, :command_bus, stage])
+    end
+
+    :ok = attach({__MODULE__, :cancel_stop}, [:a2a, :agent, :cancel, :stop])
+    :ok = attach({__MODULE__, :observe}, [:ash_a2a, :dispatch, :observe])
     :ok
   end
 
@@ -150,7 +166,10 @@ defmodule AshA2A.Telemetry.OcelForwarder do
       :telemetry.detach(@dispatch_handler_id),
       :telemetry.detach(@exception_handler_id),
       :telemetry.detach(@receipt_handler_id),
-      :telemetry.detach(@outboxed_handler_id)
+      :telemetry.detach(@outboxed_handler_id),
+      :telemetry.detach({__MODULE__, :cancel_stop}),
+      :telemetry.detach({__MODULE__, :observe})
+      | for(stage <- @boundary_stages, do: :telemetry.detach({__MODULE__, :boundary, stage}))
     ]
 
     if :ok in results, do: :ok, else: {:error, :not_found}
@@ -241,7 +260,185 @@ defmodule AshA2A.Telemetry.OcelForwarder do
     count_unconvertible()
   end
 
+  # --- W08 lifecycle events: admission/refusal, cancel, observe --------------
+
+  def handle_event([:ash_a2a, :command_bus, stage], _measurements, %{outcome: outcome} = meta, _)
+      when stage in @boundary_stages do
+    case boundary_type(stage, outcome) do
+      nil ->
+        :ok
+
+      type ->
+        command_id = Map.get(meta, :command_id)
+        capability_id = Map.get(meta, :capability_id)
+
+        deliver_lifecycle(%{
+          type: "ash_a2a.command.#{type}",
+          command_id: command_id,
+          capability_id: capability_id,
+          stage: Atom.to_string(stage),
+          seq: 0,
+          attributes:
+            %{
+              "command_id" => command_id,
+              "capability_id" => capability_id,
+              "principal_id" => Map.get(meta, :principal_id),
+              "stage" => Atom.to_string(stage),
+              "outcome" => to_string(outcome),
+              "code" => meta |> Map.get(:code) |> maybe_string()
+            }
+            |> reject_nil(),
+          objects: [
+            {command_id, "ash_a2a_command"},
+            {capability_id, "ash_a2a_capability"},
+            {Map.get(meta, :principal_id), "ash_a2a_principal"}
+          ]
+        })
+    end
+  end
+
+  def handle_event([:a2a, :agent, :cancel, :stop], _measurements, meta, _config) do
+    task_id = Map.get(meta, :task_id)
+    agent = meta |> Map.get(:agent) |> maybe_string()
+
+    deliver_lifecycle(%{
+      type: "ash_a2a.task.cancelled",
+      command_id: task_id,
+      capability_id: agent,
+      stage: "cancelled",
+      seq: 0,
+      attributes:
+        reject_nil(%{
+          "task_id" => task_id,
+          "agent" => agent,
+          "context_id" => Map.get(meta, :context_id)
+        }),
+      objects: [
+        {task_id, "ash_a2a_task"},
+        {agent, "ash_a2a_agent"},
+        {Map.get(meta, :context_id), "ash_a2a_context"}
+      ]
+    })
+  end
+
+  def handle_event([:ash_a2a, :dispatch, :observe], _measurements, meta, _config) do
+    skill = meta |> Map.get(:skill_name) |> maybe_string()
+
+    deliver_lifecycle(%{
+      type: "ash_a2a.dispatch.observed",
+      command_id: Map.get(meta, :command_id),
+      capability_id: skill,
+      stage: "observe",
+      seq: Map.get(meta, :seq, 0),
+      attributes:
+        reject_nil(%{
+          "skill_name" => skill,
+          "task_id" => Map.get(meta, :task_id),
+          "context_id" => Map.get(meta, :context_id)
+        }),
+      objects: [
+        {skill, "ash_a2a_capability"},
+        {Map.get(meta, :task_id), "ash_a2a_task"}
+      ]
+    })
+  end
+
   def handle_event(_event, _measurements, _metadata, _config), do: count_ignored()
+
+  defp boundary_type(:admission, :admitted), do: "admitted"
+  defp boundary_type(_stage, outcome) when outcome in [:refused, :tripped], do: "refused"
+  defp boundary_type(_stage, _outcome), do: nil
+
+  defp maybe_string(nil), do: nil
+  defp maybe_string(v) when is_binary(v), do: v
+  defp maybe_string(v) when is_atom(v), do: inspect(v) |> String.trim_leading(":")
+  defp maybe_string(v), do: inspect(v)
+
+  defp reject_nil(map), do: map |> Enum.reject(fn {_k, v} -> is_nil(v) end) |> Map.new()
+
+  @doc false
+  # Builds the OCEL map with a DETERMINISTIC event_id (see `OcelSink.event_id/4`)
+  # and routes it to every configured sink.
+  @spec lifecycle_event(map()) :: map()
+  def lifecycle_event(%{} = spec) do
+    objects =
+      spec.objects
+      |> Enum.reject(fn {id, _type} -> is_nil(id) or id == "" end)
+      |> Enum.uniq()
+      |> Enum.map(fn {id, type} -> %{"object_id" => id, "object_type" => type} end)
+
+    %{
+      "event_id" =>
+        AshA2A.Telemetry.OcelSink.event_id(
+          spec.command_id,
+          spec.capability_id,
+          spec.stage,
+          spec.seq
+        ),
+      "event_type" => spec.type,
+      "event_time" => DateTime.utc_now() |> DateTime.to_iso8601(),
+      "attributes" => spec.attributes,
+      "relationships" =>
+        Enum.map(objects, &%{"object_id" => &1["object_id"], "qualifier" => &1["object_type"]}),
+      "objects" => objects
+    }
+  end
+
+  defp deliver_lifecycle(spec) do
+    event = lifecycle_event(spec)
+    cfg = snapshot()
+
+    Enum.each(AshA2A.Telemetry.OcelSink.sinks(), fn
+      :http ->
+        case cfg.url do
+          nil -> :ok
+          url -> async_post_event(cfg, url, event)
+        end
+
+      sink ->
+        async_sink_delivery(cfg, sink, event)
+    end)
+
+    :ok
+  end
+
+  # P5: :jsonl / :accumulator run off the telemetry handler, in the same
+  # (bounded) Task.Supervisor as :http. A saturated or absent supervisor sheds
+  # the delivery with a rate-limited warning; the handler never raises.
+  defp async_sink_delivery(cfg, sink, event) do
+    logger_metadata = Logger.metadata()
+
+    result =
+      try do
+        Task.Supervisor.start_child(cfg.supervisor, fn ->
+          Logger.metadata(logger_metadata)
+
+          case AshA2A.Telemetry.OcelSink.deliver(sink, event) do
+            :ok ->
+              :ok
+
+            {:error, reason} ->
+              rate_limited_warning(fn ->
+                "OCEL sink #{inspect(sink)} failed: #{inspect(reason)}"
+              end)
+          end
+        end)
+      rescue
+        error -> {:error, {:task_supervisor_error, error}}
+      catch
+        :exit, reason -> {:error, {:task_supervisor_exit, reason}}
+      end
+
+    case result do
+      {:ok, _pid} ->
+        :ok
+
+      {:error, reason} ->
+        rate_limited_warning(fn ->
+          "OCEL sink #{inspect(sink)} shed: #{inspect(reason)}"
+        end)
+    end
+  end
 
   @doc """
   Total events delivered to the forwarder that matched no clause (catch-all).
@@ -369,7 +566,7 @@ defmodule AshA2A.Telemetry.OcelForwarder do
         case AshA2A.Egress.EndpointPolicy.admit(url, [allow_userinfo: true] ++ cfg.egress_policy) do
           {:ok, admitted} ->
             AshA2A.Egress.EndpointPolicy.request_options(admitted, "/ocel/events")
-            |> Keyword.merge(json: %{"events" => [event]}, receive_timeout: cfg.timeout_ms)
+            |> Keyword.merge(json: http_payload(event), receive_timeout: cfg.timeout_ms)
             |> Req.post()
 
           {:error, code, _detail} ->
@@ -384,6 +581,13 @@ defmodule AshA2A.Telemetry.OcelForwarder do
     duration = System.monotonic_time() - started
     account(cfg, outcome, endpoint, duration)
   end
+
+  # Events carrying referenced "objects" post them alongside; legacy events
+  # (no "objects" key) keep the exact `%{"events" => [event]}` body.
+  defp http_payload(%{"objects" => [_ | _] = objects} = event),
+    do: %{"events" => [Map.delete(event, "objects")], "objects" => objects}
+
+  defp http_payload(event), do: %{"events" => [Map.delete(event, "objects")]}
 
   defp account(cfg, {:refused, code}, endpoint, duration) do
     failed(cfg, endpoint, duration, nil, code, fn ->
@@ -536,7 +740,12 @@ defmodule AshA2A.Telemetry.OcelForwarder do
 
   # Dispatch metadata carries the bare command id string; receipts carry an
   # `%AshA2A.Identity{}`.
+  # Both sides are reduced to the bare value: an `Identity.external/1` form
+  # (`"command:<id>"`) on either side must still match the bare id, otherwise
+  # the dispatch span is discarded and `skill_name` never reaches the receipt
+  # event.
   defp command_value(%AshA2A.Identity{value: value}), do: value
+  defp command_value("command:" <> value), do: value
   defp command_value(value), do: value
 
   @doc "Max age of a stashed CommandBus dispatch span: `config :ash_a2a, :ocel_pending_dispatch_ttl_ms` (default `5_000`)."

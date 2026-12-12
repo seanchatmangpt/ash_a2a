@@ -64,3 +64,8 @@ target-lane*/
 # Python bytecode of the helper scripts under scripts/.
 __pycache__/
 *.pyc
+
+# save pass 2026-12-11: patterns the repo markers imply and no tracked file matches
+*.swp
+.elixir_ls/
+.env

@@ -47,10 +47,7 @@ defmodule AshA2A.Doctor do
         }
 
   @optional_deps [
-    {:oban, Oban, "durable delivery through AshA2A.Delivery.Oban"},
-    {:ash_oban, AshOban, "AshOban triggers"},
     {:ash_state_machine, AshStateMachine, "AshA2A.TaskLifecycle"},
-    {:postgrex, Postgrex, "a Postgres data layer"},
     {:flame, FLAME, "AshA2A.Execution.FLAME"},
     {:durable_server, DurableServer, "AshA2A.Durability.DurableServer"},
     {:req_llm, ReqLLM, "semantic compilation and planning"}

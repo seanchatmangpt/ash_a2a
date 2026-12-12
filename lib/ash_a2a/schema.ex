@@ -2,7 +2,7 @@ defmodule AshA2A.Schema do
   @moduledoc """
   JSON-Schema (Draft 2020-12) projection of Ash action arguments, for skill
   cards (Zach-Daniel target: skills advertise JSON Schema the way
-  `ash_json_api`/`OpenApi` or `ash_ai`'s tool schemas do).
+  `ash_json_api`/`OpenApi` do).
 
   One canonical Ash-native projection, so A2A skill cards never hand-write
   per-skill schemas. The Ash type -> JSON-Schema mapping table:
@@ -157,6 +157,40 @@ defmodule AshA2A.Schema do
     end
   end
 
+  @doc """
+  Output JSON schema for a skill's action, or `nil` when unserializable/unknown.
+
+  Reads -> array of the resource's public attributes object; create/update ->
+  that object; generic actions -> from the action's `returns`/constraints;
+  destroy -> `nil`.
+  """
+  @spec output_for_skill(AshA2A.Skill.t(), module()) :: schema() | nil
+  def output_for_skill(%AshA2A.Skill{} = skill, resource) do
+    case Ash.Resource.Info.action(resource, skill.action) do
+      %{type: :read} -> with_object(resource, &%{"type" => "array", "items" => &1})
+      %{type: type} when type in [:create, :update] -> with_object(resource, & &1)
+      %{type: :action, returns: returns} = action when not is_nil(returns) ->
+        generic_output(returns, Map.get(action, :constraints) || [])
+
+      _ ->
+        nil
+    end
+  end
+
+  defp with_object(resource, wrap) do
+    case embedded_schema(resource) do
+      {:ok, schema} -> wrap.(schema)
+      _ -> nil
+    end
+  end
+
+  defp generic_output(returns, constraints) do
+    case type_schema(returns, constraints) do
+      {:ok, schema} -> schema
+      _ -> nil
+    end
+  end
+
   # -- action -> fields --
 
   defp build(nil, action) do
@@ -164,15 +198,23 @@ defmodule AshA2A.Schema do
   end
 
   defp build(resource, action) do
-    accept = action |> Map.get(:accept) |> List.wrap()
-
     accepted_attributes =
-      if accept == [] do
-        []
-      else
-        resource
-        |> Ash.Resource.Info.attributes()
-        |> Enum.filter(&(&1.name in accept && &1.public?))
+      case {Map.get(action, :type), Map.get(action, :accept)} do
+        {type, nil} when type in [:create, :update] ->
+          resource
+          |> Ash.Resource.Info.attributes()
+          |> Enum.filter(&(&1.public? and Map.get(&1, :writable?, true)))
+
+        {_, accept} ->
+          accept = List.wrap(accept)
+
+          if accept == [] do
+            []
+          else
+            resource
+            |> Ash.Resource.Info.attributes()
+            |> Enum.filter(&(&1.name in accept && &1.public?))
+          end
       end
 
     build_fields(arguments(action), accepted_attributes)
@@ -181,7 +223,7 @@ defmodule AshA2A.Schema do
   defp arguments(action), do: action.arguments |> List.wrap() |> Enum.filter(& &1.public?)
 
   # Arguments win over same-named accepted attributes (mirrors Ash input
-  # semantics and ash_ai's projection order).
+  # semantics).
   defp build_fields(arguments, accepted_attributes) do
     argument_names = MapSet.new(arguments, & &1.name)
 
@@ -215,7 +257,10 @@ defmodule AshA2A.Schema do
     end
   end
 
-  defp maybe_required(%{allow_nil?: false, name: name}), do: [to_string(name)]
+  defp maybe_required(%{allow_nil?: false, name: name} = field) do
+    if Map.get(field, :default) == nil, do: [to_string(name)], else: []
+  end
+
   defp maybe_required(_), do: []
 
   defp with_description(schema, %{description: desc}) when is_binary(desc),

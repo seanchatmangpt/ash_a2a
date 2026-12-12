@@ -134,7 +134,8 @@ defmodule AshA2A.Cluster.Handover do
           [Task.t()]
         ) :: {:ok, [Task.t()]} | {:error, term()}
   defp collect_pages(store_mod, store_ref, token, page_no, max_pages, seen, acc) do
-    opts = [page_size: 500] ++ if(token, do: [page_token: token], else: [])
+    # 100 is the Filter's real page_size ceiling; ask for exactly what is served.
+    opts = [page_size: 100] ++ if(token, do: [page_token: token], else: [])
 
     case store_call(:list_all, fn -> store_mod.list_all(store_ref, opts) end) do
       {:ok, %{tasks: tasks, next_page_token: next}} ->

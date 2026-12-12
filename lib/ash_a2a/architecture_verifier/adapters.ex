@@ -10,13 +10,13 @@ defmodule AshA2A.ArchitectureVerifier.Adapters do
   derivation, unknown/change-consequence admission, and the
   `semantic_requests` DSL opt-in -- per its own moduledoc, none of that
   reaches the five optional runtime adapters
-  (`AshA2A.Reactor.*`, `AshA2A.Delivery.Oban`, `AshA2A.Execution.FLAME`,
+  (`AshA2A.Reactor.*`, `AshA2A.Delivery.Durable`, `AshA2A.Execution.FLAME`,
   `AshA2A.Durability.DurableServer`, `AshA2A.Topology.{Group,Presence}`).
   The real evidence that those adapters never regain ambient DO exists only
   as twelve separate, adapter-specific test files
   (`reactor_command_workflow_test.exs`, `flame_placement_test.exs`,
-  `flame_real_placement_test.exs`, `oban_delivery_test.exs`,
-  `oban_delivery_qualification_test.exs`, `durable_server_test.exs`,
+  `flame_real_placement_test.exs`, `ekv_delivery_qualification_test.exs`,
+  `ekv_delivery_qualification_test.exs`, `durable_server_test.exs`,
   `durable_server_continuity_real_test.exs`, `durable_server_real_restart_test.exs`,
   `group_topology_test.exs`, `group_real_topology_test.exs`,
   `presence_topology_test.exs`, `lifecycle_reactor_test.exs`) -- no single
@@ -46,7 +46,7 @@ defmodule AshA2A.ArchitectureVerifier.Adapters do
        punish the very documentation that states the invariant.
     2. **The adapter's own already-established evidence contract is real,
        present code** -- not a generic "must wrap in RuntimeReceipt" rule
-       (that would be false for two of the five: `AshA2A.Delivery.Oban`'s
+       (that would be false for two of the five: `AshA2A.Delivery.Durable`'s
        real evidence type is `AshA2A.Delivery`, not `AshA2A.RuntimeReceipt`,
        per `Integration Adapters.md` #13.2 ("Delivery != execution"); and
        `AshA2A.Reactor.ExecuteCommand` legitimately returns the real command
@@ -59,14 +59,14 @@ defmodule AshA2A.ArchitectureVerifier.Adapters do
        | Adapter | Real evidence contract checked |
        |---|---|
        | Reactor (`reactor/*.ex`) | Mutating step routes through `AshA2A.CommandBus.run(` |
-       | Oban (`delivery/oban.ex`) | Mutating `enqueue/3` wraps in `Delivery.new(` |
+       | Durable (`delivery/durable.ex`) | Mutating `enqueue/3` wraps in `Delivery.new(` |
        | FLAME (`execution/flame.ex`) | Mutating `run/5` routes through `CommandBus.run(` inside the placed closure AND wraps placement evidence in `RuntimeReceipt.new(` |
        | DurableServer (`durability/durable_server.ex`) | Every mutating lifecycle op wraps in `RuntimeReceipt.new(` |
        | Group + Presence (`topology/{group,presence}.ex`) | Every mutating op in both files wraps in `RuntimeReceipt.new(` |
 
   This is a real, deterministic, file-content check (Chicago-style: a real
   file on disk, real text, a real assertion on that text) -- it does not
-  require standing up Oban/FLAME/DurableServer/Group/Presence runtime
+  require standing up Durable/FLAME/DurableServer/Group/Presence runtime
   infrastructure (that heavier, genuinely-behavioral proof is exactly what
   the twelve adapter-specific test files already do; this check is
   deliberately narrower and orthogonal to them: a static regression fence,
@@ -92,7 +92,7 @@ defmodule AshA2A.ArchitectureVerifier.Adapters do
   def checks do
     [
       check_reactor_no_ambient_do(),
-      check_oban_no_ambient_do(),
+      check_durable_delivery_no_ambient_do(),
       check_flame_no_ambient_do(),
       check_durable_server_no_ambient_do(),
       check_group_presence_no_ambient_do()
@@ -118,23 +118,23 @@ defmodule AshA2A.ArchitectureVerifier.Adapters do
     )
   end
 
-  # -- Check 2: Oban delivery adapter --
+  # -- Check 2: Durable delivery adapter --
 
   @doc """
-  Real check: `lib/ash_a2a/delivery/oban.ex` contains no direct
+  Real check: `lib/ash_a2a/delivery/durable.ex` contains no direct
   `AshA2A.Dispatcher` code reference, and its mutating `enqueue/3` real-wraps
-  its result in `Delivery.new(` -- Oban's own established evidence contract
+  its result in `Delivery.new(` -- the durable adapter's evidence contract
   (delivery is recorded separately from execution; see this module's
   moduledoc), never a raw dispatch call and never a bare `AshA2A.Receipt`.
   """
-  @spec check_oban_no_ambient_do() :: result()
-  def check_oban_no_ambient_do do
-    name = "Oban delivery adapter (lib/ash_a2a/delivery/oban.ex) never regains ambient DO"
-    files = source_files("delivery/oban.ex")
+  @spec check_durable_delivery_no_ambient_do() :: result()
+  def check_durable_delivery_no_ambient_do do
+    name = "Durable delivery adapter (lib/ash_a2a/delivery/durable.ex) never regains ambient DO"
+    files = source_files("delivery/durable.ex")
 
     evaluate(name, files,
       forbidden: [],
-      required: [{"oban.ex", "Delivery.new("}]
+      required: [{"durable.ex", "Delivery.new("}]
     )
   end
 

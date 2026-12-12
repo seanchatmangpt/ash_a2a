@@ -107,15 +107,30 @@ defmodule AshA2A.A2ATransport.TaskEvents do
   @spec subscribe(atom(), String.t(), keyword()) :: [event()]
   def subscribe(transport, task_id, opts \\ []) do
     version = Keyword.get(opts, :version) || "1.0"
-    {:ok, _} = Registry.register(A2ATransport.registry_name(transport), task_id, version)
+    # The registry value carries a monotonic per-subscription ref so the slow
+    # set can never mistake a fresh subscription for an evicted one.
+    sub_ref = :erlang.unique_integer([:monotonic, :positive])
+
+    {:ok, _} =
+      Registry.register(A2ATransport.registry_name(transport), task_id, {version, sub_ref})
+
+    # The events server monitors the subscriber: its death unpins the task's log.
+    GenServer.cast(A2ATransport.events_name(transport), {:monitor, self(), task_id})
     transport |> backlog(task_id) |> visible(version)
   end
 
   @doc "Unregisters the caller for `task_id` and drains queued events."
   @spec unsubscribe(atom(), String.t()) :: :ok
   def unsubscribe(transport, task_id) do
-    Registry.unregister(A2ATransport.registry_name(transport), task_id)
+    registry = A2ATransport.registry_name(transport)
+    me = self()
+
+    sub_refs =
+      for {pid, {_version, ref}} <- Registry.lookup(registry, task_id), pid == me, do: ref
+
+    Registry.unregister(registry, task_id)
     # A leaving subscriber can make a task evictable again: end the scan backoff.
+    GenServer.cast(A2ATransport.events_name(transport), {:unmonitor, me, task_id, sub_refs})
     GenServer.cast(A2ATransport.events_name(transport), :reset_scan_skip)
     drain(task_id)
   end
@@ -293,6 +308,9 @@ defmodule AshA2A.A2ATransport.TaskEvents do
     receive do
       {:a2a_task_event, ^task_id, _, _, _, _} -> drain(task_id)
       {:a2a_stream_error, ^task_id, _} -> drain(task_id)
+      # Agent fan-out snapshots (3-tuple) and the slow-consumer marker.
+      {:a2a_task_event, ^task_id, _} -> drain(task_id)
+      {:a2a_slow_consumer, ^task_id} -> drain(task_id)
     after
       0 -> :ok
     end
@@ -318,6 +336,7 @@ defmodule AshA2A.A2ATransport.TaskEvents do
       touched: %{},
       tick: 0,
       max_tracked_tasks: Keyword.get(opts, :max_tracked_tasks, 10_000),
+      mailbox_cap: Keyword.get(opts, :subscriber_mailbox_cap),
       gens: %{},
       counts: %{},
       attempts: %{},
@@ -481,11 +500,7 @@ defmodule AshA2A.A2ATransport.TaskEvents do
       |> trim(task_id, seq)
       |> touch_and_evict(task_id)
 
-    Registry.dispatch(A2ATransport.registry_name(state.transport), task_id, fn entries ->
-      for {pid, version} <- entries,
-          deliverable?(kind, version),
-          do: send(pid, {:a2a_task_event, task_id, seq, kind, payload, final?})
-    end)
+    state = fan_out(state, task_id, seq, kind, payload, final?)
 
     # `push: false`: the publisher reports the same change again as a "task"
     # snapshot, which is what the webhook receives.
@@ -504,7 +519,111 @@ defmodule AshA2A.A2ATransport.TaskEvents do
     {:reply, seq, state}
   end
 
+  @default_mailbox_cap 1_000
+
+  # Fans one event out to every live subscriber. A subscriber whose mailbox
+  # already holds more than the cap is evicted with a typed
+  # `{:a2a_slow_consumer, task_id}` message (sent once) and receives no more
+  # events; its follow loop terminates on that message.
+  defp fan_out(state, task_id, seq, kind, payload, final?) do
+    cap =
+      Map.get(state, :mailbox_cap) ||
+        Application.get_env(:ash_a2a, :subscriber_mailbox_cap, @default_mailbox_cap)
+
+    entries = Registry.lookup(A2ATransport.registry_name(state.transport), task_id)
+
+    Enum.reduce(entries, state, fn {pid, {version, sub_ref}}, st ->
+      slow = Map.get(st, :slow, MapSet.new())
+      slow_key = {pid, task_id, sub_ref}
+
+      cond do
+        not deliverable?(kind, version) ->
+          st
+
+        MapSet.member?(slow, slow_key) ->
+          st
+
+        over_cap?(pid, cap) ->
+          send(pid, {:a2a_slow_consumer, task_id})
+
+          :telemetry.execute([:ash_a2a, :task_events, :slow_consumer], %{count: 1}, %{
+            task_id: task_id
+          })
+
+          Map.put(st, :slow, MapSet.put(slow, slow_key))
+
+        true ->
+          send(pid, {:a2a_task_event, task_id, seq, kind, payload, final?})
+          st
+      end
+    end)
+  end
+
+  defp over_cap?(pid, cap) do
+    case Process.info(pid, :message_queue_len) do
+      {:message_queue_len, n} -> n > cap
+      _ -> false
+    end
+  end
+
+  # Registry cleans a dead pid's entries asynchronously; a dead pid is not a
+  # live subscriber.
+  defp subscribed?(transport, task_id) do
+    transport
+    |> A2ATransport.registry_name()
+    |> Registry.lookup(task_id)
+    |> Enum.any?(fn {pid, _} -> Process.alive?(pid) end)
+  end
+
+  # `sub_refs` limits the slow-set cleanup to the subscriptions that ended;
+  # `:all` (monitor DOWN: the process is gone) drops every entry of the pid.
+  defp forget_subscriber(state, pid, task_id, sub_refs \\ :all) do
+    slow =
+      Enum.reduce(Map.get(state, :slow, MapSet.new()), MapSet.new(), fn
+        {^pid, ^task_id, ref} = key, acc ->
+          if sub_refs == :all or ref in sub_refs, do: acc, else: MapSet.put(acc, key)
+
+        key, acc ->
+          MapSet.put(acc, key)
+      end)
+
+    state
+    |> Map.put(:sub_refs, Map.delete(Map.get(state, :sub_refs, %{}), {pid, task_id}))
+    |> Map.put(:slow, slow)
+    |> Map.put(:scan_skip, 0)
+  end
+
   @impl true
+  def handle_cast({:monitor, pid, task_id}, state) do
+    refs = Map.get(state, :sub_refs, %{})
+
+    if Map.has_key?(refs, {pid, task_id}) do
+      {:noreply, state}
+    else
+      ref = Process.monitor(pid)
+
+      {:noreply,
+       state
+       |> Map.put(:sub_refs, Map.put(refs, {pid, task_id}, ref))
+       |> Map.put(:sub_by_ref, Map.put(Map.get(state, :sub_by_ref, %{}), ref, {pid, task_id}))}
+    end
+  end
+
+  def handle_cast({:unmonitor, pid, task_id, sub_refs}, state) do
+    case Map.fetch(Map.get(state, :sub_refs, %{}), {pid, task_id}) do
+      {:ok, ref} ->
+        Process.demonitor(ref, [:flush])
+
+        {:noreply,
+         state
+         |> forget_subscriber(pid, task_id, sub_refs)
+         |> Map.put(:sub_by_ref, Map.delete(Map.get(state, :sub_by_ref, %{}), ref))}
+
+      :error ->
+        {:noreply, state}
+    end
+  end
+
   def handle_cast({:attempt, task_id, attempt}, state) do
     # dual-safe Map.update (absent key stores default unmodified)
     attempts =
@@ -520,8 +639,17 @@ defmodule AshA2A.A2ATransport.TaskEvents do
     do: {:noreply, Map.put(state, :scan_skip, 0)}
 
   @impl true
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, state),
-    do: {:noreply, %{state | pq: PushQueue.down(state.pq, ref, start_fun(state))}}
+  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    case Map.pop(Map.get(state, :sub_by_ref, %{}), ref) do
+      {{pid, task_id}, rest} ->
+        # A dead subscriber no longer pins its task's log: end the scan backoff
+        # so the next publish may evict it.
+        {:noreply, state |> forget_subscriber(pid, task_id) |> Map.put(:sub_by_ref, rest)}
+
+      {nil, _} ->
+        {:noreply, %{state | pq: PushQueue.down(state.pq, ref, start_fun(state))}}
+    end
+  end
 
   # Timers carry the task's purge epoch: after an eviction the task's seq
   # restarts at 1, so a stale timer must not match the reused seq.
@@ -541,7 +669,7 @@ defmodule AshA2A.A2ATransport.TaskEvents do
         {:noreply, state}
 
       # A live subscriber still needs the log (mirrors evict_over_cap): re-arm.
-      Registry.lookup(A2ATransport.registry_name(state.transport), task_id) != [] ->
+      subscribed?(state.transport, task_id) ->
         schedule_sweep(state, task_id, seq)
         {:noreply, state}
 
@@ -656,12 +784,10 @@ defmodule AshA2A.A2ATransport.TaskEvents do
   # candidate is subscribed the cap is soft and eviction stops.
   defp evict_over_cap(state, cap, current) do
     if map_size(state.seqs) > cap do
-      registry = A2ATransport.registry_name(state.transport)
-
       candidates =
         for {tid, seq} <- state.seqs,
             tid != current,
-            Registry.lookup(registry, tid) == [],
+            not subscribed?(state.transport, tid),
             do: {tid, seq}
 
       case Enum.min_by(

@@ -1,0 +1,33 @@
+{
+  "artifact": {
+    "git_dirty?": true,
+    "git_sha": "a83b70685d0605f8fac237abba27bad000cfb6ba",
+    "repo": "ash_a2a"
+  },
+  "claim": "A real HDDL-planned facilitator, dispatched over real A2A, produces OCEL v2 events that beam4pm's real ingest endpoint (booted hermetically in-VM from the canonical checkout) accepts (HTTP 201) for every phase transition, and the accepted events seal into a tamper-evident Affidavit receipt that re-verifies accepted: true.",
+  "depends_on": [],
+  "environment": {
+    "elixir": "1.19.5",
+    "hostname": "Mac",
+    "otp": "28"
+  },
+  "evidence": {
+    "affidavit_receipt_chain_hash": "22bb5dda6b72afdd2155776d7c90f9986c28ad82e17e68ae5cc151470703a029",
+    "affidavit_receipt_content_address": "cd9cdaba0cfe4fe217f508cfb3da779ecac82d72d69943eb07c81bac6fc5a1b6",
+    "deviant_capture_file": "/Users/sac/beam4pm/qualification/gym_bridge/deviant_ocel_events.json",
+    "deviant_events_accepted": 5,
+    "deviant_events_posted": 5,
+    "ingest_url": "http://127.0.0.1:55360",
+    "reference_capture_file": "/Users/sac/beam4pm/qualification/gym_bridge/reference_ocel_events.json",
+    "reference_events_accepted": 18,
+    "reference_events_posted": 18,
+    "reference_meetings": 3
+  },
+  "execution": {
+    "emitted_at": "2026-12-08T19:48:01.015894Z"
+  },
+  "falsifier": "Any dispatched phase transition fails to produce a 201-accepted OCEL event at beam4pm's ingest endpoint under the same real HDDL plan, or the assembled Affidavit receipt fails re-verification.",
+  "id": "ERC-001",
+  "notes": "Deviant capture deliberately omits the clean_house phase event -- consumed by beam4pm's BeamPM.PowlConformanceE2ETest (ERC-002) as the injected falsifier case for the downstream conformance claim.",
+  "state": "verified"
+}

@@ -468,6 +468,12 @@ defmodule AshA2A.Telemetry.Events do
         "skill dispatch (span exception)"
       ),
       e(
+        [:ash_a2a, :dispatch, :observe],
+        [:system_time],
+        [:skill_name, :seq],
+        "command-less dispatch observation (plus correlation metadata)"
+      ),
+      e(
         [:ash_a2a, :dispatch, :brce_gate],
         [:system_time],
         [:outcome, :reason],
@@ -1105,6 +1111,12 @@ defmodule AshA2A.Telemetry.Events do
         [:count],
         [:task_id, :journal, :max_tasks],
         "event journal FIFO-evicted a whole task journal at the max_tasks cap"
+      ),
+      e(
+        [:ash_a2a, :task_events, :slow_consumer],
+        [:count],
+        [:task_id],
+        "subscriber evicted at the mailbox cap (typed slow_consumer)"
       ),
       e(
         [:ash_a2a, :task_events, :journal_error],

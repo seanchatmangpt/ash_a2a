@@ -31,10 +31,11 @@ defmodule AshA2A.Verify do
       overrides ->
         case AshA2A.CapabilityIndex.validate(overrides) do
           :ok ->
-            with :ok <- verify_consequence_topology(dsl, overrides),
+            with :ok <- verify_gate_not_open(dsl),
+                 :ok <- verify_no_argument_entities(dsl, overrides),
+                 :ok <- verify_consequence_topology(dsl, overrides),
                  :ok <- verify_unique_skill_names(dsl, overrides) do
-              warnings = dead_argument_warnings(overrides) ++ inert_section_warnings(dsl)
-              if warnings == [], do: :ok, else: {:warn, warnings}
+              :ok
             end
 
           {:error, refusals} ->
@@ -184,50 +185,48 @@ defmodule AshA2A.Verify do
     Spark.Dsl.Transformer.get_section_anno(dsl, [:a2a])
   end
 
-  # `AshA2A.Dispatcher` reads `authority gate` (`:disabled` refuses anchored
-  # skills) and `hooks` (pre/post dispatch). `:open` gate semantics and
-  # `lease_duration_ms` have no enforcing reader, so declaring anything
-  # non-default there must not be silently inert: it is surfaced as a
-  # compile-time warning.
-  defp inert_section_warnings(dsl) do
-    lease_ms = Verifier.get_option(dsl, [:authority], :lease_duration_ms, 60_000)
-    gate = Verifier.get_option(dsl, [:authority], :gate, :two_port)
+  # `gate :open` has no defined dispatch behavior (the dispatcher enforces only
+  # `:disabled`; `:two_port` is the active gate), so it is rejected rather than
+  # accepted as an inert declaration.
+  defp verify_gate_not_open(dsl) do
+    case Verifier.get_option(dsl, [:authority], :gate, :two_port) do
+      :open ->
+        {:error,
+         Spark.Error.DslError.exception(
+           module: Verifier.get_persisted(dsl, :module),
+           path: [:authority, :gate],
+           message:
+             "refused_authority_gate_open: `gate :open` has no defined behavior; use " <>
+               ":two_port (active gate) or :disabled (refuse consequence-bearing skills)",
+           location: Spark.Dsl.Transformer.get_section_anno(dsl, [:authority])
+         )}
 
-    [
-      if(gate == :open,
-        do:
-          "authority gate :open is declared but not enforced at dispatch: only the " <>
-            "compile-time consequence topology check reads it (:disabled is enforced by " <>
-            "AshA2A.Dispatcher)"
-      ),
-      if(lease_ms != 60_000,
-        do:
-          "authority lease_duration_ms #{inspect(lease_ms)} is declared but not enforced: " <>
-            "no lease issuer reads AshA2A.Info.lease_duration_ms/1 " <>
-            "(needed: AshA2A.Authority broker/dispatcher change)"
-      )
-    ]
-    |> Enum.reject(&is_nil/1)
+      _ ->
+        :ok
+    end
   end
 
-  # `AshA2A.Dsl`'s nested `argument` entity is parsed and persisted onto each
-  # `AshA2A.Skill` override's `arguments` field, but real capability
-  # compilation (`AshA2A.CapabilityIndex.Compiler.derive_arguments/2`) always
-  # derives arguments from the referenced Ash action instead. A declaration
-  # there compiles silently and does nothing; surface it as a warning.
-  defp dead_argument_warnings(overrides) do
+  # `AshA2A.Dsl`'s nested `argument` entity is deprecated: capability
+  # compilation always derives arguments from the referenced Ash action, so a
+  # declaration is refused rather than silently ignored.
+  defp verify_no_argument_entities(dsl, overrides) do
     case Enum.filter(overrides, &(&1.arguments != [])) do
       [] ->
-        []
+        :ok
 
-      dead ->
+      [first | _] = dead ->
         names = dead |> Enum.map(& &1.name) |> Enum.map_join(", ", &inspect/1)
 
-        [
-          "a2a do skill ... do argument ... end end is accepted but ignored by capability " <>
-            "compilation -- arguments are always derived from the referenced Ash action, " <>
-            "never from this declaration. Remove the argument block(s) on: #{names}."
-        ]
+        {:error,
+         Spark.Error.DslError.exception(
+           module: Verifier.get_persisted(dsl, :module),
+           path: [:a2a, first.name, :argument],
+           message:
+             "refused_deprecated_argument_entity: the nested `argument` entity is deprecated " <>
+               "and ignored -- arguments are derived from the referenced Ash action. " <>
+               "Remove the argument block(s) on: #{names}.",
+           location: Spark.Dsl.Entity.anno(first)
+         )}
     end
   end
 end

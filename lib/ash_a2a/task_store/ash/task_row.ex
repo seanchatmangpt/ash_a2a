@@ -6,8 +6,7 @@ defmodule AshA2A.TaskStore.Ash.TaskRow do
   encoded task). `namespace` carries the store `ref` so several logical stores
   can share one table.
 
-  Data layer: `Ash.DataLayer.Ets` (mix.exs lists neither ash_postgres nor
-  ash_sqlite). Swapping the data layer keeps the same resource shape.
+  Data layer: `Ash.DataLayer.Ets` (mix.exs lists no SQL data layer). Swapping the data layer keeps the same resource shape.
   """
   use Ash.Resource,
     domain: AshA2A.TaskStore.Ash.Domain,

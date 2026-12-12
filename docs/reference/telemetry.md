@@ -98,6 +98,7 @@ What the catalog does and does not promise:
 | `[:ash_a2a, :dispatch, :start]` | `system_time`, `monotonic_time` | `resource_or_domain`, `skill_name` | skill dispatch (span start) |
 | `[:ash_a2a, :dispatch, :stop]` | `duration`, `monotonic_time` | `resource_or_domain`, `skill_name` | skill dispatch (span stop) |
 | `[:ash_a2a, :dispatch, :exception]` | `duration`, `monotonic_time` | `resource_or_domain`, `skill_name`, `kind`, `reason`, `stacktrace` | skill dispatch (span exception) |
+| `[:ash_a2a, :dispatch, :observe]` | `system_time` | `skill_name`, `seq` | command-less dispatch observation (plus correlation metadata) |
 | `[:ash_a2a, :dispatch, :brce_gate]` | `system_time` | `outcome`, `reason` | sole-DO fence verdict |
 | `[:ash_a2a, :dispatch, :actuate]` | `system_time` | `anchored` | dispatch actuation anchor |
 | `[:ash_a2a, :enterprise, :pipeline, :completed]` | `duration_ns` | `stages`, `dlp_findings`, `cmek`, `affidavit` | enterprise pipeline completed |
@@ -225,6 +226,7 @@ What the catalog does and does not promise:
 | `[:ash_a2a, :event_journal, :append_failed]` | `count` | `task_id`, `generation`, `operation` | event journal append or trim failed |
 | `[:ash_a2a, :event_journal, :evicted]` | `count` | `task_id`, `journal`, `max_tasks` | event journal FIFO-evicted a whole task journal at the max_tasks cap |
 | `[:ash_a2a, :task_events, :journal_error]` | `count` | `task_id`, `seq` | task event journal error |
+| `[:ash_a2a, :task_events, :slow_consumer]` | `count` | `task_id` | subscriber over its mailbox cap; flagged slow |
 | `[:ash_a2a, :transport, :plug, :list_refused]` | - | `subject`, `refusal`, `wire_code` | task-list wire refusal |
 | `[:ash_a2a, :transport, :request, :start]` | `system_time`, `monotonic_time` | `binding`, `route`, `rpc` | transport request (HTTP/JSON-RPC/gRPC) (span start) |
 | `[:ash_a2a, :transport, :request, :stop]` | `duration`, `monotonic_time` | `binding`, `route`, `rpc` | transport request (HTTP/JSON-RPC/gRPC) (span stop) |

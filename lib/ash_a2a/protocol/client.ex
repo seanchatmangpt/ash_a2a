@@ -189,6 +189,9 @@ if Code.ensure_loaded?(Req) do
       grpc_opts: [],
       transport: :jsonrpc,
       verify_card_signature: nil,
+      idle_timeout: 60_000,
+      stream_buffer: nil,
+      max_event_bytes: nil,
       extensions: []
     ]
 
@@ -365,6 +368,15 @@ if Code.ensure_loaded?(Req) do
       {version, opts} = Keyword.pop(opts, :version, @default_client_version)
       {transport, opts} = Keyword.pop(opts, :transport, :jsonrpc)
       {verify_key, opts} = Keyword.pop(opts, :verify_card_signature)
+      # connect_timeout: TCP/TLS connect budget (default 5_000 ms), forwarded
+      # through Req's `:connect_options` (Finch/Mint `:timeout`).
+      {connect_timeout, opts} = Keyword.pop(opts, :connect_timeout, 5_000)
+      # Stream knobs: per-chunk idle budget, bounded decoded-event queue and
+      # per-SSE-event byte cap (see `build_sse_stream/2`).
+      {idle_timeout, opts} = Keyword.pop(opts, :idle_timeout, 60_000)
+      {stream_buffer, opts} = Keyword.pop(opts, :stream_buffer)
+      {max_event_bytes, opts} = Keyword.pop(opts, :max_event_bytes)
+      opts = put_connect_timeout(opts, connect_timeout)
       {card, opts} = Keyword.pop(opts, :card)
       {interface, opts} = Keyword.pop(opts, :interface)
       {tenant, opts} = Keyword.pop(opts, :tenant)
@@ -441,6 +453,9 @@ if Code.ensure_loaded?(Req) do
         req: req,
         transport: transport,
         verify_card_signature: verify_key,
+        idle_timeout: idle_timeout,
+        stream_buffer: stream_buffer,
+        max_event_bytes: max_event_bytes,
         extensions: compiled,
         card: card,
         tenant: tenant,
@@ -452,6 +467,21 @@ if Code.ensure_loaded?(Req) do
         timeout: client_timeout
       }
     end
+
+    defp put_connect_timeout(opts, timeout) when is_integer(timeout) and timeout > 0 do
+      Keyword.update(opts, :connect_options, [timeout: timeout], fn
+        co when is_list(co) ->
+          if Keyword.keyword?(co), do: Keyword.put_new(co, :timeout, timeout), else: [timeout: timeout]
+
+        co when is_map(co) ->
+          co |> Map.to_list() |> Keyword.new() |> Keyword.put_new(:timeout, timeout)
+
+        _ ->
+          [timeout: timeout]
+      end)
+    end
+
+    defp put_connect_timeout(opts, _), do: opts
 
     # G4: REST binding prefixes every path with `/{tenant}`. The step is
     # PREPENDED so it runs before Req's put_base_url and sees the relative
@@ -525,7 +555,11 @@ if Code.ensure_loaded?(Req) do
       before the card is returned. Fail-closed: a wrong key, tampered
       content, or a card served without signatures answers
       `{:error, {:card_signature, detail}}`. Omit the option (or pass only
-      `new/2`'s default) to keep the previous unverified behavior.
+      `new/2`'s default) to keep the previous unverified behavior. A per-call
+      `nil`/`false` never weakens a key configured on the client. The only way
+      to disable verification is `verify_card_signature: :disabled`, which a
+      client built with a key refuses (`{:error, {:card_signature,
+      :disable_refused}}`) unless `allow_disable: true` is also passed.
 
     ## Examples
 
@@ -541,8 +575,15 @@ if Code.ensure_loaded?(Req) do
             {:ok, AshA2A.Protocol.AgentCard.t()} | {:error, term()}
     def discover(target, opts \\ [])
 
-    def discover(%__MODULE__{url: url, verify_card_signature: default_key}, opts) do
-      discover(url, Keyword.put_new(opts, :verify_card_signature, default_key))
+    def discover(%__MODULE__{url: url} = client, opts) do
+      case resolve_verify_key(client, opts) do
+        {:ok, key} ->
+          opts = opts |> Keyword.delete(:allow_disable) |> Keyword.put(:verify_card_signature, key)
+          discover(url, opts)
+
+        {:error, _} = error ->
+          error
+      end
     end
 
     def discover(base_url, opts) when is_binary(base_url) do
@@ -623,6 +664,26 @@ if Code.ensure_loaded?(Req) do
       end
     end
 
+    # A per-call `nil`/`false`/absent option NEVER weakens the client's
+    # configured verifier; only the explicit `:disabled` atom does, and it is
+    # refused when the client holds a key unless `allow_disable: true`.
+    defp resolve_verify_key(client, opts) do
+      configured = client.verify_card_signature
+
+      case Keyword.fetch(opts, :verify_card_signature) do
+        {:ok, :disabled} ->
+          if is_nil(configured) or Keyword.get(opts, :allow_disable, false) == true,
+            do: {:ok, :disabled},
+            else: {:error, {:card_signature, :disable_refused}}
+
+        {:ok, v} when not is_nil(v) and v != false ->
+          {:ok, v}
+
+        _ ->
+          {:ok, configured}
+      end
+    end
+
     # Fail-closed admission gate on the discovery path: when a verification
     # key was requested, the card is returned only if EVERY `signatures`
     # entry verifies (CardSigning.verify/2 itself refuses a card with no
@@ -630,6 +691,7 @@ if Code.ensure_loaded?(Req) do
     # failure is wrapped as {:card_signature, detail} — the unverified card
     # is never surfaced. No key -> the card passes through unchanged.
     defp admit_card({:ok, card}, nil), do: {:ok, card}
+    defp admit_card({:ok, card}, :disabled), do: {:ok, card}
 
     defp admit_card({:ok, card}, {:jwk, jwk}) when is_map(jwk), do: admit_card({:ok, card}, jwk)
 
@@ -850,6 +912,7 @@ if Code.ensure_loaded?(Req) do
         body: Jason.encode!(body),
         headers: [{"accept", "text/event-stream"}],
         into: :self,
+        receive_timeout: client.idle_timeout,
         retry: false,
         redirect: false
       )
@@ -866,6 +929,7 @@ if Code.ensure_loaded?(Req) do
         json: params,
         headers: [{"accept", "text/event-stream"}],
         into: :self,
+        receive_timeout: client.idle_timeout,
         retry: false,
         redirect: false
       )
@@ -879,10 +943,10 @@ if Code.ensure_loaded?(Req) do
     defp finish_stream({:ok, %Req.Response{status: 200} = response}, client, flags) do
       cond do
         event_stream?(response) ->
-          {:ok, build_sse_stream(response)}
+          {:ok, build_sse_stream(response, stream_opts(client))}
 
         flags[:tolerate_untyped_200] && not json_content?(response) ->
-          {:ok, build_sse_stream(response)}
+          {:ok, build_sse_stream(response, stream_opts(client))}
 
         true ->
           stream_error(client, response, flags[:max] || max_response_bytes([]))
@@ -919,6 +983,7 @@ if Code.ensure_loaded?(Req) do
           case client.transport do
             :http_json -> decode_http_error(status, body)
             :jsonrpc -> decode_jsonrpc_result(%{response | body: body}, :task)
+            _other -> {:error, {:http_error, status, body}}
           end
       end
     end
@@ -1008,6 +1073,7 @@ if Code.ensure_loaded?(Req) do
         body: Jason.encode!(body),
         headers: [{"accept", "text/event-stream"}] ++ last_event_id_header(opts),
         into: :self,
+        receive_timeout: client.idle_timeout,
         retry: false,
         redirect: false
       )
@@ -1030,6 +1096,7 @@ if Code.ensure_loaded?(Req) do
         params: params,
         headers: [{"accept", "text/event-stream"}] ++ last_event_id_header(opts),
         into: :self,
+        receive_timeout: client.idle_timeout,
         retry: false,
         redirect: false
       )
@@ -1498,10 +1565,16 @@ if Code.ensure_loaded?(Req) do
     def get_extended_card(target, opts \\ []) do
       client = ensure_client(target)
 
-      case client.transport do
-        :http_json -> http_json_get_extended_card(client, opts)
-        :grpc -> GrpcClient.get_extended_card(client, opts)
-        :jsonrpc -> jsonrpc_get_extended_card(client, opts)
+      with {:ok, verify_key} <- resolve_verify_key(client, opts) do
+        result =
+          case client.transport do
+            :http_json -> http_json_get_extended_card(client, opts)
+            :grpc -> GrpcClient.get_extended_card(client, opts)
+            :jsonrpc -> jsonrpc_get_extended_card(client, opts)
+          end
+
+        # Same fail-closed admission as the primary card (discover/2).
+        admit_card(result, verify_key)
       end
     end
 
@@ -2344,17 +2417,76 @@ if Code.ensure_loaded?(Req) do
     # G5: the after-fun runs on normal completion, early halt (`Enum.take/2`,
     # `Stream.take_while/2`) and consumer exceptions alike, so the in-flight
     # async response is always cancelled and its connection released.
-    defp build_sse_stream(%Req.Response{body: async} = response) do
-      Stream.transform(
-        async,
-        fn -> AshA2A.Protocol.Client.SSE.new() end,
-        fn chunk, sse_state ->
-          {events, new_sse} = AshA2A.Protocol.Client.SSE.feed(sse_state, chunk)
-          {decode_sse_events(events), new_sse}
+    #
+    # Pull-based: the socket is read only when the consumer asks for the next
+    # element, so backpressure is inherent. `:stream_buffer` (positive integer)
+    # bounds how many decoded events are handed out per pull; the surplus of a
+    # large chunk waits in a queue and the socket is not read again until that
+    # queue drains (memory bound = one chunk + the SSE per-event cap).
+    # `:idle_timeout` is enforced as the request's receive_timeout: a gap that
+    # long with no chunk ends the stream with a final `{:error,
+    # :stream_idle_timeout}` element (keep-alive comments reset it).
+    defp build_sse_stream(%Req.Response{body: async} = response, opts \\ []) do
+      max_bytes = opts[:max_event_bytes]
+      buffer = opts[:stream_buffer]
+
+      Stream.resource(
+        fn ->
+          cont = fn cmd -> Enumerable.reduce(async, cmd, fn x, _ -> {:suspend, x} end) end
+          %{cont: cont, sse: AshA2A.Protocol.Client.SSE.new(max_bytes), queue: [], done?: false}
         end,
-        fn sse_state -> {[], sse_state} end,
-        fn _sse_state -> cancel_stream(response) end
+        fn
+          %{done?: true} = st ->
+            {:halt, st}
+
+          %{queue: [_ | _] = queue} = st ->
+            {out, rest} = take_buffered(queue, buffer)
+            {out, %{st | queue: rest}}
+
+          st ->
+            pull_sse(st, buffer)
+        end,
+        fn _st -> cancel_stream(response) end
       )
+    end
+
+    defp pull_sse(st, buffer) do
+      case st.cont.({:cont, nil}) do
+        {:suspended, chunk, next} when is_binary(chunk) ->
+          {events, sse} = AshA2A.Protocol.Client.SSE.feed(st.sse, chunk)
+          {out, rest} = take_buffered(decode_sse_events(events), buffer)
+          {out, %{st | cont: next, sse: sse, queue: rest}}
+
+        {:suspended, _other, next} ->
+          {[], %{st | cont: next}}
+
+        {_done_or_halted, _} ->
+          # End of stream: flush a final event lacking a trailing blank line.
+          {events, sse} = AshA2A.Protocol.Client.SSE.flush(st.sse)
+
+          case decode_sse_events(events) do
+            [] -> {:halt, st}
+            out -> {out, %{st | sse: sse, done?: true}}
+          end
+      end
+    rescue
+      # Req's async-body enumerable surfaces the raw Finch/Mint error on a
+      # receive timeout (not normalised to Req.TransportError).
+      e in [Req.TransportError, Finch.TransportError, Mint.TransportError] ->
+        if e.reason == :timeout,
+          do: {[{:error, :stream_idle_timeout}], %{st | done?: true}},
+          else: reraise(e, __STACKTRACE__)
+    end
+
+    defp take_buffered(events, n) when is_integer(n) and n > 0, do: Enum.split(events, n)
+    defp take_buffered(events, _), do: {events, []}
+
+    defp stream_opts(client) do
+      [
+        stream_buffer: client.stream_buffer,
+        max_event_bytes:
+          client.max_event_bytes || Application.get_env(:ash_a2a, :client_max_event_bytes)
+      ]
     end
 
     defp cancel_stream(response) do

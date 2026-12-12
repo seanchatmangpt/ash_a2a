@@ -9,7 +9,7 @@ defmodule AshA2A.Identity do
   Identity kinds are deliberately non-interchangeable: a task id is not an
   agent id, a command id is not an execution id, and none of them imply a
   principal. The tagged value is small enough to pass through A2A metadata,
-  Reactor context, Oban arguments, topology providers, and receipts without
+  Reactor context, delivery payloads, topology providers, and receipts without
   manufacturing a second identity system.
   """
 

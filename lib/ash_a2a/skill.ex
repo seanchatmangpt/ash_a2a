@@ -97,6 +97,9 @@ defmodule AshA2A.Skill do
           output_modes: [String.t()] | nil,
           security_requirements: [%{optional(String.t()) => [String.t()]}] | nil,
           streaming?: boolean(),
+          idempotent?: boolean(),
+          supports_input_required?: boolean() | :auto,
+          untrusted_content?: boolean() | nil,
           reply: :task | :message
         }
 
@@ -115,6 +118,9 @@ defmodule AshA2A.Skill do
     :input_modes,
     :output_modes,
     :security_requirements,
+    :untrusted_content?,
+    idempotent?: false,
+    supports_input_required?: :auto,
     streaming?: false,
     reply: :task,
     expose?: true,
