@@ -77,7 +77,7 @@
 <urn:sa2a:howto:discover> a sa2a:HowToMethod ;
   sa2a:path "docs/how-to/sign-agent-cards.md" .
 <urn:sa2a:gate:discover> a sa2a:VerificationGate ;
-  sa2a:path "test/ash_a2a/protocol/agent_card_honesty_test.exs" .
+  sa2a:path "test/courts/02_spark_skill_projection_court_test.exs" .
 <urn:sa2a:repair:discover> a sa2a:RepairRoute ;
   sa2a:path "docs/how-to/repair-agent-card-drift.md" ;
   sa2a:failureClass "agent_card_drift" .
@@ -97,7 +97,7 @@
 <urn:sa2a:howto:select> a sa2a:HowToMethod ;
   sa2a:path "docs/how-to/select-among-plan-packages.md" .
 <urn:sa2a:gate:select> a sa2a:VerificationGate ;
-  sa2a:path "test/ash_a2a/semantic_select_test.exs" .
+  sa2a:path "test/courts/13_semantic_court_test.exs" .
 <urn:sa2a:repair:select> a sa2a:RepairRoute ;
   sa2a:path "lib/ash_a2a/chicago/courts/plan_package.ex" ;
   sa2a:failureClass "select_implies_authority" .
@@ -117,7 +117,7 @@
 <urn:sa2a:howto:construct> a sa2a:HowToMethod ;
   sa2a:path "docs/how-to/construct-from-admitted-semantics.md" .
 <urn:sa2a:gate:construct> a sa2a:VerificationGate ;
-  sa2a:path "test/ash_a2a/semantic_construct_test.exs" .
+  sa2a:path "test/courts/13_semantic_court_test.exs" .
 <urn:sa2a:repair:construct> a sa2a:RepairRoute ;
   sa2a:path "lib/ash_a2a/chicago/courts/plan_package.ex" ;
   sa2a:failureClass "construct_implies_do" .

@@ -33,8 +33,9 @@ defmodule AshA2A.Courts.SemanticCourt13Test do
   (need a signed root manifest corpus), brce_grant_* (authority brokers),
   hook_* (HookReactor engine fixtures), graphlaw_host_* (wasm host fault
   injection), policy_* and receipt_binding_* (peer key material), shex_* /
-  shacl_* (ShEx/SHACL document corpora), construct_* / selection_* (plan
-  manufacturers).
+  shacl_* (ShEx/SHACL document corpora). The former construct_* / selection_*
+  skips are now real gates below (real PlanPackage/PlanProjection fixtures
+  over the public content_digest laws).
 
   The admission-hash vectors need the real GraphLaw wasm engine. If it is
   absent they FAIL loudly; they are never skipped.
@@ -43,11 +44,13 @@ defmodule AshA2A.Courts.SemanticCourt13Test do
   use ExUnit.Case, async: false
 
   alias AshA2A.Courts.Fixtures.C13
+  alias AshA2A.Semantic.{CanonicalTermDigest, Construction, Construct}
   alias AshA2A.Semantic.AdmissionHash
   alias AshA2A.Semantic.Allocator
   alias AshA2A.Semantic.Bounds
   alias AshA2A.Semantic.Iri
   alias AshA2A.Semantic.LlmBoundary
+  alias AshA2A.Semantic.{PlanPackage, PlanProjection, Selection, Select}
   alias AshA2A.Semantic.Unknown
 
   # -- Anti-vacuity: a shrunken table generates fewer tests, never zero silently --
@@ -515,6 +518,178 @@ defmodule AshA2A.Courts.SemanticCourt13Test do
 
       assert AdmissionHash.differing_components(base, other_graph) == [:graph]
       refute base.admission_hash == other_graph.admission_hash
+    end
+  end
+
+  # -- SELECT / CONSTRUCT verification gates (Diátaxis gate:select/gate:construct) --
+  # These legs retire the court's "construct_* / selection_* skipped" note: the
+  # digest laws are public (PlanPackage.content_digest/1, PlanProjection.content_digest/1,
+  # CanonicalTermDigest.digest/1), so real candidate fixtures are constructible.
+
+  defp court13_package(overrides \\ []) do
+    base = %PlanPackage{
+      semantic_goal: "deliver admitted cargo to the dock",
+      initial_state_identity: "urn:sa2a:state:init-c13",
+      planning_domain_identity: "urn:sa2a:domain:c13-logistics",
+      planner_identity: "urn:sa2a:planner:court13",
+      source_graph_digest: "sha256:#{String.duplicate("13", 32)}",
+      projection_digest: "sha256:#{String.duplicate("aa", 32)}",
+      plan_digest: "sha256:pending",
+      consequence_class: :observe,
+      max_fan_out: 2,
+      max_depth: 2,
+      max_parallelism: 1,
+      resource_envelope: %{max_invocations: 4}
+    }
+
+    base
+    |> struct(overrides)
+    |> then(fn p -> %{p | plan_digest: PlanPackage.content_digest(p)} end)
+  end
+
+  defp court13_projection do
+    base = %PlanProjection{
+      source_id: "urn:sa2a:graph:c13",
+      source_graph_digest: "sha256:#{String.duplicate("13", 32)}",
+      planning_ir_fingerprint: "sha256:#{String.duplicate("bb", 32)}",
+      goals: ["deliver admitted cargo to the dock"],
+      objects: [%{id: :dock, label: "dock", rdf_type: :Dock}],
+      predicates: [%{name: :at, args: [:cargo, :dock]}],
+      projection_digest: "sha256:pending"
+    }
+
+    %{base | projection_digest: PlanProjection.content_digest(base)}
+  end
+
+  describe "Select verification gate (gate:select)" do
+    test "SELECT chooses the lowest-cost candidate and records considered/rejected digests" do
+      cheap = court13_package(semantic_goal: "cheap plan")
+      dear = court13_package(semantic_goal: "dear plan")
+
+      assert {:ok,
+              %Selection{
+                chosen: ^cheap,
+                standing: :candidate,
+                authority: :none
+              } = selection} =
+               Select.select([dear, cheap], fn p -> if p.semantic_goal == "cheap plan", do: 1, else: 5 end,
+                 selector_identity: "urn:sa2a:selector:court13"
+               )
+
+      assert selection.chosen_digest == cheap.plan_digest
+      assert selection.selection_digest != "pending"
+      assert cheap.plan_digest in selection.considered_digests
+      assert dear.plan_digest in selection.considered_digests
+      assert selection.rejected_digests == [dear.plan_digest]
+    end
+
+    test "SELECT tie-breaks equal scores on plan_digest ascending (order-independent)" do
+      a = court13_package(semantic_goal: "plan-a")
+      b = court13_package(semantic_goal: "plan-b")
+
+      first =
+        if a.plan_digest < b.plan_digest, do: a, else: b
+
+      for candidates <- [[a, b], [b, a]] do
+        assert {:ok, %Selection{chosen: ^first}} =
+                 Select.select(candidates, fn _p -> 7 end)
+      end
+    end
+
+    test "RED WITNESS: SELECT refuses a tampered candidate as :selection_candidate_unverifiable" do
+      good = court13_package()
+      tampered = %{court13_package() | plan_digest: "sha256:tampered"}
+
+      assert {:error, %{code: :selection_candidate_unverifiable}} =
+               Select.select([good, tampered], fn _p -> 1 end)
+    end
+
+    test "RED WITNESS: SELECT refuses an empty candidate list (:selection_no_candidates)" do
+      assert {:error, %{code: :selection_no_candidates}} = Select.select([], fn _p -> 1 end)
+    end
+
+    test "RED WITNESS: SELECT refuses a non-numeric scorer as :selection_scorer_invalid" do
+      cheap = court13_package()
+      assert {:error, %{code: :selection_scorer_invalid}} =
+               Select.select([cheap], fn _p -> "cheap" end)
+    end
+  end
+
+  describe "Construct verification gate (gate:construct)" do
+    test "CONSTRUCT manufactures from an admitted projection and carries the three-digest identity" do
+      projection = court13_projection()
+      package = court13_package(projection_digest: projection.projection_digest)
+      artifact = "artifact-bytes-c13"
+
+      assert {:ok, %Construction{} = construction} =
+               Construct.construct(
+                 package,
+                 projection,
+                 fn _pkg -> {:ok, artifact} end,
+                 manufacturer_identity: "urn:sa2a:manufacturer:court13",
+                 manufacturer_version: "26.12.15"
+               )
+
+      assert construction.artifact == artifact
+      assert construction.artifact_digest == CanonicalTermDigest.digest(artifact)
+      assert construction.standing == :candidate
+      assert construction.authority == :none
+      assert construction.admitted_input_digests == [
+               projection.source_graph_digest,
+               projection.projection_digest,
+               package.plan_digest
+             ]
+
+      assert %{} = construction.construction_receipt
+    end
+
+    test "RED WITNESS: CONSTRUCT refuses a projection/package digest mismatch" do
+      projection = court13_projection()
+
+      mismatched =
+        court13_package(
+          projection_digest: "sha256:#{String.duplicate("cc", 32)}",
+          plan_digest: "sha256:stale"
+        )
+
+      assert {:error, %{code: :construct_projection_package_mismatch}} =
+               Construct.construct(
+                 mismatched,
+                 projection,
+                 fn _pkg -> {:ok, "x"} end,
+                 manufacturer_identity: "urn:sa2a:manufacturer:court13",
+                 manufacturer_version: "26.12.15"
+               )
+    end
+
+    test "RED WITNESS: CONSTRUCT refuses a manually edited projection (:construct_projection_unverifiable)" do
+      projection = court13_projection()
+      package = court13_package(projection_digest: projection.projection_digest)
+
+      edited = %{projection | goals: ["smuggled goal"]}
+
+      assert {:error, %{code: :construct_projection_unverifiable}} =
+               Construct.construct(
+                 package,
+                 edited,
+                 fn _pkg -> {:ok, "x"} end,
+                 manufacturer_identity: "urn:sa2a:manufacturer:court13",
+                 manufacturer_version: "26.12.15"
+               )
+    end
+
+    test "RED WITNESS: CONSTRUCT refuses a failing manufacturer (:construct_manufacturer_failed)" do
+      projection = court13_projection()
+      package = court13_package(projection_digest: projection.projection_digest)
+
+      assert {:error, %{code: :construct_manufacturer_failed}} =
+               Construct.construct(
+                 package,
+                 projection,
+                 fn _pkg -> {:error, :overheated} end,
+                 manufacturer_identity: "urn:sa2a:manufacturer:court13",
+                 manufacturer_version: "26.12.15"
+               )
     end
   end
 end
