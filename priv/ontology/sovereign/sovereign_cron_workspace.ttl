@@ -1,0 +1,355 @@
+@prefix rdf:         <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs:        <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:         <http://www.w3.org/2001/XMLSchema#> .
+@prefix p-plan:      <http://purl.org/net/p-plan#> .
+@prefix prov:        <http://www.w3.org/ns/prov#> .
+@prefix odrl:        <http://www.w3.org/ns/odrl/2/> .
+@prefix time:        <http://www.w3.org/2006/time#> .
+@prefix sh:          <http://www.w3.org/ns/shacl#> .
+@prefix skos:        <http://www.w3.org/2004/02/skos/core#> .
+@prefix qudt:        <http://qudt.org/schema/qudt/> .
+@prefix earl:        <http://www.w3.org/ns/earl#> .
+@prefix rr:          <http://www.w3.org/ns/r2rml#> .
+@prefix fibo-be-le:  <https://spec.edmcouncil.org/fibo/ontology/BE/LegalEntities/LegalPersons/> .
+@prefix fibo-be-oac: <https://spec.edmcouncil.org/fibo/ontology/BE/OwnershipAndControl/OwnershipParties/> .
+
+# ==============================================================================
+# 0. VOCABULARY PIN & SOVEREIGN COMPARTMENT ANCHOR (ZERO PRIVATE HTTP IRIs)
+# ==============================================================================
+
+<urn:uuid:11112222-3333-4444-8555-666677778888>
+    a fibo-be-le:LegalEntity , <urn:oid:2.999.hwc.SovereignWorkspaceCompartment> ;
+    skos:prefLabel "Sovereign Foundry HOOTL Workspace Compartment"@en ;
+    <urn:oid:2.999.sec.vocabPinNi> <ni:///sha-512;PINNED_PUBLIC_TBOX_BUNDLE_DIGEST> ;
+    <urn:oid:2.999.sec.profileOid> <urn:oid:2.999.prof.NIST_CNSA_2_0_PQC> ;
+    <urn:oid:2.999.hwc.singleWriterLock> true ;
+    <urn:oid:2.999.hwc.wipCeiling> "1"^^xsd:positiveInteger ;
+    <urn:oid:2.999.hwc.humanInLoopRequired> false ;
+    <urn:oid:2.999.hwc.humanOnLoopRequired> false .
+
+# ==============================================================================
+# 1. CRON.ttl AUTONOMIC CLOCK (OWL-Time + RFC 5545 + ULYSSES WEEKEND LOCK)
+# ==============================================================================
+
+<urn:uuid:c0000001-0000-4000-8000-000000000001>
+    a time:TemporalEntity , <urn:oid:2.999.cron.AutonomicSchedule> ;
+    skos:prefLabel "Monday 06:00 PST HOOTL Sovereign Work-Product Clock"@en ;
+    <urn:oid:2.999.cron.rfc5545RRule> "RRULE:FREQ=WEEKLY;BYDAY=MO;BYHOUR=06;BYMINUTE=00;BYSECOND=00"^^xsd:string ;
+    <urn:oid:2.999.cron.ianaTimezone> "America/Los_Angeles"^^xsd:string ;
+    <urn:oid:2.999.cron.triggersPlan> <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.cron.maxLeaseDuration> "PT5S"^^xsd:duration ;
+    odrl:hasPolicy <urn:uuid:u0000001-0000-4000-8000-000000000001> .
+
+# Ulysses-Pact Constitutional Policy Lock (ODRL 2.2 + TEE + Purpose Trust Co-Sig)
+<urn:uuid:u0000001-0000-4000-8000-000000000001>
+    a odrl:Policy , <urn:oid:2.999.hwc.UlyssesPact> ;
+    <urn:oid:2.999.hwc.cooldownSec> "259200"^^xsd:positiveInteger ; # 72-hour mandatory cool-down
+    <urn:oid:2.999.hwc.purposeTrustAuthority> <did:key:zPurposeTrustCoSigner> ;
+    <urn:oid:2.999.hwc.teeEnclaveDid> <did:key:zHardwareLockoutEnclave> ;
+    odrl:prohibition [
+        a odrl:Prohibition ;
+        odrl:action <urn:oid:2.999.hwc.act.ScheduleHumanWork> ;
+        odrl:target <urn:uuid:11112222-3333-4444-8555-666677778888> ;
+        <urn:oid:2.999.cron.excludedRRule> "RRULE:FREQ=WEEKLY;BYDAY=SA,SU"^^xsd:string ;
+        skos:note "HWC-E012: Hard weekend off-computer lock."@en
+    ] ;
+    odrl:prohibition [
+        a odrl:Prohibition ;
+        odrl:action <urn:oid:2.999.hwc.act.PromoteUntrustedTelemetry> ;
+        odrl:target <urn:oid:2.999.3.1> ; # G_perimeter
+        skos:note "HWC-E006: Perimeter sensors are read-only and never write directly to O*."@en
+    ] .
+
+# Fail-Closed Blast-Radius Circuit Breaker (Exact Integer Ceilings)
+<urn:uuid:b0000001-0000-4000-8000-000000000001>
+    a <urn:oid:2.999.hwc.CircuitBreaker> ;
+    <urn:oid:2.999.hwc.breakerState> <urn:oid:2.999.hwc.state.CLOSED> ;
+    <urn:oid:2.999.hwc.windowCeilingMinorUnits> "0"^^xsd:nonNegativeInteger ;     # Non-custodial: zero funds moved
+    <urn:oid:2.999.hwc.maxOutboundMessages> "12"^^xsd:positiveInteger ;
+    <urn:oid:2.999.hwc.maxClientConcBps> "4000"^^xsd:positiveInteger ;            # 40.00% max single-client share
+    <urn:oid:2.999.hwc.maxExecutiveEtaBps> "6500"^^xsd:positiveInteger ;          # 65.00% max eta_exec ceiling
+    <urn:oid:2.999.hwc.maxConsecutiveRefusals> "3"^^xsd:positiveInteger .
+
+# ==============================================================================
+# 2. MASTER P-PLAN / POWL 2.0 WORKFLOW (ZERO-HITL COMPLETED WORK PRODUCT)
+# ==============================================================================
+
+<urn:uuid:p0000001-0000-4000-8000-000000000001>
+    a p-plan:Plan , <urn:oid:2.999.powl2.PartialOrderPlan> ;
+    skos:prefLabel "HOOTL Weekly Sovereign Executive & Audit Pack Plan"@en ;
+    <urn:oid:2.999.powl2.soundnessVerified> true ;
+    <urn:oid:2.999.powl2.acyclicStrictOrder> true ;
+    <urn:oid:2.999.powl2.fondRollbackTotal> true ;
+    <urn:oid:2.999.hwc.governedByBreaker> <urn:uuid:b0000001-0000-4000-8000-000000000001> .
+
+# --- TYPED P-PLAN VARIABLES (DATA FLOW ACROSS WAVES) ---
+
+<urn:uuid:v01-raw-perimeter>     a p-plan:Variable ; skos:broader <urn:oid:2.999.bcr.UntrustedAmbientTelemetry> .
+<urn:uuid:v02-raw-shadow>        a p-plan:Variable ; skos:broader <urn:oid:2.999.bcr.UntrustedAmbientTelemetry> .
+<urn:uuid:v03-candidate-delta>   a p-plan:Variable ; skos:broader <urn:oid:2.999.obs.CandidateObservation> .
+<urn:uuid:v04-a2a-pccfv2-proofs> a p-plan:Variable ; skos:broader <urn:oid:2.999.a2a.PccfV2Bundle768B> .
+<urn:uuid:v05-admitted-delta>    a p-plan:Variable ; skos:broader <urn:oid:2.999.hwc.AdmittedSovereignDelta> .
+<urn:uuid:v06-sealed-workpack>   a p-plan:Variable ; skos:broader <urn:oid:2.999.hwc.SealedWorkProductPack> .
+<urn:uuid:v07-ocel-pqc-receipt>  a p-plan:Variable ; skos:broader <urn:oid:2.999.ocel2.PqcReceipt> .
+
+# ==============================================================================
+# WAVE 1: CONCURRENT READ-ONLY MCP PERIMETER SENSORS (POWL 2.0 PARTIAL ORDER)
+# All 7 sensors execute in parallel with ZERO write authority into G_perimeter/G_shadow
+# ==============================================================================
+
+<urn:uuid:s101-mcp-messaging-read>
+    a p-plan:Step , <urn:oid:2.999.mcp.ReadOnlySensorStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.mcp.capabilityOid> <urn:oid:2.999.mcp.cap.ElectronicMessagingRead> ;
+    <urn:oid:2.999.hwc.targetNamedGraph> <urn:oid:2.999.3.1> ; # G_perimeter
+    <urn:oid:2.999.mcp.writeScopeGranted> false ;
+    p-plan:hasOutputVar <urn:uuid:v01-raw-perimeter> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+<urn:uuid:s102-mcp-storage-read>
+    a p-plan:Step , <urn:oid:2.999.mcp.ReadOnlySensorStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.mcp.capabilityOid> <urn:oid:2.999.mcp.cap.CloudStorageRead> ;
+    <urn:oid:2.999.hwc.targetNamedGraph> <urn:oid:2.999.3.1> ;
+    <urn:oid:2.999.mcp.writeScopeGranted> false ;
+    p-plan:hasOutputVar <urn:uuid:v01-raw-perimeter> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+<urn:uuid:s103-mcp-directory-read>
+    a p-plan:Step , <urn:oid:2.999.mcp.ReadOnlySensorStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.mcp.capabilityOid> <urn:oid:2.999.mcp.cap.StakeholderDirectoryRead> ;
+    <urn:oid:2.999.hwc.targetNamedGraph> <urn:oid:2.999.3.1> ;
+    <urn:oid:2.999.mcp.writeScopeGranted> false ;
+    p-plan:hasOutputVar <urn:uuid:v01-raw-perimeter> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+<urn:uuid:s104-mcp-calendar-read>
+    a p-plan:Step , <urn:oid:2.999.mcp.ReadOnlySensorStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.mcp.capabilityOid> <urn:oid:2.999.mcp.cap.TemporalScheduleRead> ;
+    <urn:oid:2.999.hwc.targetNamedGraph> <urn:oid:2.999.3.1> ;
+    <urn:oid:2.999.mcp.writeScopeGranted> false ;
+    p-plan:hasOutputVar <urn:uuid:v01-raw-perimeter> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+<urn:uuid:s105-mcp-web-regulatory-read>
+    a p-plan:Step , <urn:oid:2.999.mcp.ReadOnlySensorStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.mcp.capabilityOid> <urn:oid:2.999.mcp.cap.PublicWebAndRegulatoryRead> ;
+    <urn:oid:2.999.hwc.targetNamedGraph> <urn:oid:2.999.2.1> ; # G_shadow
+    <urn:oid:2.999.mcp.writeScopeGranted> false ;
+    p-plan:hasOutputVar <urn:uuid:v02-raw-shadow> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+<urn:uuid:s106-mcp-geospatial-read>
+    a p-plan:Step , <urn:oid:2.999.mcp.ReadOnlySensorStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.mcp.capabilityOid> <urn:oid:2.999.mcp.cap.GeospatialTransitRead> ;
+    <urn:oid:2.999.hwc.targetNamedGraph> <urn:oid:2.999.3.1> ;
+    <urn:oid:2.999.mcp.writeScopeGranted> false ;
+    p-plan:hasOutputVar <urn:uuid:v01-raw-perimeter> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+<urn:uuid:s107-mcp-visual-media-read>
+    a p-plan:Step , <urn:oid:2.999.mcp.ReadOnlySensorStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.mcp.capabilityOid> <urn:oid:2.999.mcp.cap.VisualAndMediaReferenceRead> ;
+    <urn:oid:2.999.hwc.targetNamedGraph> <urn:oid:2.999.3.1> ;
+    <urn:oid:2.999.mcp.writeScopeGranted> false ;
+    p-plan:hasOutputVar <urn:uuid:v01-raw-perimeter> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+# ==============================================================================
+# WAVE 2: QUARANTINED TRANSDUCTION + HORIZONTAL A2A DELEGATION (CONCURRENT)
+# Stochastic parsing stays in quarantine; A2A peers exchange 768B PccfV2 proofs
+# ==============================================================================
+
+<urn:uuid:s201-quarantined-transducer>
+    a p-plan:Step , <urn:oid:2.999.obs.QuarantinedTransductionStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy
+        <urn:uuid:s101-mcp-messaging-read> ,
+        <urn:uuid:s102-mcp-storage-read> ,
+        <urn:uuid:s103-mcp-directory-read> ,
+        <urn:uuid:s104-mcp-calendar-read> ,
+        <urn:uuid:s105-mcp-web-regulatory-read> ,
+        <urn:uuid:s106-mcp-geospatial-read> ,
+        <urn:uuid:s107-mcp-visual-media-read> ;
+    p-plan:hasInputVar <urn:uuid:v01-raw-perimeter> , <urn:uuid:v02-raw-shadow> ;
+    p-plan:hasOutputVar <urn:uuid:v03-candidate-delta> ;
+    <urn:oid:2.999.hwc.targetNamedGraph> <urn:oid:2.999.3.2> ; # G_quarantine_transducer
+    <urn:oid:2.999.obs.requiresRawArtifactSha512> true ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+# Horizontal A2A Peer 1: CPA / Verifier Compartment (Zero Vault Disclosure)
+<urn:uuid:s202-a2a-verifier-peer>
+    a p-plan:Step , <urn:oid:2.999.a2a.HorizontalDelegationStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy <urn:uuid:s102-mcp-storage-read> ;
+    <urn:oid:2.999.a2a.peerDid> <did:key:zExternalVerifierPeer> ;
+    <urn:oid:2.999.a2a.envelopeByteLength> "768"^^xsd:positiveInteger ; # PccfV2 fixed proof
+    <urn:oid:2.999.a2a.zeroVaultDisclosure> true ;
+    <urn:oid:2.999.a2a.leaseCap> "PT5S"^^xsd:duration ;
+    <urn:oid:2.999.a2a.refusalCodeOnLeak> <urn:oid:2.999.9.E549> ;
+    p-plan:hasOutputVar <urn:uuid:v04-a2a-pccfv2-proofs> ;
+    <urn:oid:2.999.fond.onTimeout> <urn:uuid:s900-fond-compensate-halt> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+# Horizontal A2A Peer 2: Shadow EHT Executive Capacity Estimator Compartment
+<urn:uuid:s203-a2a-eht-capacity-peer>
+    a p-plan:Step , <urn:oid:2.999.a2a.HorizontalDelegationStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy <urn:uuid:s103-mcp-directory-read> , <urn:uuid:s105-mcp-web-regulatory-read> ;
+    <urn:oid:2.999.a2a.peerDid> <did:key:zShadowCapacityAssayPeer> ;
+    <urn:oid:2.999.a2a.envelopeByteLength> "768"^^xsd:positiveInteger ;
+    <urn:oid:2.999.a2a.zeroVaultDisclosure> true ;
+    <urn:oid:2.999.a2a.leaseCap> "PT5S"^^xsd:duration ;
+    <urn:oid:2.999.a2a.outputsHorizonBoundsOnly> true ; # RFC-BCR-0001-A2 BCR-E022..E025
+    p-plan:hasOutputVar <urn:uuid:v04-a2a-pccfv2-proofs> ;
+    <urn:oid:2.999.fond.onTimeout> <urn:uuid:s900-fond-compensate-halt> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+# ==============================================================================
+# WAVE 3: ENDOGENOUS RING 0 IFR COURT + ULYSSES PACT + CIRCUIT-BREAKER GATE
+# Single-writer closed-world admission into O*_W; zero floats, zero uncertified claims
+# ==============================================================================
+
+<urn:uuid:s301-ring0-ifr-admission-court>
+    a p-plan:Step , <urn:oid:2.999.hwc.EndogenousAdmissionStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy
+        <urn:uuid:s201-quarantined-transducer> ,
+        <urn:uuid:s202-a2a-verifier-peer> ,
+        <urn:uuid:s203-a2a-eht-capacity-peer> ;
+    p-plan:hasInputVar <urn:uuid:v03-candidate-delta> , <urn:uuid:v04-a2a-pccfv2-proofs> ;
+    p-plan:hasOutputVar <urn:uuid:v05-admitted-delta> ;
+    <urn:oid:2.999.hwc.enforcesUlyssesPact> <urn:uuid:u0000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.hwc.governedByBreaker> <urn:uuid:b0000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.hwc.requiresEarlPassed> true ;
+    <urn:oid:2.999.hwc.requiresStanagDominance> true ;
+    <urn:oid:2.999.hwc.requiresIntegerConservation> true ;
+    <urn:oid:2.999.fond.onBreakerTrip> <urn:uuid:s901-fond-latch-breaker-trip> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+# ==============================================================================
+# WAVE 4: CONCURRENT SEALED WORK-PRODUCT PROJECTION (PURE mu(O*_W) -> MCP SINKS)
+# All 5 projection sinks execute in parallel strictly from admitted O*_W
+# ==============================================================================
+
+<urn:uuid:s401-project-document-brief>
+    a p-plan:Step , <urn:oid:2.999.mcp.LossyEdgeSinkStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy <urn:uuid:s301-ring0-ifr-admission-court> ;
+    p-plan:hasInputVar <urn:uuid:v05-admitted-delta> ;
+    p-plan:hasOutputVar <urn:uuid:v06-sealed-workpack> ;
+    <urn:oid:2.999.mcp.capabilityOid> <urn:oid:2.999.mcp.cap.DocumentProjectionSink> ;
+    <urn:oid:2.999.hwc.planeOid> <urn:oid:2.999.hwc.plane.DocumentKnowledge> ;
+    <urn:oid:2.999.hwc.readOnlyProjection> true ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+<urn:uuid:s402-project-integer-ledger>
+    a p-plan:Step , <urn:oid:2.999.mcp.LossyEdgeSinkStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy <urn:uuid:s301-ring0-ifr-admission-court> ;
+    p-plan:hasInputVar <urn:uuid:v05-admitted-delta> ;
+    p-plan:hasOutputVar <urn:uuid:v06-sealed-workpack> ;
+    <urn:oid:2.999.mcp.capabilityOid> <urn:oid:2.999.mcp.cap.IntegerLedgerProjectionSink> ;
+    <urn:oid:2.999.hwc.planeOid> <urn:oid:2.999.hwc.plane.IntegerLedger> ;
+    <urn:oid:2.999.hwc.zeroFloatsEnforced> true ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+<urn:uuid:s403-project-visual-diagrams>
+    a p-plan:Step , <urn:oid:2.999.mcp.LossyEdgeSinkStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy <urn:uuid:s301-ring0-ifr-admission-court> ;
+    p-plan:hasInputVar <urn:uuid:v05-admitted-delta> ;
+    p-plan:hasOutputVar <urn:uuid:v06-sealed-workpack> ;
+    <urn:oid:2.999.mcp.capabilityOid> <urn:oid:2.999.mcp.cap.VisualDiagramSynthesisSink> ;
+    <urn:oid:2.999.hwc.planeOid> <urn:oid:2.999.hwc.plane.DocumentKnowledge> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+<urn:uuid:s404-project-temporal-airlock>
+    a p-plan:Step , <urn:oid:2.999.mcp.LossyEdgeSinkStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy <urn:uuid:s301-ring0-ifr-admission-court> ;
+    p-plan:hasInputVar <urn:uuid:v05-admitted-delta> ;
+    p-plan:hasOutputVar <urn:uuid:v06-sealed-workpack> ;
+    <urn:oid:2.999.mcp.capabilityOid> <urn:oid:2.999.mcp.cap.TemporalAllocationSink> ;
+    <urn:oid:2.999.hwc.planeOid> <urn:oid:2.999.hwc.plane.TemporalAllocation> ;
+    <urn:oid:2.999.hwc.enforcesUlyssesPact> <urn:uuid:u0000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+<urn:uuid:s405-project-shacl-ui-surface>
+    a p-plan:Step , <urn:oid:2.999.mcp.LossyEdgeSinkStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy <urn:uuid:s301-ring0-ifr-admission-court> ;
+    p-plan:hasInputVar <urn:uuid:v05-admitted-delta> ;
+    p-plan:hasOutputVar <urn:uuid:v06-sealed-workpack> ;
+    <urn:oid:2.999.mcp.capabilityOid> <urn:oid:2.999.mcp.cap.InteractiveUiProjectionSink> ;
+    <urn:oid:2.999.ui.t6LayoutCourtRequired> true ;
+    <urn:oid:2.999.vtas.humanEscalationVerbs> "0"^^xsd:nonNegativeInteger ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+# ==============================================================================
+# WAVE 5: PORTABLE AUDIT ARCHIVE + SEALED MESSAGING DIGEST + ATOMIC PQC RECEIPT
+# ==============================================================================
+
+<urn:uuid:s501-compile-portable-audit-pack>
+    a p-plan:Step , <urn:oid:2.999.mcp.LossyEdgeSinkStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy
+        <urn:uuid:s401-project-document-brief> ,
+        <urn:uuid:s402-project-integer-ledger> ,
+        <urn:uuid:s403-project-visual-diagrams> ,
+        <urn:uuid:s404-project-temporal-airlock> ,
+        <urn:uuid:s405-project-shacl-ui-surface> ;
+    p-plan:hasInputVar <urn:uuid:v06-sealed-workpack> ;
+    p-plan:hasOutputVar <urn:uuid:v06-sealed-workpack> ;
+    <urn:oid:2.999.mcp.capabilityOid> <urn:oid:2.999.mcp.cap.PortableArchiveExportSink> ;
+    <urn:oid:2.999.hwc.offlineReplayTargetSec> "5"^^xsd:positiveInteger ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+<urn:uuid:s502-dispatch-batched-exception-digest>
+    a p-plan:Step , <urn:oid:2.999.mcp.LossyEdgeSinkStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy <urn:uuid:s501-compile-portable-audit-pack> ;
+    p-plan:hasInputVar <urn:uuid:v06-sealed-workpack> ;
+    <urn:oid:2.999.mcp.capabilityOid> <urn:oid:2.999.mcp.cap.ElectronicMessagingSink> ;
+    <urn:oid:2.999.hwc.planeOid> <urn:oid:2.999.hwc.plane.ElectronicMessaging> ;
+    <urn:oid:2.999.hwc.governedByBreaker> <urn:uuid:b0000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.hwc.archiveImmutableVaultSink> <urn:oid:2.999.mcp.cap.CloudStorageArchiveSink> ;
+    <urn:oid:2.999.fond.onBreakerTrip> <urn:uuid:s901-fond-latch-breaker-trip> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:s900-fond-compensate-halt> .
+
+# Terminal Sink: Chatman Equation Atomic Commit & CNSA 2.0 OCEL 2.0 Receipt
+<urn:uuid:s503-seal-ocel2-pqc-receipt>
+    a p-plan:Step , <urn:oid:2.999.powl2.UniqueTerminalSink> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy <urn:uuid:s502-dispatch-batched-exception-digest> ;
+    p-plan:hasInputVar <urn:uuid:v05-admitted-delta> , <urn:uuid:v06-sealed-workpack> ;
+    p-plan:hasOutputVar <urn:uuid:v07-ocel-pqc-receipt> ;
+    <urn:oid:2.999.sec.digestAlg> <urn:oid:2.999.alg.SHA_512> ;     # FIPS 180-4 (zero SHA-384)
+    <urn:oid:2.999.sec.signatureAlg> <urn:oid:2.999.alg.ML_DSA_87> ; # FIPS 204
+    <urn:oid:2.999.sec.domainSeparator> "RFC-HWC-0001|RECEIPT|v1|"^^xsd:string ;
+    <urn:oid:2.999.hwc.advancesMonotonicLeaseBy> "1"^^xsd:positiveInteger .
+
+# ==============================================================================
+# FOND TOTAL CONTINGENCY & ROLLBACK HANDLERS (ZERO PARTIAL STATE ON FAILURE)
+# ==============================================================================
+
+<urn:uuid:s900-fond-compensate-halt>
+    a p-plan:Step , <urn:oid:2.999.fond.RollbackHandler> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.hwc.advancesMonotonicLeaseBy> "0"^^xsd:nonNegativeInteger ;
+    <urn:oid:2.999.hwc.zeroSovereignMutation> true ;
+    <urn:oid:2.999.hwc.emitsSignedRefusalReceipt> true .
+
+<urn:uuid:s901-fond-latch-breaker-trip>
+    a p-plan:Step , <urn:oid:2.999.fond.BreakerTripHandler> ;
+    p-plan:isStepOfPlan <urn:uuid:p0000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.hwc.setsBreakerState> <urn:oid:2.999.hwc.state.OPEN_TRIPPED> ;
+    <urn:oid:2.999.hwc.advancesMonotonicLeaseBy> "0"^^xsd:nonNegativeInteger ;
+    <urn:oid:2.999.sec.domainSeparator> "RFC-HWC-0001|BREAKER-TRIP|v1|"^^xsd:string ;
+    <urn:oid:2.999.hwc.requiresPurposeTrustReset> true .
+# landed 2026-12-15 v27.1.0 corpus wave; authored ontology source (not on-disk config authority); implementation UNVERIFIED (C0-C3 backlog)

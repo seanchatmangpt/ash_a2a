@@ -1,0 +1,418 @@
+# RFC-HOR-0001 — Credentialed Human-Oracle A2A Agent Cards (CPA + Attorney profiles)
+# plus asynchronous P-PLAN invocation, k-of-n quorum reconciliation, and FOND
+# timeout/quorum handshake through O* (R |- A = mu(O*)).
+# Closed-world RDF/Turtle 1.1; all TBox terms resolve to pinned public standards
+# (zero private HTTP namespaces, zero DCAT, zero IEEE 754 floats, zero vendor names).
+# Commercial terms enforce C_custody == 0, flat exact-integer minor-unit fees, and
+# ODRL 2.2 prohibitions against fee-splitting (ABA Model Rule 5.4 / AICPA independence)
+# and vault disclosure (0xE549).
+#
+# Pinned opaque OID registry (urn:oid:2.999.hor.*):
+#   urn:oid:2.999.hor.card.*  A2A Agent Cards: HumanOracleAgentCard, LicensureCredential,
+#                             ProfessionalLiabilityPolicy, skill.ContemporaneousAuditAttestation,
+#                             skill.StatutoryLegalOpinionAttestation
+#   urn:oid:2.999.hor.task.*  Async Handshake: PreCallLlmFirewallStep, MinimalDossierProjectionStep,
+#                             AsyncOracleDispatchStep, QuorumReconciliationStep,
+#                             taskState.INPUT_REQUIRED, verdict.ATTEST_APPROVED,
+#                             verdict.ATTEST_REJECTED, verdict.COUNTER_BOUND
+#   urn:oid:2.999.hor.fond.*  FOND Contingencies: TimeoutFailClosedHandler, QuorumSplitHandler,
+#                             CredentialOrEthicsRefusalHandler
+#   urn:oid:2.999.hor.rule.*  Ethics & Non-Custody: act.SplitProfessionalFees,
+#                             act.HoldClientFundsInCustody, act.DirectIndependentJudgment,
+#                             act.DisclosePrivateVault
+#   urn:oid:2.999.9.*         Refusal Codes: HOR001 (pre-call LLM reject), HOR002 (invalid/expired
+#                             license), HOR003 (Rule 5.4 / custody breach), HOR004 (quorum
+#                             split/unmet), HOR005 (lease timeout fail-closed), E549 (vault leak)
+
+@prefix rdf:         <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs:        <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix owl:         <http://www.w3.org/2002/07/owl#> .
+@prefix xsd:         <http://www.w3.org/2001/XMLSchema#> .
+@prefix fibo-be-le:  <https://spec.edmcouncil.org/fibo/ontology/BE/LegalEntities/LegalPersons/> .
+@prefix fibo-be-oac: <https://spec.edmcouncil.org/fibo/ontology/BE/OwnershipAndControl/OwnershipParties/> .
+@prefix gleif-L1:    <https://www.gleif.org/ontology/L1/> .
+@prefix gr:          <http://purl.org/goodrelations/v1#> .
+@prefix spdx:        <http://spdx.org/rdf/terms#> .
+@prefix odrl:        <http://www.w3.org/ns/odrl/2/> .
+@prefix p-plan:      <http://purl.org/net/p-plan#> .
+@prefix prov:        <http://www.w3.org/ns/prov#> .
+@prefix time:        <http://www.w3.org/2006/time#> .
+@prefix skos:        <http://www.w3.org/2004/02/skos/core#> .
+@prefix qudt:        <http://qudt.org/schema/qudt/> .
+@prefix sh:          <http://www.w3.org/ns/shacl#> .
+@prefix earl:        <http://www.w3.org/ns/earl#> .
+
+# ==============================================================================
+# 0. SOVEREIGN COMPARTMENT ANCHOR & NON-CUSTODIAL ETHICS POLICY BASELINE
+# ==============================================================================
+
+<urn:uuid:11112222-3333-4444-8555-666677778888>
+    a fibo-be-le:LegalEntity , <urn:oid:2.999.hor.SovereignCompartment> ;
+    skos:prefLabel "Sovereign O* Human-Oracle Mediation Compartment"@en ;
+    <urn:oid:2.999.sec.vocabPinNi> <ni:///sha-512;PINNED_PUBLIC_TBOX_BUNDLE_DIGEST> ;
+    <urn:oid:2.999.sec.profileOid> <urn:oid:2.999.prof.NIST_CNSA_2_0_PQC> ;
+    <urn:oid:2.999.hor.custodyBalanceMinorUnits> "0"^^xsd:nonNegativeInteger ;
+    <urn:oid:2.999.hor.zeroVaultDisclosure> true .
+
+# Shared ODRL 2.2 Non-Custodial & Professional-Ethics Firewall (ABA Rule 5.4 / AICPA)
+<urn:uuid:e0000001-0000-4000-8000-000000000001>
+    a odrl:Policy , <urn:oid:2.999.hor.EthicsAndNonCustodyPolicy> ;
+    spdx:licenseDeclared <urn:oid:2.999.lic.P28SIL_V3> ;
+    odrl:prohibition [
+        a odrl:Prohibition ;
+        odrl:action <urn:oid:2.999.hor.rule.act.SplitProfessionalFees> ;
+        odrl:target <urn:uuid:11112222-3333-4444-8555-666677778888> ;
+        skos:note "HOR-E003: Prohibits percentage cuts or non-lawyer/non-CPA fee splitting."@en
+    ] ;
+    odrl:prohibition [
+        a odrl:Prohibition ;
+        odrl:action <urn:oid:2.999.hor.rule.act.HoldClientFundsInCustody> ;
+        odrl:target <urn:uuid:11112222-3333-4444-8555-666677778888> ;
+        skos:note "HOR-E003: Enforces C_custody == 0; retainers settle directly between principal and firm."@en
+    ] ;
+    odrl:prohibition [
+        a odrl:Prohibition ;
+        odrl:action <urn:oid:2.999.hor.rule.act.DirectIndependentJudgment> ;
+        odrl:target <urn:uuid:11112222-3333-4444-8555-666677778888> ;
+        skos:note "HOR-E003: Software mediates O* facts only; never directs legal or audit judgment."@en
+    ] ;
+    odrl:prohibition [
+        a odrl:Prohibition ;
+        odrl:action <urn:oid:2.999.hor.rule.act.DisclosePrivateVault> ;
+        odrl:target <urn:uuid:11112222-3333-4444-8555-666677778888> ;
+        skos:note "0xE549: Only minimal mu(O*) proof dossier crosses the A2A boundary."@en
+    ] .
+
+# ==============================================================================
+# 1. CREDENTIALED HUMAN-ORACLE A2A AGENT CARD: LICENSED CPA PROFILE
+# ==============================================================================
+
+<urn:uuid:a1000001-0000-4000-8000-000000000001>
+    a prov:Agent , <urn:oid:2.999.hor.card.HumanOracleAgentCard> ;
+    skos:prefLabel "Independent Licensed CPA Attestation Oracle"@en ;
+    <urn:oid:2.999.a2a.agentDid> <did:key:zCpaOracleHardwareKey01> ;
+    <urn:oid:2.999.hor.practiceEntity> <urn:uuid:f1000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.hor.oracleRole> <urn:oid:2.999.hor.role.LicensedCPA> ;
+    <urn:oid:2.999.hor.hasLicensureCredential> <urn:uuid:c1000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.a2a.declaresSkill> <urn:oid:2.999.hor.card.skill.ContemporaneousAuditAttestation> ;
+    <urn:oid:2.999.a2a.supportsAsyncInputRequired> true ;
+    <urn:oid:2.999.a2a.envelopeByteLength> "768"^^xsd:positiveInteger ;
+    <urn:oid:2.999.a2a.zeroVaultDisclosure> true ;
+    <urn:oid:2.999.sec.maxClearanceRank> "2"^^xsd:nonNegativeInteger ; # STANAG Compartment Verifier
+    <urn:oid:2.999.hor.slaResponseCeilingSec> "86400"^^xsd:positiveInteger ; # 24h async SLA
+    odrl:hasPolicy <urn:uuid:e0000001-0000-4000-8000-000000000001> ;
+    gr:hasPriceSpecification [
+        a gr:UnitPriceSpecification ;
+        qudt:numericValue "150000"^^xsd:positiveInteger ; # $1,500.00 flat direct firm fee in integer cents
+        <urn:oid:2.999.fin.currencyIso4217> "USD"^^xsd:string ;
+        <urn:oid:2.999.fin.feeStructure> <urn:oid:2.999.fin.FlatDirectRetainer> ;
+        <urn:oid:2.999.hor.platformFeeSplitBps> "0"^^xsd:nonNegativeInteger
+    ] ;
+    <urn:oid:2.999.sec.digestAlg> <urn:oid:2.999.alg.SHA_512> ;
+    <urn:oid:2.999.sec.signatureAlg> <urn:oid:2.999.alg.ML_DSA_87> ;
+    <urn:oid:2.999.sec.cardSignatureNi> <ni:///sha-512;CPA_AGENT_CARD_MLDSA87_ATTESTATION> .
+
+<urn:uuid:f1000001-0000-4000-8000-000000000001>
+    a fibo-be-le:LegalEntity ;
+    gleif-L1:hasLegalEntityIdentifier "549300CPAORACLEFIRM01"^^xsd:string ;
+    <urn:oid:2.999.hor.nonLawyerCpaMajorityOwned> true .
+
+<urn:uuid:c1000001-0000-4000-8000-000000000001>
+    a prov:Entity , <urn:oid:2.999.hor.card.LicensureCredential> ;
+    <urn:oid:2.999.hor.licensingJurisdictionOid> <urn:oid:2.999.jur.US_CA_BOA> ;
+    <urn:oid:2.999.hor.credentialStatus> <urn:oid:2.999.hor.status.ACTIVE_GOOD_STANDING> ;
+    <urn:oid:2.999.hor.registryVerificationNi> <ni:///sha-512;CPA_BOARD_STANDING_PROOF_SHA512> ;
+    time:hasTime [
+        a time:Interval ;
+        <urn:oid:2.999.cron.spanStartUtcSec> "1767225600"^^xsd:positiveInteger ; # 2026-01-01T00:00:00Z
+        <urn:oid:2.999.cron.spanEndUtcSec>   "1830297600"^^xsd:positiveInteger   # 2028-01-01T00:00:00Z
+    ] ;
+    <urn:oid:2.999.hor.hasLiabilityCoverage> [
+        a <urn:oid:2.999.hor.card.ProfessionalLiabilityPolicy> ;
+        qudt:numericValue "500000000"^^xsd:positiveInteger ; # $5,000,000.00 E&O in integer cents
+        <urn:oid:2.999.fin.currencyIso4217> "USD"^^xsd:string ;
+        <urn:oid:2.999.hor.policyProofNi> <ni:///sha-512;CPA_EO_POLICY_DIGEST>
+    ] .
+
+# ==============================================================================
+# 2. CREDENTIALED HUMAN-ORACLE A2A AGENT CARD: LICENSED ATTORNEY PROFILE
+# ==============================================================================
+
+<urn:uuid:a2000001-0000-4000-8000-000000000001>
+    a prov:Agent , <urn:oid:2.999.hor.card.HumanOracleAgentCard> ;
+    skos:prefLabel "Independent Licensed Attorney Statutory Opinion Oracle"@en ;
+    <urn:oid:2.999.a2a.agentDid> <did:key:zAttorneyOracleHardwareKey02> ;
+    <urn:oid:2.999.hor.practiceEntity> <urn:uuid:f2000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.hor.oracleRole> <urn:oid:2.999.hor.role.LicensedAttorney> ;
+    <urn:oid:2.999.hor.hasLicensureCredential> <urn:uuid:c2000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.a2a.declaresSkill> <urn:oid:2.999.hor.card.skill.StatutoryLegalOpinionAttestation> ;
+    <urn:oid:2.999.a2a.supportsAsyncInputRequired> true ;
+    <urn:oid:2.999.a2a.envelopeByteLength> "768"^^xsd:positiveInteger ;
+    <urn:oid:2.999.a2a.zeroVaultDisclosure> true ;
+    <urn:oid:2.999.sec.maxClearanceRank> "2"^^xsd:nonNegativeInteger ;
+    <urn:oid:2.999.hor.slaResponseCeilingSec> "86400"^^xsd:positiveInteger ;
+    odrl:hasPolicy <urn:uuid:e0000001-0000-4000-8000-000000000001> ;
+    gr:hasPriceSpecification [
+        a gr:UnitPriceSpecification ;
+        qudt:numericValue "250000"^^xsd:positiveInteger ; # $2,500.00 flat direct firm fee in integer cents
+        <urn:oid:2.999.fin.currencyIso4217> "USD"^^xsd:string ;
+        <urn:oid:2.999.fin.feeStructure> <urn:oid:2.999.fin.FlatDirectRetainer> ;
+        <urn:oid:2.999.hor.platformFeeSplitBps> "0"^^xsd:nonNegativeInteger
+    ] ;
+    <urn:oid:2.999.sec.digestAlg> <urn:oid:2.999.alg.SHA_512> ;
+    <urn:oid:2.999.sec.signatureAlg> <urn:oid:2.999.alg.ML_DSA_87> ;
+    <urn:oid:2.999.sec.cardSignatureNi> <ni:///sha-512;ATTORNEY_AGENT_CARD_MLDSA87_ATTESTATION> .
+
+<urn:uuid:f2000001-0000-4000-8000-000000000001>
+    a fibo-be-le:LegalEntity ;
+    gleif-L1:hasLegalEntityIdentifier "549300LAWORACLEFIRM02"^^xsd:string ;
+    <urn:oid:2.999.hor.attorneySolelyOwnedPractice> true .
+
+<urn:uuid:c2000001-0000-4000-8000-000000000001>
+    a prov:Entity , <urn:oid:2.999.hor.card.LicensureCredential> ;
+    <urn:oid:2.999.hor.licensingJurisdictionOid> <urn:oid:2.999.jur.US_CA_BAR> ;
+    <urn:oid:2.999.hor.credentialStatus> <urn:oid:2.999.hor.status.ACTIVE_GOOD_STANDING> ;
+    <urn:oid:2.999.hor.registryVerificationNi> <ni:///sha-512;STATE_BAR_STANDING_PROOF_SHA512> ;
+    time:hasTime [
+        a time:Interval ;
+        <urn:oid:2.999.cron.spanStartUtcSec> "1767225600"^^xsd:positiveInteger ;
+        <urn:oid:2.999.cron.spanEndUtcSec>   "1830297600"^^xsd:positiveInteger
+    ] ;
+    <urn:oid:2.999.hor.hasLiabilityCoverage> [
+        a <urn:oid:2.999.hor.card.ProfessionalLiabilityPolicy> ;
+        qudt:numericValue "1000000000"^^xsd:positiveInteger ; # $10,000,000.00 malpractice in integer cents
+        <urn:oid:2.999.fin.currencyIso4217> "USD"^^xsd:string ;
+        <urn:oid:2.999.hor.policyProofNi> <ni:///sha-512;ATTORNEY_MALPRACTICE_DIGEST>
+    ] .
+
+# ==============================================================================
+# 3. ASYNCHRONOUS P-PLAN / POWL 2.0 INVOCATION & 2-OF-2 QUORUM THROUGH O*
+# ==============================================================================
+
+<urn:uuid:p9000001-0000-4000-8000-000000000001>
+    a p-plan:Plan , <urn:oid:2.999.powl2.PartialOrderPlan> ;
+    skos:prefLabel "O*-Mediated Asynchronous CPA + Attorney Quorum Attestation Plan"@en ;
+    <urn:oid:2.999.powl2.soundnessVerified> true ;
+    <urn:oid:2.999.powl2.acyclicStrictOrder> true ;
+    <urn:oid:2.999.powl2.fondRollbackTotal> true ;
+    <urn:oid:2.999.hor.quorumRequiredK> "2"^^xsd:positiveInteger ;
+    <urn:oid:2.999.hor.quorumPoolN> "2"^^xsd:positiveInteger ;
+    <urn:oid:2.999.hor.asyncLeaseTtlSec> "86400"^^xsd:positiveInteger ;
+    odrl:hasPolicy <urn:uuid:e0000001-0000-4000-8000-000000000001> .
+
+# --- TYPED P-PLAN VARIABLES ---
+<urn:uuid:hv01-llm-raw-request>      a p-plan:Variable ; skos:broader <urn:oid:2.999.bcr.UntrustedAmbientTelemetry> .
+<urn:uuid:hv02-admitted-intent>      a p-plan:Variable ; skos:broader <urn:oid:2.999.hor.AdmittedOracleIntent> .
+<urn:uuid:hv03-minimal-dossier-mu>   a p-plan:Variable ; skos:broader <urn:oid:2.999.hor.MinimalProofDossier768B> .
+<urn:uuid:hv04-cpa-earl-verdict>     a p-plan:Variable ; skos:broader earl:Assertion .
+<urn:uuid:hv05-attorney-earl-verdict> a p-plan:Variable ; skos:broader earl:Assertion .
+<urn:uuid:hv06-quorum-ocel-receipt>  a p-plan:Variable ; skos:broader <urn:oid:2.999.ocel2.PqcReceipt> .
+
+# WAVE 1: PRE-CALL LLM FIREWALL (ZERO HUMAN COST FOR HALLUCINATED/INCOMPLETE CALLS)
+<urn:uuid:hs101-precall-llm-firewall>
+    a p-plan:Step , <urn:oid:2.999.hor.task.PreCallLlmFirewallStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p9000001-0000-4000-8000-000000000001> ;
+    p-plan:hasInputVar <urn:uuid:hv01-llm-raw-request> ;
+    p-plan:hasOutputVar <urn:uuid:hv02-admitted-intent> ;
+    <urn:oid:2.999.hwc.sourceNamedGraph> <urn:oid:2.999.3.2> ; # G_quarantine_transducer
+    <urn:oid:2.999.hor.enforcesIntegerConservation> true ;
+    <urn:oid:2.999.hor.enforcesDirectFirmBudgetCapCents> "500000"^^xsd:positiveInteger ;
+    <urn:oid:2.999.hor.refusalCodeOnFail> <urn:oid:2.999.9.HOR001> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:hs903-fond-credential-or-ethics-refusal> .
+
+# WAVE 2: MINIMAL PROOF DOSSIER PROJECTION (mu(O*), ZERO PRIVATE VAULT DISCLOSURE)
+<urn:uuid:hs201-project-minimal-dossier>
+    a p-plan:Step , <urn:oid:2.999.hor.task.MinimalDossierProjectionStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p9000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy <urn:uuid:hs101-precall-llm-firewall> ;
+    p-plan:hasInputVar <urn:uuid:hv02-admitted-intent> ;
+    p-plan:hasOutputVar <urn:uuid:hv03-minimal-dossier-mu> ;
+    <urn:oid:2.999.hor.canonicalizationAlg> <urn:oid:2.999.alg.W3C_RDFC_1_0> ;
+    <urn:oid:2.999.a2a.envelopeByteLength> "768"^^xsd:positiveInteger ;
+    <urn:oid:2.999.a2a.zeroVaultDisclosure> true ;
+    <urn:oid:2.999.sec.maxExportClearanceRank> "2"^^xsd:nonNegativeInteger ;
+    <urn:oid:2.999.hor.refusalCodeOnVaultLeak> <urn:oid:2.999.9.E549> ;
+    <urn:oid:2.999.fond.onFailure> <urn:uuid:hs903-fond-credential-or-ethics-refusal> .
+
+# WAVE 3 (CONCURRENT): ASYNC A2A / MCP TASK DISPATCH (DURABLE INPUT_REQUIRED PARK)
+<urn:uuid:hs301-dispatch-cpa-oracle>
+    a p-plan:Step , <urn:oid:2.999.hor.task.AsyncOracleDispatchStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p9000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy <urn:uuid:hs201-project-minimal-dossier> ;
+    p-plan:hasInputVar <urn:uuid:hv03-minimal-dossier-mu> ;
+    p-plan:hasOutputVar <urn:uuid:hv04-cpa-earl-verdict> ;
+    <urn:oid:2.999.hor.targetOracleCard> <urn:uuid:a1000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.hor.parkedTaskState> <urn:oid:2.999.hor.task.taskState.INPUT_REQUIRED> ;
+    <urn:oid:2.999.hor.asyncLeaseTtlSec> "86400"^^xsd:positiveInteger ;
+    <urn:oid:2.999.hor.requiresLiveCredentialCheck> true ;
+    <urn:oid:2.999.fond.onTimeout> <urn:uuid:hs901-fond-timeout-fail-closed> ;
+    <urn:oid:2.999.fond.onCredentialInvalid> <urn:uuid:hs903-fond-credential-or-ethics-refusal> .
+
+<urn:uuid:hs302-dispatch-attorney-oracle>
+    a p-plan:Step , <urn:oid:2.999.hor.task.AsyncOracleDispatchStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p9000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy <urn:uuid:hs201-project-minimal-dossier> ;
+    p-plan:hasInputVar <urn:uuid:hv03-minimal-dossier-mu> ;
+    p-plan:hasOutputVar <urn:uuid:hv05-attorney-earl-verdict> ;
+    <urn:oid:2.999.hor.targetOracleCard> <urn:uuid:a2000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.hor.parkedTaskState> <urn:oid:2.999.hor.task.taskState.INPUT_REQUIRED> ;
+    <urn:oid:2.999.hor.asyncLeaseTtlSec> "86400"^^xsd:positiveInteger ;
+    <urn:oid:2.999.hor.requiresLiveCredentialCheck> true ;
+    <urn:oid:2.999.fond.onTimeout> <urn:uuid:hs901-fond-timeout-fail-closed> ;
+    <urn:oid:2.999.fond.onCredentialInvalid> <urn:uuid:hs903-fond-credential-or-ethics-refusal> .
+
+# WAVE 4: 2-OF-2 QUORUM RECONCILIATION & HARDWARE SIGNATURE VERIFICATION
+<urn:uuid:hs401-reconcile-quorum-verdicts>
+    a p-plan:Step , <urn:oid:2.999.hor.task.QuorumReconciliationStep> ;
+    p-plan:isStepOfPlan <urn:uuid:p9000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy <urn:uuid:hs301-dispatch-cpa-oracle> , <urn:uuid:hs302-dispatch-attorney-oracle> ;
+    p-plan:hasInputVar
+        <urn:uuid:hv03-minimal-dossier-mu> ,
+        <urn:uuid:hv04-cpa-earl-verdict> ,
+        <urn:uuid:hv05-attorney-earl-verdict> ;
+    <urn:oid:2.999.hor.quorumRequiredK> "2"^^xsd:positiveInteger ;
+    <urn:oid:2.999.hor.requiresDossierDigestMatch> true ;
+    <urn:oid:2.999.hor.requiresDistinctSignerDids> true ;
+    <urn:oid:2.999.hor.requiresUnanimousEarlPassed> true ;
+    <urn:oid:2.999.fond.onQuorumSplitOrReject> <urn:uuid:hs902-fond-quorum-split-contradiction> ;
+    <urn:oid:2.999.fond.onTimeout> <urn:uuid:hs901-fond-timeout-fail-closed> .
+
+# WAVE 5: UNIQUE TERMINAL SINK — ATOMIC O* COMMIT & POST-QUANTUM OCEL 2.0 RECEIPT
+<urn:uuid:hs501-seal-oracle-quorum-receipt>
+    a p-plan:Step , <urn:oid:2.999.powl2.UniqueTerminalSink> ;
+    p-plan:isStepOfPlan <urn:uuid:p9000001-0000-4000-8000-000000000001> ;
+    p-plan:isPrecededBy <urn:uuid:hs401-reconcile-quorum-verdicts> ;
+    p-plan:hasInputVar
+        <urn:uuid:hv03-minimal-dossier-mu> ,
+        <urn:uuid:hv04-cpa-earl-verdict> ,
+        <urn:uuid:hv05-attorney-earl-verdict> ;
+    p-plan:hasOutputVar <urn:uuid:hv06-quorum-ocel-receipt> ;
+    <urn:oid:2.999.sec.digestAlg> <urn:oid:2.999.alg.SHA_512> ;
+    <urn:oid:2.999.sec.signatureAlg> <urn:oid:2.999.alg.ML_DSA_87> ;
+    <urn:oid:2.999.sec.domainSeparator> "RFC-HOR-0001|ORACLE-RECEIPT|v1|"^^xsd:string ;
+    <urn:oid:2.999.hwc.advancesMonotonicLeaseBy> "1"^^xsd:positiveInteger ;
+    <urn:oid:2.999.hor.offlineReplayTargetSec> "5"^^xsd:positiveInteger .
+
+# ==============================================================================
+# 4. TOTAL FOND CONTINGENCY HANDLERS (TIMEOUT, QUORUM SPLIT, ETHICS/LICENSE FAIL)
+# ==============================================================================
+
+<urn:uuid:hs901-fond-timeout-fail-closed>
+    a p-plan:Step , <urn:oid:2.999.hor.fond.TimeoutFailClosedHandler> ;
+    p-plan:isStepOfPlan <urn:uuid:p9000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.hor.terminalTaskOutcome> <urn:oid:2.999.hor.outcome.EXPIRED_DENIED> ;
+    <urn:oid:2.999.hor.refusalCode> <urn:oid:2.999.9.HOR005> ;
+    <urn:oid:2.999.hwc.advancesMonotonicLeaseBy> "0"^^xsd:nonNegativeInteger ;
+    <urn:oid:2.999.hwc.zeroSovereignMutation> true ;
+    <urn:oid:2.999.sec.domainSeparator> "RFC-HOR-0001|NON-ATTESTATION|v1|"^^xsd:string .
+
+<urn:uuid:hs902-fond-quorum-split-contradiction>
+    a p-plan:Step , <urn:oid:2.999.hor.fond.QuorumSplitHandler> ;
+    p-plan:isStepOfPlan <urn:uuid:p9000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.hor.terminalTaskOutcome> <urn:oid:2.999.hor.outcome.QUORUM_CONTRADICTION_HALTED> ;
+    <urn:oid:2.999.hor.refusalCode> <urn:oid:2.999.9.HOR004> ;
+    <urn:oid:2.999.hor.preservesStructuredCounterBound> true ;
+    <urn:oid:2.999.hwc.advancesMonotonicLeaseBy> "0"^^xsd:nonNegativeInteger ;
+    <urn:oid:2.999.hwc.zeroSovereignMutation> true ;
+    <urn:oid:2.999.sec.domainSeparator> "RFC-HOR-0001|NON-ATTESTATION|v1|"^^xsd:string .
+
+<urn:uuid:hs903-fond-credential-or-ethics-refusal>
+    a p-plan:Step , <urn:oid:2.999.hor.fond.CredentialOrEthicsRefusalHandler> ;
+    p-plan:isStepOfPlan <urn:uuid:p9000001-0000-4000-8000-000000000001> ;
+    <urn:oid:2.999.hor.terminalTaskOutcome> <urn:oid:2.999.hor.outcome.POLICY_OR_LICENSE_REFUSED> ;
+    <urn:oid:2.999.hor.refusalCode> <urn:oid:2.999.9.HOR002> ;
+    <urn:oid:2.999.hwc.setsBreakerState> <urn:oid:2.999.hwc.state.OPEN_TRIPPED> ;
+    <urn:oid:2.999.hwc.advancesMonotonicLeaseBy> "0"^^xsd:nonNegativeInteger ;
+    <urn:oid:2.999.hwc.zeroSovereignMutation> true .
+
+# ==============================================================================
+# 5. CLOSED-WORLD SHACL ADMISSION COURT FOR AGENT CARDS & ASYNC QUORUM PLANS
+# ==============================================================================
+
+<urn:oid:2.999.hor.Prefixes>
+    a owl:Ontology ;
+    sh:declare [ sh:prefix "gr" ;     sh:namespace "http://purl.org/goodrelations/v1#"^^xsd:anyURI ] ;
+    sh:declare [ sh:prefix "qudt" ;   sh:namespace "http://qudt.org/schema/qudt/"^^xsd:anyURI ] ;
+    sh:declare [ sh:prefix "p-plan" ; sh:namespace "http://purl.org/net/p-plan#"^^xsd:anyURI ] .
+
+<urn:oid:2.999.hor.shape.HumanOracleCardShape>
+    a sh:NodeShape ;
+    sh:targetClass <urn:oid:2.999.hor.card.HumanOracleAgentCard> ;
+    sh:property [
+        sh:path <urn:oid:2.999.a2a.agentDid> ;
+        sh:nodeKind sh:IRI ;
+        sh:pattern "^did:" ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "HOR-E002: Human-Oracle Agent Card must bind to a hardware did: identity."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.a2a.envelopeByteLength> ;
+        sh:hasValue "768"^^xsd:positiveInteger ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "0xE549: Oracle A2A proof boundary must enforce fixed 768-byte PccfV2 envelopes."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.a2a.zeroVaultDisclosure> ;
+        sh:hasValue true ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.sec.digestAlg> ;
+        sh:hasValue <urn:oid:2.999.alg.SHA_512> ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.sec.signatureAlg> ;
+        sh:hasValue <urn:oid:2.999.alg.ML_DSA_87> ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    # Enforce zero fee-splitting (ABA Model Rule 5.4 / AICPA) and active licensure standing
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:prefixes <urn:oid:2.999.hor.Prefixes> ;
+        sh:message "HOR-E003: Non-zero platform fee split or non-flat retainer violates Rule 5.4 / AICPA." ;
+        sh:select """
+            SELECT $this ?split WHERE {
+                $this gr:hasPriceSpecification ?ps .
+                ?ps <urn:oid:2.999.hor.platformFeeSplitBps> ?split ;
+                    <urn:oid:2.999.fin.feeStructure> ?struct .
+                FILTER ( ?split != 0 || ?struct != <urn:oid:2.999.fin.FlatDirectRetainer> )
+            }
+        """
+    ] ;
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:prefixes <urn:oid:2.999.hor.Prefixes> ;
+        sh:message "HOR-E002: Human-Oracle licensure credential is not ACTIVE_GOOD_STANDING." ;
+        sh:select """
+            SELECT $this ?cred WHERE {
+                $this <urn:oid:2.999.hor.hasLicensureCredential> ?cred .
+                FILTER NOT EXISTS {
+                    ?cred <urn:oid:2.999.hor.credentialStatus> <urn:oid:2.999.hor.status.ACTIVE_GOOD_STANDING> .
+                }
+            }
+        """
+    ] .
+
+<urn:oid:2.999.hor.shape.AsyncOracleDispatchShape>
+    a sh:NodeShape ;
+    sh:targetClass <urn:oid:2.999.hor.task.AsyncOracleDispatchStep> ;
+    sh:property [
+        sh:path <urn:oid:2.999.hor.asyncLeaseTtlSec> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:minInclusive 60 ; sh:maxInclusive 604800 ; # 1 min to 7 days integer seconds
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "HOR-E005: Async human-oracle dispatch requires bounded integer lease TTL."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fond.onTimeout> ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "HOR-E005: Every async oracle step must bind a total FOND timeout handler."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fond.onCredentialInvalid> ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "HOR-E002: Every async oracle step must bind a credential-revocation handler."
+    ] .
+
+# landed 2026-12-15 v27.1.0 corpus wave; authored ontology source (not on-disk config authority); implementation UNVERIFIED (C0-C3 backlog)

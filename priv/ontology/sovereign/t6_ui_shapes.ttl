@@ -1,0 +1,639 @@
+# RFC-BCR-0001-A1 — T6 Court: pure public-ontology W3C SHACL UI shapes modeling the
+# field-service work-order, parts-checklist, safety-lockout, and dispatch screens
+# compiled by T6 (COMPILE SANDBOX UI) with geometric layout constraints.
+# Closed-world W3C SHACL and SHACL-SPARQL shapes; every TBox predicate resolves
+# strictly to pinned public standards (zero private HTTP namespaces), all geometry
+# and economics use exact integers (zero IEEE 754 floats), and every screen enforces
+# SANDBOX_PREVIEW_ONLY isolation, STANAG clearance dominance (0xE703 / BCR-E021), and
+# syntactic zero-founder-escalation (0xE701 / BCR-E016).
+#
+# Pinned opaque OID registry (urn:oid:2.999.*):
+#   urn:oid:2.999.ui.*    Screen & Geometry Model: UiScreen, WorkOrderScreen,
+#                         PartsChecklistScreen, SafetyLockoutScreen, DispatchScreen,
+#                         UiWidget, InteractiveControl, Viewport, BoundingBox,
+#                         hasViewport, hasWidget, hasBoundingBox, xPx, yPx, widthPx,
+#                         heightPx, minGapPx, safeInsetTopPx, safeInsetBottomPx,
+#                         safeInsetLeftPx, safeInsetRightPx, zLayer, tabOrder,
+#                         bindsVtasVerb, controlEnabled, releaseToExecuteControl
+#   urn:oid:2.999.fs.*    Field-Service Domain: WorkOrder, PartsChecklistItem,
+#                         SafetyLockoutPoint, DispatchQueueSlot, revenueCents,
+#                         directCostCents, nonPartsCostCents, slaMinutes,
+#                         partQuantityInteger, partUnitCostCents, lotoVerifiedBit,
+#                         zeroEnergyAttested, crewDid, crewWipCount, crewWipCap,
+#                         shiftMinutesAssigned, shiftMinutesCeiling, startOffsetMin,
+#                         endOffsetMin, cooldownMin
+#   urn:oid:2.999.sec.*   Clearance & Sandbox: assuranceTier, SANDBOX_PREVIEW_ONLY,
+#                         sovereignAuthority, clearanceRank, maxSessionClearanceRank
+#   urn:oid:2.999.vtas.*  V-TAS Grammar Locks: AdmissibleGrammarVerb, HumanEscalationVerb
+#   urn:oid:2.999.9.*     Refusal Codes: BCR012 (precision), BCR014 (legacy leak),
+#                         BCR016 (escalation/grammar), BCR018 (layout/proxy/Petri),
+#                         BCR020 (sandbox spoofing), BCR021 (clearance dominance)
+
+@prefix rdf:        <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs:       <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:        <http://www.w3.org/2001/XMLSchema#> .
+@prefix sh:         <http://www.w3.org/ns/shacl#> .
+@prefix skos:       <http://www.w3.org/2004/02/skos/core#> .
+@prefix prov:       <http://www.w3.org/ns/prov#> .
+@prefix p-plan:     <http://purl.org/net/p-plan#> .
+@prefix odrl:       <http://www.w3.org/ns/odrl/2/> .
+@prefix time:       <http://www.w3.org/2006/time#> .
+@prefix qudt:       <http://qudt.org/schema/qudt/> .
+@prefix earl:       <http://www.w3.org/ns/earl#> .
+@prefix gr:         <http://purl.org/goodrelations/v1#> .
+@prefix fibo-be-le: <https://spec.edmcouncil.org/fibo/ontology/BE/LegalEntities/LegalPersons/> .
+@prefix owl:        <http://www.w3.org/2002/07/owl#> .
+
+# ==============================================================================
+# 0. STANDARD SHACL-SPARQL PREFIX DECLARATIONS (ZERO PRIVATE HTTP IRIs)
+# ==============================================================================
+
+<urn:oid:2.999.ui.Prefixes>
+    a owl:Ontology ;
+    sh:declare [ sh:prefix "rdf" ;        sh:namespace "http://www.w3.org/1999/02/22-rdf-syntax-ns#"^^xsd:anyURI ] ;
+    sh:declare [ sh:prefix "xsd" ;        sh:namespace "http://www.w3.org/2001/XMLSchema#"^^xsd:anyURI ] ;
+    sh:declare [ sh:prefix "skos" ;       sh:namespace "http://www.w3.org/2004/02/skos/core#"^^xsd:anyURI ] ;
+    sh:declare [ sh:prefix "prov" ;       sh:namespace "http://www.w3.org/ns/prov#"^^xsd:anyURI ] ;
+    sh:declare [ sh:prefix "p-plan" ;     sh:namespace "http://purl.org/net/p-plan#"^^xsd:anyURI ] ;
+    sh:declare [ sh:prefix "odrl" ;       sh:namespace "http://www.w3.org/ns/odrl/2/"^^xsd:anyURI ] ;
+    sh:declare [ sh:prefix "time" ;       sh:namespace "http://www.w3.org/2006/time#"^^xsd:anyURI ] ;
+    sh:declare [ sh:prefix "qudt" ;       sh:namespace "http://qudt.org/schema/qudt/"^^xsd:anyURI ] .
+
+# ==============================================================================
+# 1. GLOBAL GEOMETRY, ERGONOMICS, CLEARANCE & ZERO-ESCALATION COURT
+# ==============================================================================
+
+<urn:oid:2.999.ui.shape.ViewportShape>
+    a sh:NodeShape ;
+    sh:targetClass <urn:oid:2.999.ui.Viewport> ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type ) ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.widthPx> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:minInclusive 320 ;
+        sh:maxInclusive 4096 ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E018: Viewport width must be an integer logical pixel value in [320..4096]."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.heightPx> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:minInclusive 568 ;
+        sh:maxInclusive 4096 ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E018: Viewport height must be an integer logical pixel value in [568..4096]."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.safeInsetTopPx> ;
+        sh:datatype xsd:nonNegativeInteger ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.safeInsetBottomPx> ;
+        sh:datatype xsd:nonNegativeInteger ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.safeInsetLeftPx> ;
+        sh:datatype xsd:nonNegativeInteger ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.safeInsetRightPx> ;
+        sh:datatype xsd:nonNegativeInteger ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] .
+
+<urn:oid:2.999.ui.shape.BoundingBoxShape>
+    a sh:NodeShape ;
+    sh:targetClass <urn:oid:2.999.ui.BoundingBox> ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type ) ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.xPx> ;
+        sh:datatype xsd:nonNegativeInteger ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E012: BoundingBox xPx must be a non-negative integer (zero floats)."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.yPx> ;
+        sh:datatype xsd:nonNegativeInteger ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E012: BoundingBox yPx must be a non-negative integer (zero floats)."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.widthPx> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E012: BoundingBox widthPx must be a positive integer."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.heightPx> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E012: BoundingBox heightPx must be a positive integer."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.zLayer> ;
+        sh:datatype xsd:nonNegativeInteger ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] .
+
+# Standard mobile touch-target floor (48x48 integer logical px) + V-TAS zero-escalation lock
+<urn:oid:2.999.ui.shape.InteractiveControlShape>
+    a sh:NodeShape ;
+    sh:targetClass <urn:oid:2.999.ui.InteractiveControl> ;
+    sh:property [
+        sh:path ( <urn:oid:2.999.ui.hasBoundingBox> <urn:oid:2.999.ui.widthPx> ) ;
+        sh:minInclusive 48 ;
+        sh:message "BCR-E018: InteractiveControl widthPx below 48px ergonomic touch-target floor."
+    ] ;
+    sh:property [
+        sh:path ( <urn:oid:2.999.ui.hasBoundingBox> <urn:oid:2.999.ui.heightPx> ) ;
+        sh:minInclusive 48 ;
+        sh:message "BCR-E018: InteractiveControl heightPx below 48px ergonomic touch-target floor."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.tabOrder> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.bindsVtasVerb> ;
+        sh:nodeKind sh:IRI ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E016: Every InteractiveControl must bind to an opaque V-TAS verb OID."
+    ] ;
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:prefixes <urn:oid:2.999.ui.Prefixes> ;
+        sh:message "BCR-E016 / 0xE701: Control binds to an out-of-grammar or forbidden HumanEscalationVerb." ;
+        sh:select """
+            SELECT $this ?verb WHERE {
+                $this <urn:oid:2.999.ui.bindsVtasVerb> ?verb .
+                FILTER (
+                    EXISTS { ?verb skos:broader <urn:oid:2.999.vtas.HumanEscalationVerb> . }
+                    || NOT EXISTS { ?verb skos:inScheme <urn:oid:2.999.vtas.AdmissibleGrammarVerb> . }
+                )
+            }
+        """
+    ] .
+
+# Global Screen Court: Sandbox isolation, STANAG dominance, viewport containment, non-overlap
+<urn:oid:2.999.ui.shape.UiScreenBaseShape>
+    a sh:NodeShape ;
+    sh:targetClass <urn:oid:2.999.ui.UiScreen> ;
+    sh:property [
+        sh:path <urn:oid:2.999.sec.assuranceTier> ;
+        sh:hasValue <urn:oid:2.999.obs.tier.SANDBOX_PREVIEW_ONLY> ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E020: T6 compiled UI must carry SANDBOX_PREVIEW_ONLY assurance tier."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.sec.sovereignAuthority> ;
+        sh:hasValue false ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E020: T6 sandbox UI must assert sovereignAuthority = false."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.sec.maxSessionClearanceRank> ;
+        sh:datatype xsd:nonNegativeInteger ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.hasViewport> ;
+        sh:node <urn:oid:2.999.ui.shape.ViewportShape> ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.minGapPx> ;
+        sh:datatype xsd:nonNegativeInteger ;
+        sh:minInclusive 8 ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E018: Screen minGapPx must be an integer >= 8px."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.hasWidget> ;
+        sh:minCount 1
+    ] ;
+    # Court Rule G1: Viewport Safe-Area Containment
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:prefixes <urn:oid:2.999.ui.Prefixes> ;
+        sh:message "BCR-E018: Widget bounding box overflows viewport safe-area bounds." ;
+        sh:select """
+            SELECT $this ?widget WHERE {
+                $this <urn:oid:2.999.ui.hasViewport> ?vp ;
+                      <urn:oid:2.999.ui.hasWidget> ?widget .
+                ?vp <urn:oid:2.999.ui.widthPx> ?vw ;
+                    <urn:oid:2.999.ui.heightPx> ?vh ;
+                    <urn:oid:2.999.ui.safeInsetTopPx> ?inT ;
+                    <urn:oid:2.999.ui.safeInsetBottomPx> ?inB ;
+                    <urn:oid:2.999.ui.safeInsetLeftPx> ?inL ;
+                    <urn:oid:2.999.ui.safeInsetRightPx> ?inR .
+                ?widget <urn:oid:2.999.ui.hasBoundingBox> ?box .
+                ?box <urn:oid:2.999.ui.xPx> ?x ;
+                     <urn:oid:2.999.ui.yPx> ?y ;
+                     <urn:oid:2.999.ui.widthPx> ?w ;
+                     <urn:oid:2.999.ui.heightPx> ?h .
+                FILTER (
+                    ?x < ?inL || ?y < ?inT
+                    || (?x + ?w) > (?vw - ?inR)
+                    || (?y + ?h) > (?vh - ?inB)
+                )
+            }
+        """
+    ] ;
+    # Court Rule G2: Pairwise Non-Overlap & Minimum Separation Gap on Same Z-Layer
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:prefixes <urn:oid:2.999.ui.Prefixes> ;
+        sh:message "BCR-E018: Two widgets on the same zLayer overlap or violate minGapPx." ;
+        sh:select """
+            SELECT $this ?w1 ?w2 WHERE {
+                $this <urn:oid:2.999.ui.minGapPx> ?gap ;
+                      <urn:oid:2.999.ui.hasWidget> ?w1 , ?w2 .
+                FILTER ( STR(?w1) < STR(?w2) )
+                ?w1 <urn:oid:2.999.ui.hasBoundingBox> ?b1 .
+                ?w2 <urn:oid:2.999.ui.hasBoundingBox> ?b2 .
+                ?b1 <urn:oid:2.999.ui.zLayer> ?z ;
+                    <urn:oid:2.999.ui.xPx> ?x1 ; <urn:oid:2.999.ui.yPx> ?y1 ;
+                    <urn:oid:2.999.ui.widthPx> ?wd1 ; <urn:oid:2.999.ui.heightPx> ?ht1 .
+                ?b2 <urn:oid:2.999.ui.zLayer> ?z ;
+                    <urn:oid:2.999.ui.xPx> ?x2 ; <urn:oid:2.999.ui.yPx> ?y2 ;
+                    <urn:oid:2.999.ui.widthPx> ?wd2 ; <urn:oid:2.999.ui.heightPx> ?ht2 .
+                FILTER (
+                    (?x1 + ?wd1 + ?gap > ?x2)
+                    && (?x2 + ?wd2 + ?gap > ?x1)
+                    && (?y1 + ?ht1 + ?gap > ?y2)
+                    && (?y2 + ?ht2 + ?gap > ?y1)
+                )
+            }
+        """
+    ] ;
+    # Court Rule G3: STANAG / Compartment Clearance Dominance (0xE703 / BCR-E021)
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:prefixes <urn:oid:2.999.ui.Prefixes> ;
+        sh:message "BCR-E021 / 0xE703: Widget clearanceRank exceeds maxSessionClearanceRank." ;
+        sh:select """
+            SELECT $this ?widget ?wRank ?maxRank WHERE {
+                $this <urn:oid:2.999.sec.maxSessionClearanceRank> ?maxRank ;
+                      <urn:oid:2.999.ui.hasWidget> ?widget .
+                ?widget <urn:oid:2.999.sec.clearanceRank> ?wRank .
+                FILTER ( ?wRank > ?maxRank )
+            }
+        """
+    ] ;
+    # Court Rule G4: Distinct Tab Order Across Interactive Controls
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:prefixes <urn:oid:2.999.ui.Prefixes> ;
+        sh:message "BCR-E018: Duplicate tabOrder detected across InteractiveControls on screen." ;
+        sh:select """
+            SELECT $this ?c1 ?c2 ?ord WHERE {
+                $this <urn:oid:2.999.ui.hasWidget> ?c1 , ?c2 .
+                ?c1 a <urn:oid:2.999.ui.InteractiveControl> ; <urn:oid:2.999.ui.tabOrder> ?ord .
+                ?c2 a <urn:oid:2.999.ui.InteractiveControl> ; <urn:oid:2.999.ui.tabOrder> ?ord .
+                FILTER ( STR(?c1) < STR(?c2) )
+            }
+        """
+    ] .
+
+# ==============================================================================
+# 2. SCREEN 1: FIELD-SERVICE WORK-ORDER SCREEN
+# ==============================================================================
+
+<urn:oid:2.999.ui.shape.WorkOrderScreenShape>
+    a sh:NodeShape ;
+    sh:targetClass <urn:oid:2.999.ui.WorkOrderScreen> ;
+    sh:node <urn:oid:2.999.ui.shape.UiScreenBaseShape> ;
+    sh:property [
+        sh:path prov:wasDerivedFrom ;
+        sh:class <urn:oid:2.999.fs.WorkOrder> ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E018: WorkOrderScreen must anchor to exactly one canonical WorkOrder."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.customerEntity> ;
+        sh:class fibo-be-le:LegalEntity ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.revenueCents> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E012: revenueCents must be an exact positive integer minor unit."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.directCostCents> ;
+        sh:datatype xsd:nonNegativeInteger ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E012: directCostCents must be an exact non-negative integer minor unit."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.proxy.MinGrossMarginBps> ;
+        sh:datatype xsd:integer ;
+        sh:minInclusive 1500 ; sh:maxInclusive 8500 ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.slaMinutes> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:minInclusive 15 ; sh:maxInclusive 1440 ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    # INV-CM-01 Exact Integer GPM Conservation on Rendered Work-Order View
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:prefixes <urn:oid:2.999.ui.Prefixes> ;
+        sh:message "BCR-E018 (INV-CM-01): WorkOrderScreen violates integer gross margin floor." ;
+        sh:select """
+            SELECT $this ?rev ?cost ?floorBps WHERE {
+                $this <urn:oid:2.999.fs.revenueCents> ?rev ;
+                      <urn:oid:2.999.fs.directCostCents> ?cost ;
+                      <urn:oid:2.999.proxy.MinGrossMarginBps> ?floorBps .
+                FILTER ( 10000 * (?rev - ?cost) < (?floorBps * ?rev) )
+            }
+        """
+    ] ;
+    # ODRL Duty Gate: Start-Work control cannot be enabled until Safety-Lockout screen is attested
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:prefixes <urn:oid:2.999.ui.Prefixes> ;
+        sh:message "BCR-E009 / 0xE702: StartWork control enabled without attested SafetyLockoutScreen." ;
+        sh:select """
+            SELECT $this ?startCtrl WHERE {
+                $this <urn:oid:2.999.ui.hasWidget> ?startCtrl ;
+                      <urn:oid:2.999.ui.requiresSafetyLockout> ?lotoScreen .
+                ?startCtrl a <urn:oid:2.999.ui.StartWorkControl> ;
+                           <urn:oid:2.999.ui.controlEnabled> true .
+                FILTER NOT EXISTS {
+                    ?lotoScreen a <urn:oid:2.999.ui.SafetyLockoutScreen> ;
+                                earl:outcome earl:passed .
+                }
+            }
+        """
+    ] .
+
+# ==============================================================================
+# 3. SCREEN 2: PARTS-CHECKLIST SCREEN
+# ==============================================================================
+
+<urn:oid:2.999.ui.shape.PartsChecklistItemShape>
+    a sh:NodeShape ;
+    sh:targetClass <urn:oid:2.999.fs.PartsChecklistItem> ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.hasBoundingBox> ;
+        sh:node <urn:oid:2.999.ui.shape.BoundingBoxShape> ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path ( <urn:oid:2.999.ui.hasBoundingBox> <urn:oid:2.999.ui.heightPx> ) ;
+        sh:minInclusive 48 ;
+        sh:message "BCR-E018: PartsChecklistItem row height must be >= 48px."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.partQuantityInteger> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E012: partQuantityInteger must be a positive integer."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.partUnitCostCents> ;
+        sh:datatype xsd:nonNegativeInteger ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E012: partUnitCostCents must be an exact non-negative integer minor unit."
+    ] .
+
+<urn:oid:2.999.ui.shape.PartsChecklistScreenShape>
+    a sh:NodeShape ;
+    sh:targetClass <urn:oid:2.999.ui.PartsChecklistScreen> ;
+    sh:node <urn:oid:2.999.ui.shape.UiScreenBaseShape> ;
+    sh:property [
+        sh:path p-plan:correspondsToStep ;
+        sh:hasValue <urn:oid:2.999.fs.step.PARTS_CHECK> ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.hasWidget> ;
+        sh:qualifiedValueShape [ sh:node <urn:oid:2.999.ui.shape.PartsChecklistItemShape> ] ;
+        sh:qualifiedMinCount 1 ;
+        sh:message "BCR-E018: PartsChecklistScreen requires at least one valid PartsChecklistItem widget."
+    ] ;
+    # INV-CM-03: Aggregate integer parts cost + non-parts cost must preserve GPM floor
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:prefixes <urn:oid:2.999.ui.Prefixes> ;
+        sh:message "BCR-E018 (INV-CM-03): Cumulative parts cost breaches WorkOrder GPM floor." ;
+        sh:select """
+            SELECT $this (SUM(?qty * ?unitCents) AS ?partsTotal) WHERE {
+                $this prov:wasDerivedFrom ?wo ;
+                      <urn:oid:2.999.ui.hasWidget> ?item .
+                ?item a <urn:oid:2.999.fs.PartsChecklistItem> ;
+                      <urn:oid:2.999.fs.partQuantityInteger> ?qty ;
+                      <urn:oid:2.999.fs.partUnitCostCents> ?unitCents .
+                ?wo <urn:oid:2.999.fs.revenueCents> ?rev ;
+                    <urn:oid:2.999.fs.nonPartsCostCents> ?baseCost ;
+                    <urn:oid:2.999.proxy.MinGrossMarginBps> ?floorBps .
+            }
+            GROUP BY $this ?rev ?baseCost ?floorBps
+            HAVING ( 10000 * (?rev - (?baseCost + SUM(?qty * ?unitCents))) < (?floorBps * ?rev) )
+        """
+    ] .
+
+# ==============================================================================
+# 4. SCREEN 3: SAFETY-LOCKOUT (LOTO) SCREEN (ODRL-LOCKED MANDATORY STEP)
+# ==============================================================================
+
+<urn:oid:2.999.ui.shape.SafetyLockoutPointShape>
+    a sh:NodeShape ;
+    sh:targetClass <urn:oid:2.999.fs.SafetyLockoutPoint> ;
+    sh:node <urn:oid:2.999.ui.shape.InteractiveControlShape> ;
+    # Gloved industrial field-tech ergonomic floor: >= 56x56 logical px
+    sh:property [
+        sh:path ( <urn:oid:2.999.ui.hasBoundingBox> <urn:oid:2.999.ui.widthPx> ) ;
+        sh:minInclusive 56 ;
+        sh:message "BCR-E018: SafetyLockoutPoint control widthPx must be >= 56px for gloved use."
+    ] ;
+    sh:property [
+        sh:path ( <urn:oid:2.999.ui.hasBoundingBox> <urn:oid:2.999.ui.heightPx> ) ;
+        sh:minInclusive 56 ;
+        sh:message "BCR-E018: SafetyLockoutPoint control heightPx must be >= 56px for gloved use."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.lotoVerifiedBit> ;
+        sh:datatype xsd:boolean ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.zeroEnergyAttested> ;
+        sh:datatype xsd:boolean ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path prov:wasAttributedTo ;
+        sh:nodeKind sh:IRI ;
+        sh:pattern "^did:" ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E018: Each SafetyLockoutPoint must bind to a technician did: identity."
+    ] .
+
+<urn:oid:2.999.ui.shape.SafetyLockoutScreenShape>
+    a sh:NodeShape ;
+    sh:targetClass <urn:oid:2.999.ui.SafetyLockoutScreen> ;
+    sh:node <urn:oid:2.999.ui.shape.UiScreenBaseShape> ;
+    sh:property [
+        sh:path p-plan:correspondsToStep ;
+        sh:hasValue <urn:oid:2.999.fs.step.SAFETY_LOCKOUT> ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    # Elevated industrial tap-isolation gap (>= 12px) on safety-critical LOTO screens
+    sh:property [
+        sh:path <urn:oid:2.999.ui.minGapPx> ;
+        sh:minInclusive 12 ;
+        sh:message "BCR-E018: SafetyLockoutScreen requires minGapPx >= 12px to prevent mis-taps."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.hasWidget> ;
+        sh:qualifiedValueShape [ sh:node <urn:oid:2.999.ui.shape.SafetyLockoutPointShape> ] ;
+        sh:qualifiedMinCount 1 ;
+        sh:message "BCR-E009: SafetyLockoutScreen must render at least one mandatory SafetyLockoutPoint."
+    ] ;
+    # Fail-Closed LOTO Release Gate: Release control cannot enable while any point is unverified
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:prefixes <urn:oid:2.999.ui.Prefixes> ;
+        sh:message "BCR-E018 / 0xE702: ReleaseToExecute enabled while a SafetyLockoutPoint is unverified." ;
+        sh:select """
+            SELECT $this ?pt WHERE {
+                $this <urn:oid:2.999.ui.releaseToExecuteControl> ?relCtrl ;
+                      <urn:oid:2.999.ui.hasWidget> ?pt .
+                ?relCtrl <urn:oid:2.999.ui.controlEnabled> true .
+                ?pt a <urn:oid:2.999.fs.SafetyLockoutPoint> ;
+                    <urn:oid:2.999.fs.lotoVerifiedBit> ?loto ;
+                    <urn:oid:2.999.fs.zeroEnergyAttested> ?zeroE .
+                FILTER ( ?loto != true || ?zeroE != true )
+            }
+        """
+    ] .
+
+# ==============================================================================
+# 5. SCREEN 4: DISPATCH SCREEN (BURN-OUT, WIP & CONTACT-FREE SCHEDULE COURT)
+# ==============================================================================
+
+<urn:oid:2.999.ui.shape.DispatchQueueSlotShape>
+    a sh:NodeShape ;
+    sh:targetClass <urn:oid:2.999.fs.DispatchQueueSlot> ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.hasBoundingBox> ;
+        sh:node <urn:oid:2.999.ui.shape.BoundingBoxShape> ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.crewDid> ;
+        sh:nodeKind sh:IRI ;
+        sh:pattern "^did:" ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.crewWipCount> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:minInclusive 1 ; sh:maxInclusive 8 ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.crewWipCap> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:minInclusive 1 ; sh:maxInclusive 8 ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.shiftMinutesAssigned> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:maxInclusive 720 ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E018 (INV-OW-02): Assigned shift exceeds hard 720-minute burnout ceiling."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.shiftMinutesCeiling> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:minInclusive 240 ; sh:maxInclusive 720 ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.startOffsetMin> ;
+        sh:datatype xsd:nonNegativeInteger ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.endOffsetMin> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path time:hasTime ;
+        sh:class time:Interval ;
+        sh:minCount 1 ; sh:maxCount 1
+    ] .
+
+<urn:oid:2.999.ui.shape.DispatchScreenShape>
+    a sh:NodeShape ;
+    sh:targetClass <urn:oid:2.999.ui.DispatchScreen> ;
+    sh:node <urn:oid:2.999.ui.shape.UiScreenBaseShape> ;
+    sh:property [
+        sh:path <urn:oid:2.999.fs.cooldownMin> ;
+        sh:datatype xsd:positiveInteger ;
+        sh:minInclusive 15 ; sh:maxInclusive 120 ;
+        sh:minCount 1 ; sh:maxCount 1 ;
+        sh:message "BCR-E018 (INV-OW-02): Inter-job cooldown must be an integer in [15..120] min."
+    ] ;
+    sh:property [
+        sh:path <urn:oid:2.999.ui.hasWidget> ;
+        sh:qualifiedValueShape [ sh:node <urn:oid:2.999.ui.shape.DispatchQueueSlotShape> ] ;
+        sh:qualifiedMinCount 1
+    ] ;
+    # INV-OW-02 & INV-OW-04: WIP Cap, Shift Ceiling, and Valid Slot Duration
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:prefixes <urn:oid:2.999.ui.Prefixes> ;
+        sh:message "BCR-E018 (INV-OW-02/04): Dispatch slot violates WIP cap, shift ceiling, or time order." ;
+        sh:select """
+            SELECT $this ?slot WHERE {
+                $this <urn:oid:2.999.ui.hasWidget> ?slot .
+                ?slot a <urn:oid:2.999.fs.DispatchQueueSlot> ;
+                      <urn:oid:2.999.fs.crewWipCount> ?wip ;
+                      <urn:oid:2.999.fs.crewWipCap> ?wipCap ;
+                      <urn:oid:2.999.fs.shiftMinutesAssigned> ?assigned ;
+                      <urn:oid:2.999.fs.shiftMinutesCeiling> ?ceil ;
+                      <urn:oid:2.999.fs.startOffsetMin> ?sMin ;
+                      <urn:oid:2.999.fs.endOffsetMin> ?eMin .
+                FILTER ( ?wip > ?wipCap || ?assigned > ?ceil || ?eMin <= ?sMin )
+            }
+        """
+    ] ;
+    # Contact-Free Crew Schedule & Mandatory Cooldown Enforcement (Zero Overlapping Crew Jobs)
+    sh:sparql [
+        a sh:SPARQLConstraint ;
+        sh:prefixes <urn:oid:2.999.ui.Prefixes> ;
+        sh:message "BCR-E018 (INV-OW-02): Overlapping dispatch slots or insufficient cooldown for same crew." ;
+        sh:select """
+            SELECT $this ?s1 ?s2 ?crew WHERE {
+                $this <urn:oid:2.999.fs.cooldownMin> ?cool ;
+                      <urn:oid:2.999.ui.hasWidget> ?s1 , ?s2 .
+                FILTER ( STR(?s1) < STR(?s2) )
+                ?s1 a <urn:oid:2.999.fs.DispatchQueueSlot> ;
+                    <urn:oid:2.999.fs.crewDid> ?crew ;
+                    <urn:oid:2.999.fs.startOffsetMin> ?b1 ;
+                    <urn:oid:2.999.fs.endOffsetMin> ?e1 .
+                ?s2 a <urn:oid:2.999.fs.DispatchQueueSlot> ;
+                    <urn:oid:2.999.fs.crewDid> ?crew ;
+                    <urn:oid:2.999.fs.startOffsetMin> ?b2 ;
+                    <urn:oid:2.999.fs.endOffsetMin> ?e2 .
+                FILTER ( (?e1 + ?cool > ?b2) && (?e2 + ?cool > ?b1) )
+            }
+        """
+    ] .
+
+# landed 2026-12-15 v27.1.0 corpus wave; authored ontology source (not on-disk config authority); implementation UNVERIFIED (C0-C3 backlog)

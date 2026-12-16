@@ -680,6 +680,135 @@ defmodule AshA2A.Courts.SA2AOntologyCourtTest do
     end
   end
 
+  # -- 10. Sovereign control-plane corpus hygiene (priv/ontology/sovereign) ----
+
+  describe "sovereign control-plane TTL hygiene (v27.1.0 corpus)" do
+    @sovereign_root Path.expand("../../priv/ontology/sovereign", __DIR__)
+    @sovereign_files ~w(hor_oracle_cards.ttl sovereign_cron_workspace.ttl t6_ui_shapes.ttl)
+
+    # Public-prefix allowlist: court 16's @public_hosts (W3C, purl, a2a) extended
+    # with the standards bodies the v27.1.0 sovereign corpus pins (FIBO/EDMC,
+    # GLEIF, QUDT, SPDX, OMG, OpenOwnership).
+    @sovereign_public_hosts @public_hosts ++ ~w(
+      spec.edmcouncil.org
+      www.gleif.org
+      qudt.org
+      spdx.org
+      www.omg.org
+      omg.org
+      www.openownership.org
+      openownership.org
+    )
+
+    @corpus_footer "landed 2026-12-15 v27.1.0 corpus wave"
+    @banned_tokens ~w(xsd:float xsd:double dcat:)
+
+    defp sovereign_ttl_files do
+      @sovereign_root |> Path.join("*.ttl") |> Path.wildcard() |> Enum.sort()
+    end
+
+    defp sovereign_http_iris(text) do
+      ~r/<(https?:\/\/[^>\s]+)>/
+      |> Regex.scan(text)
+      |> Enum.map(fn [_, iri] -> iri end)
+      |> Enum.uniq()
+    end
+
+    # THE namespace-purity check shared by the positive leg and the red
+    # witness (anti-vacuity): every http(s) IRI in the text must resolve to a
+    # host in the pinned public-prefix set; anything else is smuggled.
+    defp sovereign_private_hosts(text) do
+      for iri <- sovereign_http_iris(text),
+          host = URI.parse(iri).host,
+          host not in @sovereign_public_hosts,
+          uniq: true
+      do
+        host
+      end
+    end
+
+    defp declared_prefix_iris(text) do
+      ~r/@prefix\s+\S+\s+<([^>]+)>/
+      |> Regex.scan(text)
+      |> Enum.map(fn [_, iri] -> iri end)
+      |> Enum.uniq()
+    end
+
+    test "every sovereign corpus TTL exists, is nonempty, and ends with the corpus landing footer" do
+      files = sovereign_ttl_files()
+      assert Enum.map(files, &Path.basename/1) == Enum.sort(@sovereign_files)
+
+      for path <- files do
+        text = File.read!(path)
+        assert text != "", path
+        assert text =~ @corpus_footer, path
+      end
+    end
+
+    test "sovereign corpus TTLs carry zero floating-point literals and zero DCAT terms" do
+      for path <- sovereign_ttl_files() do
+        text = File.read!(path)
+
+        for token <- @banned_tokens do
+          refute text =~ token, "#{Path.basename(path)} carries banned token #{token}"
+        end
+      end
+    end
+
+    test "sovereign corpus TTLs reference no private HTTP(S) namespace outside the pinned public prefix set" do
+      for path <- sovereign_ttl_files() do
+        private = path |> File.read!() |> sovereign_private_hosts()
+
+        assert private == [],
+               "#{Path.basename(path)} carries private namespaces: #{inspect(private)}"
+      end
+    end
+
+    test "RED WITNESS: a sovereign TTL with an injected private IRI fails the namespace purity check" do
+      clean = File.read!(Path.join(@sovereign_root, "hor_oracle_cards.ttl"))
+
+      # anti-vacuity: the SAME helper the positive leg uses must first pass the
+      # untouched file
+      assert sovereign_private_hosts(clean) == []
+
+      smuggled =
+        String.replace(
+          clean,
+          "http://qudt.org/schema/qudt/",
+          "https://attacker.invalid/schema#Smuggled"
+        )
+
+      assert smuggled != clean
+      assert sovereign_private_hosts(smuggled) == ["attacker.invalid"]
+    end
+
+    test "sovereign corpus TTL key subjects use only urn/ni identifiers or pinned public namespaces" do
+      for path <- sovereign_ttl_files() do
+        text = File.read!(path)
+
+        # No inline `<http...>` subject/object IRIs outside the declared
+        # @prefix block: every full http(s) IRI in the file IS a declared
+        # prefix namespace (subjects ride prefixed names or urn:/ni: IRIs).
+        declared = declared_prefix_iris(text)
+        assert declared != [], path
+
+        http_iris = sovereign_http_iris(text)
+        assert http_iris -- declared == [], "#{path}: un-declared full http IRIs"
+
+        # any bracketed IRI scheme in the file must be http/https/urn/ni/did
+        # (did: = W3C DID Core, a pinned public scheme in the corpus profile)
+        schemes =
+          ~r/<([a-z][a-z0-9+.-]*):/
+          |> Regex.scan(text)
+          |> Enum.map(fn [_, scheme] -> scheme end)
+          |> Enum.uniq()
+
+        assert schemes -- ~w(http https urn ni did) == [],
+               "#{path}: unexpected IRI schemes #{inspect(schemes)}"
+      end
+    end
+  end
+
   # Skipped refusal tokens and why:
   #   claim_key_missing           - DurableFile.open falls back to application env
   #                                 keys; asserting absence would need Application
