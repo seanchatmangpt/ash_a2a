@@ -568,6 +568,24 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
     path
   end
 
+  # Minimal REAL status collaborator for the VsmGate live-consult legs: a
+  # hand-rolled GenServer (the court's Worker precedent -- no mock library)
+  # that answers `:status` with the exact term it was started with and
+  # changes nothing. The consult contract under test is VsmGate's; the
+  # reply payload is whatever defect the leg starts it with.
+  defmodule StatusCollab do
+    @moduledoc false
+    use GenServer
+
+    def start_link(reply), do: GenServer.start_link(__MODULE__, reply)
+
+    @impl GenServer
+    def init(reply), do: {:ok, reply}
+
+    @impl GenServer
+    def handle_call(:status, _from, reply), do: {:reply, reply, reply}
+  end
+
   # --- COURT-07 simulated quiet-host burn-in (W-C3 lane L4-BURNIN-SIM) -----
 
   describe "BurnIn.Soak deterministic quiet-host burn-in" do
@@ -640,13 +658,16 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
 
   # --- COURT-11 W-FM VSM gate (W-FM lane L4-FM-VSM) -------------------------
   # PRD capability 5 + DoD gate 6 semantics (ARDPRD_FM_REVOPS_ENGINE.md): the
-  # pure operator admission gate -- circuit-breaker precheck, the
+  # operator admission gate -- circuit-breaker precheck (inert state atom, or
+  # a live :breaker_pid consult of a real AshPPlan.Breaker), the
   # Tai.Planes-mirrored dual-plane clock law (fixed UTC-8 Pacific; Sat/Sun
   # hold for :system5_explore; :autonomous_hardening admits 24/7), and the
   # Little's Law operator WIP ceiling (default 1). Every refusal law is
   # witnessed as a single-defect flip of an admitted control through the
-  # same public admit/2. Injected December PST-safe instants only; the
-  # module is pure -- no process, no clock read, no sleep, no mock.
+  # same public admit/2. Injected December PST-safe instants only; the atom
+  # form is pure -- no process, no clock read, no sleep, no mock -- while the
+  # live pid form performs exactly one read-only GenServer.call(pid, :status)
+  # against the real breaker (still no clock read, no sleep, no mock).
 
   describe "AshA2A.FM.VsmGate (PRD capability 5, DoD gate 6)" do
     alias AshA2A.FM.VsmGate
@@ -778,6 +799,146 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
                  now: @weekday,
                  wip_ceiling: 1.5
                )
+    end
+
+    test "a live closed breaker pid admits through the same admit/2 (positive)" do
+      # Real AshPPlan.Breaker started WITHOUT :name: an anonymous pid
+      # consult, no registry coupling.
+      {:ok, breaker} = AshPPlan.Breaker.start_link(policy: %{gate_cpu: 1})
+
+      # Precondition pin on the real machine state before the consult.
+      assert %{state: :closed} = AshPPlan.Breaker.status(breaker)
+
+      assert {:ok, %{plane: :autonomous_hardening, pt_date: ~D[2026-12-15]}} =
+               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
+                 now: @weekday,
+                 breaker_pid: breaker
+               )
+
+      # The consult is read-only: the breaker is still CLOSED, unchanged.
+      assert %{state: :closed} = AshPPlan.Breaker.status(breaker)
+
+      :ok = GenServer.stop(breaker, :normal)
+    end
+
+    test "a live OPEN_TRIPPED breaker pid refuses with live state + pid provenance (RED WITNESS)" do
+      {:ok, breaker} = AshPPlan.Breaker.start_link(policy: %{gate_cpu: 1}, r_max: 5, cool_down: 5)
+
+      # Drive the REAL state machine to OPEN_TRIPPED (the soak.ex driving
+      # pattern): exact-integer cost 2 against exact ceiling 1 trips
+      # atomically (HWC-E008, :blast_radius_ceiling_breach).
+      t0 = 1_765_833_600
+
+      assert {:error, %{reason: :blast_radius_ceiling_breach, breaker_state: :open_tripped}} =
+               AshPPlan.Breaker.admit(breaker, %{gate_cpu: 2}, now: t0)
+
+      # The consult sees the live machine state, not a passed-in atom.
+      assert %{state: :open_tripped} = AshPPlan.Breaker.status(breaker)
+
+      assert {:error, refusal} =
+               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
+                 now: @weekday,
+                 breaker_pid: breaker
+               )
+
+      assert {refusal.reason, refusal.breaker, refusal.breaker_pid} ==
+               {:breaker_open_tripped, :open_tripped, breaker}
+
+      # Control: the SAME request without the live consult admits, so only
+      # the live trip can be the refusing law (single-defect flip of the
+      # positive leg above).
+      assert {:ok, %{plane: :autonomous_hardening}} =
+               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0}, now: @weekday)
+
+      :ok = GenServer.stop(breaker, :normal)
+    end
+
+    test "a live HALF_OPEN_PROBE consult refuses fail-closed (RED WITNESS)" do
+      # Through the real AshPPlan.Breaker this state is unobservable to a
+      # blocking consult (the probe runs inside the breaker's own
+      # handle_call, so a queued :status is answered only after the probe
+      # resolves) -- the deterministic witness is the real, spec-shaped
+      # status collaborator carrying the machine's half-open state atom.
+      {:ok, collab} = StatusCollab.start_link(%{state: :half_open_probe})
+
+      assert {:error, probe_refusal} =
+               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
+                 now: @weekday,
+                 breaker_pid: collab
+               )
+
+      assert probe_refusal.reason == :breaker_probe_in_flight
+      assert probe_refusal.breaker == :half_open_probe
+      assert probe_refusal.breaker_pid == collab
+
+      :ok = GenServer.stop(collab, :normal)
+    end
+
+    test "a malformed live status reply is a typed refusal (RED WITNESS)" do
+      # The same real collaborator carrying the two malformed payload
+      # classes of the consult contract: a non-map term, then a map without
+      # a known :state. Both refuse typed, with the full reply as :value.
+      {:ok, garbage_atom} = StatusCollab.start_link(:garbage_status)
+      {:ok, garbage_map} = StatusCollab.start_link(%{breaker_id: "c11_collab", replies: 0})
+
+      assert {:error, malformed} =
+               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
+                 now: @weekday,
+                 breaker_pid: garbage_atom
+               )
+
+      assert {malformed.reason, malformed.field, malformed.value} ==
+               {:canonical_type_forbidden, :breaker_pid, :garbage_status}
+
+      assert {:error, malformed} =
+               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
+                 now: @weekday,
+                 breaker_pid: garbage_map
+               )
+
+      assert malformed.value == %{breaker_id: "c11_collab", replies: 0}
+
+      # The :breaker_pid type law itself: nil-or-pid; anything else refuses
+      # before any process is contacted (no collaborator needed).
+      assert {:error, typed} =
+               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
+                 now: @weekday,
+                 breaker_pid: "open"
+               )
+
+      assert {typed.reason, typed.field, typed.value} ==
+               {:canonical_type_forbidden, :breaker_pid, "open"}
+
+      :ok = GenServer.stop(garbage_atom, :normal)
+      :ok = GenServer.stop(garbage_map, :normal)
+    end
+
+    test "both breaker opts at one call site refuse as an ambiguous source (RED WITNESS)" do
+      # A live CLOSED breaker that would ADMIT through the consult is
+      # refused instead: source selection runs fail-closed before any
+      # process is contacted.
+      {:ok, breaker} = AshPPlan.Breaker.start_link(policy: %{gate_cpu: 1})
+
+      assert {:error, ambiguous} =
+               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
+                 now: @weekday,
+                 breaker: :open,
+                 breaker_pid: breaker
+               )
+
+      assert {ambiguous.reason, ambiguous.law} == {:fm_clip, :ambiguous_breaker_source}
+
+      # :closed is still an atom form: both opts is the same ambiguity.
+      assert {:error, ambiguous} =
+               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
+                 now: @weekday,
+                 breaker: :closed,
+                 breaker_pid: breaker
+               )
+
+      assert {ambiguous.reason, ambiguous.law} == {:fm_clip, :ambiguous_breaker_source}
+
+      :ok = GenServer.stop(breaker, :normal)
     end
   end
 end

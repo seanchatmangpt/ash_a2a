@@ -27,7 +27,7 @@ defmodule AshA2A.FM.VsmGate do
   @open_breaker_states [:open, :open_tripped]
 
   @moduledoc """
-  FM capability 5 / DoD gate 6 -- the pure VSM operator admission gate.
+  FM capability 5 / DoD gate 6 -- the VSM operator admission gate.
 
   PRD capability 5 (Autonomic Cybernetic FM RevOps Engine): the VSM loop
   "enforces Little's Law WIP ceilings ... and trips fail-closed circuit
@@ -35,16 +35,40 @@ defmodule AshA2A.FM.VsmGate do
   `operator_wip_ceiling = 1` for the autonomous loop. This module is the
   fail-closed admission classifier for that loop's operator station.
 
-  `admit/2` is a pure function of its arguments: the clock is injected
+  Two call forms. The default ATOM FORM (the `:breaker` state atom, default
+  `:closed`) is a pure function of its arguments: the clock is injected
   (`:now`, a `DateTime`), no wall-clock read, no process, no
-  `Process.sleep`, no side effect anywhere. Three behavioural laws are
-  evaluated in a deterministic order, first refusal wins:
+  `Process.sleep`, no side effect anywhere. The LIVE FORM (`:breaker_pid`)
+  additionally performs exactly ONE read-only `GenServer.call(pid, :status)`
+  -- no wall-clock read, no `Process.sleep`, no state transition on the
+  consulted server (an AshPPlan.Breaker, or any process answering `:status`
+  with a map carrying a known `:state`); a dead pid exits (let-it-crash).
+  In both forms the type laws below run BEFORE any process is contacted.
 
-  1. **Circuit-breaker precheck** -- a passed-in breaker state atom refuses
-     while tripped: `:open` (the FM contract's spelling) and `:open_tripped`
-     (the AshPPlan.Breaker open state witnessed by the BurnIn.Soak legs of
-     court 11) refuse with the existing `:breaker_open_tripped` atom;
-     `:closed` (the default: an absent breaker is no trip signal) admits.
+  REENTRANCY LAW (RFC-HWC-0001 §3.2): `admit/2` with `:breaker_pid` must
+  NEVER run inside the consulted breaker process itself -- e.g. as that
+  breaker's probe MFA, where a `GenServer.call` to self deadlocks. A probe
+  collaborator consults this gate in ATOM form only.
+
+  Three behavioural laws are evaluated in a deterministic order, first
+  refusal wins:
+
+  1. **Circuit-breaker precheck** -- atom form: a passed-in breaker state
+     atom refuses while tripped: `:open` (the FM contract's spelling) and
+     `:open_tripped` (the AshPPlan.Breaker open state witnessed by the
+     BurnIn.Soak legs of court 11) refuse with the existing
+     `:breaker_open_tripped` atom; `:closed` (the default: an absent
+     breaker is no trip signal) admits. Live form: the single `:status`
+     reply maps onto the same vocabulary -- `:closed` admits,
+     `:open_tripped` refuses `:breaker_open_tripped` carrying the live
+     state and the consulted pid as provenance, `:half_open_probe` refuses
+     fail-closed with `:breaker_probe_in_flight`; any other reply (a
+     non-map, a map without a known `:state`, or an unknown state atom --
+     `:open` is atom-form-only vocabulary) is a malformed consult and
+     refuses `:canonical_type_forbidden` with the reply as `:value`.
+     Passing both the `:breaker` and `:breaker_pid` opts at one call site
+     is an ambiguous source, refused fail-closed with
+     `{:error, %{reason: :fm_clip, law: :ambiguous_breaker_source, ...}}`.
   2. **Dual-plane clock law** -- mirrors the pinned Tai.Planes semantics.
      This module documents and reimplements the Tai.Planes verdict law as a
      pure local function; it does NOT import or depend on the tai repo.
@@ -69,10 +93,13 @@ defmodule AshA2A.FM.VsmGate do
   other non-DateTime is `:canonical_type_forbidden`); `:active_wip` must be
   an exact non-negative integer and `:wip_ceiling` an exact positive
   integer (floats refuse with `:canonical_float_forbidden` per the
-  consequence_kernel exact-integer law). Every `:reason` atom is existing
-  vocabulary: the interim FM band symbols, `:bcr_e018`,
-  `:breaker_open_tripped`, and the canonical_* atoms. Zero new wire codes,
-  zero private HTTP IRIs, zero DCAT, zero Ash signals.
+  consequence_kernel exact-integer law); `:breaker_pid` must be `nil` (the
+  default) or a pid, else the typed `:canonical_type_forbidden` refusal.
+  Every `:reason` atom is existing vocabulary: the interim FM band symbols,
+  `:bcr_e018`, `:breaker_open_tripped`, `:breaker_probe_in_flight` (the
+  consulted AshPPlan.Breaker's registered half-open atom, imported from the
+  composed system's own refusal vocabulary), and the canonical_* atoms.
+  Zero new wire codes, zero private HTTP IRIs, zero DCAT, zero Ash signals.
 
   A non-map request or non-list opts raises `FunctionClauseError`
   (let-it-crash; the supervisor owns retries).
@@ -91,10 +118,16 @@ defmodule AshA2A.FM.VsmGate do
 
   @typedoc """
   Gate options: the injected clock (`:now`, required), the breaker precheck
-  state (default `:closed`), an explicit exact-integer WIP ceiling override
-  (default #{@default_wip_ceiling}, the DoD gate-6 constant).
+  state (default `:closed`), a live breaker pid (default `nil`; performs
+  exactly one read-only `:status` consult), and an explicit exact-integer
+  WIP ceiling override (default #{@default_wip_ceiling}, the DoD gate-6
+  constant).
   """
-  @type opt :: {:now, DateTime.t()} | {:breaker, breaker_state()} | {:wip_ceiling, pos_integer()}
+  @type opt ::
+          {:now, DateTime.t()}
+          | {:breaker, breaker_state()}
+          | {:breaker_pid, pid()}
+          | {:wip_ceiling, pos_integer()}
 
   @typedoc "Admission report: the plane admitted and the Pacific-time date observed."
   @type admission :: %{plane: plane(), pt_date: Date.t()}
@@ -106,11 +139,25 @@ defmodule AshA2A.FM.VsmGate do
   @type verdict :: {:ok, admission()} | {:error, refusal()}
 
   @doc """
-  Pure dual-law VSM operator admission gate.
+  Dual-law VSM operator admission gate (the atom form pure; the
+  `:breaker_pid` form performs exactly one read-only `:status` consult).
 
   Laws in evaluation order (first refusal wins): type laws (clock, plane,
-  breaker state, exact integers) -> circuit-breaker precheck -> dual-plane
-  clock law -> operator WIP ceiling. See the moduledoc for each law.
+  breaker source, exact integers) -> circuit-breaker precheck (atom form)
+  or the single live `:status` consult (pid form) -> dual-plane clock law
+  -> operator WIP ceiling. See the moduledoc for each law, for the live
+  reply mapping, and for the reentrancy law: never run the `:breaker_pid`
+  form inside the consulted breaker's own probe MFA.
+
+  The live form consults the pid exactly once, after every type law has
+  passed: the reply must be a map whose `:state` is `:closed` (admit),
+  `:open_tripped` (refuse `:breaker_open_tripped` with the live state and
+  the pid as provenance) or `:half_open_probe` (refuse
+  `:breaker_probe_in_flight`); any other reply refuses
+  `:canonical_type_forbidden` with the full reply as `:value`. Passing both
+  `:breaker` and `:breaker_pid` opts refuses
+  `{:error, %{reason: :fm_clip, law: :ambiguous_breaker_source, ...}}`
+  before any process is contacted.
 
   Returns `{:ok, %{plane: plane, pt_date: date}}` on admission -- `:pt_date`
   is the Pacific-time calendar date observed at the injected instant (fixed
@@ -159,14 +206,19 @@ defmodule AshA2A.FM.VsmGate do
     plane = Map.get(request, :plane)
     active_wip = Map.get(request, :active_wip)
     breaker = Keyword.get(opts, :breaker, :closed)
+    breaker_pid = Keyword.get(opts, :breaker_pid)
+
+    both_breaker_opts? =
+      Keyword.has_key?(opts, :breaker) and Keyword.has_key?(opts, :breaker_pid)
+
     wip_ceiling = Keyword.get(opts, :wip_ceiling, @default_wip_ceiling)
 
     with :ok <- clock_law(now),
          :ok <- atom_field_law(:plane, plane, @planes),
-         :ok <- atom_field_law(:breaker, breaker, @breaker_states),
+         :ok <- breaker_source_law(breaker, breaker_pid, both_breaker_opts?),
          :ok <- int_field_law(:active_wip, active_wip, 0),
          :ok <- int_field_law(:wip_ceiling, wip_ceiling, 1),
-         :ok <- breaker_precheck(breaker),
+         :ok <- breaker_law(breaker, breaker_pid),
          :ok <- quiet_window_law(plane, now),
          :ok <- wip_ceiling_law(active_wip, wip_ceiling) do
       {:ok, %{plane: plane, pt_date: pt_date(now)}}
@@ -254,6 +306,49 @@ defmodule AshA2A.FM.VsmGate do
 
   defp breaker_precheck(state) when state in @open_breaker_states do
     {:error, %{reason: :breaker_open_tripped, breaker: state}}
+  end
+
+  # Type law for both breaker opts, evaluated before any process is
+  # contacted: the inert atom form and the live pid form are exclusive
+  # sources -- both opts at one call site is an ambiguous source, refused
+  # fail-closed; a live source must be a pid (nil = the atom form); an atom
+  # source must be in the pinned @breaker_states vocabulary.
+  defp breaker_source_law(_breaker, _breaker_pid, true),
+    do: {:error, %{reason: :fm_clip, law: :ambiguous_breaker_source}}
+
+  defp breaker_source_law(breaker, nil, false),
+    do: atom_field_law(:breaker, breaker, @breaker_states)
+
+  defp breaker_source_law(_breaker, breaker_pid, false) when is_pid(breaker_pid), do: :ok
+
+  defp breaker_source_law(_breaker, breaker_pid, false),
+    do: {:error, %{reason: :canonical_type_forbidden, field: :breaker_pid, value: breaker_pid}}
+
+  # Law 1 -- circuit-breaker precheck, dispatched on the source form. Atom
+  # form: the pinned precheck vocabulary above, unchanged. Live form:
+  # exactly ONE read-only :status consult of the given pid, mapped onto the
+  # same vocabulary; anything outside the live contract (`:closed`,
+  # `:open_tripped`, `:half_open_probe`) is a malformed reply and refuses
+  # typed, fail-closed. Never called from inside the consulted breaker's
+  # own process (reentrancy law, see the moduledoc).
+  defp breaker_law(breaker, nil), do: breaker_precheck(breaker)
+
+  defp breaker_law(_breaker, breaker_pid) when is_pid(breaker_pid) do
+    case GenServer.call(breaker_pid, :status) do
+      %{state: :closed} ->
+        :ok
+
+      %{state: :open_tripped} ->
+        {:error,
+         %{reason: :breaker_open_tripped, breaker: :open_tripped, breaker_pid: breaker_pid}}
+
+      %{state: :half_open_probe} ->
+        {:error,
+         %{reason: :breaker_probe_in_flight, breaker: :half_open_probe, breaker_pid: breaker_pid}}
+
+      status ->
+        {:error, %{reason: :canonical_type_forbidden, field: :breaker_pid, value: status}}
+    end
   end
 
   # Law 2 -- dual-plane clock law (mirrors Tai.Planes, import-free):
