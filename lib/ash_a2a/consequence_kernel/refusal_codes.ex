@@ -85,7 +85,9 @@ defmodule AshA2A.ConsequenceKernel.RefusalCodes do
     # W-C2 lane L2-HOR-PIPELINE HumanOracle dossier boundary atoms (additive;
     # keyword-form rows after the =>-form rows per map-literal grammar)
     dossier_size_not_768: :blocked_invalid,
-    dossier_vault_spill: :blocked_integrity
+    dossier_vault_spill: :blocked_integrity,
+    # WAVE_R2 R2-C2 RFC-CONFIGSEC-0001 zero-disk Merkle loader refusal
+    configsec_ambient_bypass_refused: :blocked_policy
   }
   def rows, do: @rows
   def codes, do: Map.keys(@rows)

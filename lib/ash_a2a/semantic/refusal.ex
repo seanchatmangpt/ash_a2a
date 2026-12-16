@@ -187,6 +187,7 @@ defmodule AshA2A.Semantic.Refusal do
     zero_custom: :refused_rule,
     horizon_trap: :refused_bounds,
     custody_breach: :refused_consequence,
+    configsec_ambient_bypass_refused: :refused_profile,
     # --- email / inbound-channel codes ---
     ambiguous: :refused_structure,
     bad_token: :refused_identity,

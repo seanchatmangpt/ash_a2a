@@ -1037,4 +1037,78 @@ defmodule AshA2A.WaveR1ConformanceTest do
       assert {:error, :"0xE847"} == Ingress.check_affordance(pinned_affordances, %{action: "tool.unregistered", task_state: :working})
     end
   end
+
+  describe "WAVE_R2 R2-C2: RFC-CONFIGSEC-0001 MerkleLoader (RW-8, RW-9, RW-10)" do
+    alias AshA2A.ConfigSec.MerkleLoader
+
+    @manifests [
+      "/Users/sac/sjira/manifests/revops-fm-limiter.toml",
+      "/Users/sac/sjira/manifests/compliance.toml"
+    ]
+
+    test "Green: boots strictly from ggen-verified Merkle-DAG projections in RAM (disk_octets_written == 0)" do
+      assert {:ok, loaded} = MerkleLoader.load_verified(@manifests)
+      assert loaded.disk_octets_written == 0
+      assert loaded.horizon_root_mode == "SHA-512-CHAIN-PHASE0"
+      assert String.starts_with?(loaded.merkle_root_ni, "ni:///sha-512;")
+      assert byte_size(loaded.merkle_root_ni) == 100
+      assert length(loaded.entries) == 2
+
+      # Re-verifying with pinned expected_root_ni and expected_leaves succeeds byte-identically
+      leaves = Map.new(loaded.entries, &{&1.name, &1.leaf_ni})
+      assert {:ok, loaded2} =
+               MerkleLoader.load_verified(@manifests,
+                 expected_root_ni: loaded.merkle_root_ni,
+                 expected_leaves: leaves
+               )
+      assert loaded2.merkle_root_ni == loaded.merkle_root_ni
+    end
+
+    test "RW-8 (0xE811): 1-byte tamper on projected compliance.toml or revops-fm-limiter.toml refuses immediately" do
+      base = "/tmp/rw8_configsec_#{System.unique_integer([:positive])}"
+      m_dir = Path.join(base, "manifests")
+      o_dir = Path.join(base, "ontologies/rfc_configsec_0001")
+      tampered_comp = Path.join(m_dir, "compliance.toml")
+      try do
+        File.mkdir_p!(m_dir)
+        File.mkdir_p!(o_dir)
+        File.ln_s!("/Users/sac/sjira/ontologies/rfc_configsec_0001/CONFIGSEC.ttl", Path.join(o_dir, "CONFIGSEC.ttl"))
+        File.ln_s!("/Users/sac/sjira/ontologies/rfc_configsec_0001/CONFIGSEC.shapes.ttl", Path.join(o_dir, "CONFIGSEC.shapes.ttl"))
+        orig = File.read!("/Users/sac/sjira/manifests/compliance.toml")
+        mutated = String.replace(orig, "zero_disk_custody = true", "zero_disk_custody = fals", global: false)
+        assert mutated != orig
+        File.write!(tampered_comp, mutated)
+
+        assert {:error, :"0xE811"} == MerkleLoader.load_verified([tampered_comp])
+      after
+        File.rm(tampered_comp)
+        File.rm(Path.join(o_dir, "CONFIGSEC.ttl"))
+        File.rm(Path.join(o_dir, "CONFIGSEC.shapes.ttl"))
+        File.rmdir(m_dir)
+        File.rmdir(o_dir)
+        File.rmdir(Path.join(base, "ontologies"))
+        File.rmdir(base)
+      end
+    end
+
+    test "RW-9: ambient env var or unsealed sidecar config refuses fail-closed" do
+      assert {:error, :configsec_ambient_bypass_refused} ==
+               MerkleLoader.load_verified(@manifests, ambient_env: %{"FM_OVERRIDE" => "1"})
+
+      assert {:error, :configsec_ambient_bypass_refused} ==
+               MerkleLoader.load_verified(@manifests, sidecar_paths: ["/tmp/unsealed.env"])
+
+      assert RefusalCodes.known?(:configsec_ambient_bypass_refused)
+      assert Refusal.classify(:configsec_ambient_bypass_refused) == :refused_profile
+    end
+
+    test "RW-10 (0xE811): altered leaf hash in Merkle DAG halts root verification" do
+      assert {:ok, loaded} = MerkleLoader.load_verified(@manifests)
+      bogus_leaf = "ni:///sha-512;" <> String.duplicate("A", 86)
+      leaves = loaded.entries |> Map.new(&{&1.name, &1.leaf_ni}) |> Map.put("compliance.toml", bogus_leaf)
+
+      assert {:error, :"0xE811"} == MerkleLoader.load_verified(@manifests, expected_leaves: leaves)
+      assert {:error, :"0xE811"} == MerkleLoader.load_verified(@manifests, expected_root_ni: bogus_leaf)
+    end
+  end
 end
