@@ -232,4 +232,115 @@ defmodule AshA2A.Courts.TaskStoreStateMachineCourtTest do
       assert length(:ets.all()) - before_tables == 0
     end
   end
+
+  describe "COURT-06/L2: HumanOracle PreCall firewall + Dossier 768B boundary (RFC-HOR-0001 Waves 1-2)" do
+    alias AshA2A.ConsequenceKernel.RefusalCodes
+    alias AshA2A.HumanOracle.{Dossier, PreCall}
+
+    doctest AshA2A.HumanOracle.PreCall
+    doctest AshA2A.HumanOracle.Dossier
+
+    @base_request %{
+      entity_lei: "5493001KJTIIGC8Y1R12",
+      statute_oid: "urn:oid:2.999.stat.PL119_21_170f8",
+      amount_minor_units: 25_000_000,
+      direct_firm_fee_cents: 150_000
+    }
+
+    defp hor_req(overrides \\ %{}), do: Map.merge(@base_request, overrides)
+
+    test "firewall admits a complete exact-integer request within the direct-firm budget at zero human cost" do
+      assert {:ok, intent} = PreCall.firewall(hor_req())
+      assert intent.wave == 1
+      assert intent.admitted_intent == @base_request
+      assert intent.budget_cap_minor_units == 500_000
+      assert intent.pages_sent == 0
+      assert intent.oracle_spend_minor_units == 0
+      assert {:ok, :blocked_invalid} = RefusalCodes.classify(:hor_e001)
+    end
+
+    test "RED WITNESS: malformed requests refuse hor_e001 naming the field before any oracle dispatch" do
+      assert {:error,
+              %{
+                code: :hor_e001,
+                field: :statute_oid,
+                reason: :missing_required_field,
+                pages_sent: 0,
+                oracle_spend_minor_units: 0
+              }} = PreCall.firewall(Map.delete(@base_request, :statute_oid))
+
+      assert {:error, %{code: :hor_e001, field: :direct_firm_fee_cents, reason: :float_forbidden}} =
+               PreCall.firewall(hor_req(%{direct_firm_fee_cents: 150_000.0}))
+
+      assert {:error, %{code: :hor_e001, field: :amount_minor_units, reason: :not_exact_integer}} =
+               PreCall.firewall(hor_req(%{amount_minor_units: "25000000"}))
+
+      assert {:error, %{code: :hor_e001, field: nil, reason: :request_not_a_map}} =
+               PreCall.firewall("nope")
+    end
+
+    test "RED WITNESS: integer conservation breach refuses hor_e001" do
+      assert {:error, %{code: :hor_e001, reason: :fee_exceeds_amount}} =
+               PreCall.firewall(hor_req(%{direct_firm_fee_cents: 25_000_001}))
+
+      assert {:error, %{code: :hor_e001, reason: :amount_not_positive}} =
+               PreCall.firewall(hor_req(%{amount_minor_units: 0}))
+    end
+
+    test "RED WITNESS: over-budget direct-firm fee refuses hor_e001 at the default cap; a raised cap admits" do
+      assert {:error,
+              %{
+                code: :hor_e001,
+                field: :direct_firm_fee_cents,
+                reason: :direct_firm_budget_exceeded,
+                pages_sent: 0,
+                oracle_spend_minor_units: 0
+              }} = PreCall.firewall(hor_req(%{direct_firm_fee_cents: 900_000}))
+
+      assert {:ok, %{budget_cap_minor_units: 1_000_000}} =
+               PreCall.firewall(hor_req(%{direct_firm_fee_cents: 900_000}),
+                 budget_cap_minor_units: 1_000_000
+               )
+    end
+
+    test "dossier projects the admitted intent into a real 768-byte envelope with a canonical ni digest, deterministically" do
+      {:ok, intent} = PreCall.firewall(hor_req())
+
+      assert {:ok, dossier} = Dossier.project(intent.admitted_intent)
+      assert dossier.byte_length == 768
+      assert byte_size(dossier.envelope) == 768
+      assert byte_size(dossier.dossier_digest) == 100
+      assert String.starts_with?(dossier.dossier_digest, "ni:///sha-512;")
+      assert dossier.byte_length == byte_size(dossier.envelope)
+
+      assert {:ok, again} = Dossier.project(intent.admitted_intent)
+      assert again.envelope == dossier.envelope
+      assert again.dossier_digest == dossier.dossier_digest
+
+      assert {:ok, :blocked_invalid} = RefusalCodes.classify(:dossier_size_not_768)
+      assert {:ok, :blocked_integrity} = RefusalCodes.classify(:dossier_vault_spill)
+    end
+
+    test "RED WITNESS: 767/769 byte boundary demands and oversize payloads refuse :dossier_size_not_768" do
+      {:ok, intent} = PreCall.firewall(hor_req())
+
+      assert {:error, :dossier_size_not_768} = Dossier.project(intent.admitted_intent, byte_size: 767)
+      assert {:error, :dossier_size_not_768} = Dossier.project(intent.admitted_intent, byte_size: 769)
+
+      assert {:error, :dossier_size_not_768} =
+               Dossier.project(%{bulk: String.duplicate("x", 4096)})
+    end
+
+    test "RED WITNESS: vault attachments spill and float facts refuse fail-closed" do
+      {:ok, intent} = PreCall.firewall(hor_req())
+
+      assert {:error, :dossier_vault_spill} =
+               Dossier.project(Map.put(intent.admitted_intent, :attachments, ["private_ledger.csv"]))
+
+      assert {:error, %{code: :bcr_e012, field: :amount_minor_units, reason: :float_forbidden}} =
+               Dossier.project(%{entity_lei: "L", amount_minor_units: 25_000_000.0})
+
+      assert {:ok, :blocked_invalid} = RefusalCodes.classify(:bcr_e012)
+    end
+  end
 end

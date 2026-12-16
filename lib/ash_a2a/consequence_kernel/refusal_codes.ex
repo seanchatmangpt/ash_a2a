@@ -65,7 +65,11 @@ defmodule AshA2A.ConsequenceKernel.RefusalCodes do
     bcr_e022: :blocked_state,
     bcr_e023: :blocked_evidence,
     bcr_e024: :blocked_invalid,
-    bcr_e025: :blocked_integrity
+    bcr_e025: :blocked_integrity,
+    # W-C2 lane L2-HOR-PIPELINE HumanOracle dossier boundary atoms (additive;
+    # keyword-form rows after the =>-form rows per map-literal grammar)
+    dossier_size_not_768: :blocked_invalid,
+    dossier_vault_spill: :blocked_integrity
   }
   def rows, do: @rows
   def codes, do: Map.keys(@rows)

@@ -980,4 +980,104 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
                )
     end
   end
+
+  describe "COURT-07/L2: HumanOracle Quorum k-of-n reconcile + TTL classifier (RFC-HOR-0001 Waves 3-5)" do
+    alias AshA2A.Genesis.DigestCanon
+    alias AshA2A.HumanOracle.Quorum
+
+    doctest AshA2A.HumanOracle.Quorum
+
+    @cpa "did:key:z6MkhL2CpaOracle"
+    @esq "did:key:z6MkhL2AttorneyOracle"
+
+    defp dni(seed) do
+      {:ok, ni} =
+        DigestCanon.encode_canon(:crypto.hash(:sha512, "c07-l2-dossier-" <> Integer.to_string(seed)))
+
+      ni
+    end
+
+    defp verdict(did, kind, digest, extra \\ %{}) do
+      Map.merge(%{did: did, verdict: kind, dossier_digest: digest}, extra)
+    end
+
+    test "2-of-2 distinct-did unanimity over one dossier digest attests approved with a Phase-0 receipt" do
+      digest = dni(1)
+
+      assert {:ok, :attest_approved, receipt} =
+               Quorum.reconcile([verdict(@cpa, :approved, digest), verdict(@esq, :approved, digest)],
+                 k: 2
+               )
+
+      assert receipt.outcome == :attest_approved
+      assert receipt.dossier_digest == digest
+      assert receipt.quorum_required_k == 2
+      assert receipt.signer_dids == [@cpa, @esq]
+      assert receipt.receipt_profile == "SHA-512-CHAIN-PHASE0"
+      assert receipt.domain_separator == "RFC-HOR-0001|ORACLE-RECEIPT|v1|"
+      assert receipt.hardware_hsm_present == false
+      assert receipt.lease_epoch_delta == 1
+    end
+
+    test "RED WITNESS: split quorum refuses :quorum_contradiction_halted preserving the structured counter_bound" do
+      digest = dni(2)
+
+      split = [
+        verdict(@cpa, :approved, digest),
+        verdict(@esq, :counter_bound, digest, %{counter_bound: %{missing_form: "IRC_170f8_CWA"}})
+      ]
+
+      assert {:error,
+              %{
+                outcome: :quorum_contradiction_halted,
+                counter_bound: %{missing_form: "IRC_170f8_CWA"},
+                domain_separator: "RFC-HOR-0001|NON-ATTESTATION|v1|",
+                lease_epoch_delta: 0
+              }} = Quorum.reconcile(split, k: 2)
+    end
+
+    test "RED WITNESS: fewer than k distinct dids over one digest refuses :quorum_unmet" do
+      digest = dni(3)
+
+      assert {:error, %{outcome: :quorum_unmet, distinct_signer_dids: 1, quorum_required_k: 2}} =
+               Quorum.reconcile(
+                 [verdict(@cpa, :approved, digest), verdict(@cpa, :approved, digest)],
+                 k: 2
+               )
+
+      assert {:error, %{outcome: :quorum_unmet, distinct_signer_dids: 1}} =
+               Quorum.reconcile([verdict(@esq, :approved, digest)], k: 2)
+    end
+
+    test "RED WITNESS: verdicts binding different dossier digests fail closed as contradiction" do
+      digest_a = dni(4)
+      digest_b = dni(5)
+
+      assert {:error, %{outcome: :quorum_contradiction_halted, reason: :dossier_digest_mismatch}} =
+               Quorum.reconcile(
+                 [verdict(@cpa, :approved, digest_a), verdict(@esq, :approved, digest_b)],
+                 k: 2
+               )
+    end
+
+    test "RED WITNESS: TTL bounds [60..604800] fail closed and expiry classifies :expired_denied" do
+      assert :ok = Quorum.validate_ttl(60)
+      assert :ok = Quorum.validate_ttl(604_800)
+      assert {:error, %{code: :hor_e005, reason: :ttl_out_of_bounds}} = Quorum.validate_ttl(59)
+      assert {:error, %{code: :hor_e005, reason: :ttl_out_of_bounds}} = Quorum.validate_ttl(604_801)
+      assert {:error, %{code: :hor_e005, reason: :float_forbidden}} = Quorum.validate_ttl(86_400.0)
+
+      assert {:error, %{code: :hor_e005, field: :evaluated_at_utc_sec, reason: :missing_required_field}} =
+               Quorum.classify_outcome(1_000, ttl_sec: 86_400)
+
+      assert {:error, %{code: :hor_e005, reason: :ttl_out_of_bounds}} =
+               Quorum.classify_outcome(1_000, evaluated_at_utc_sec: 1_100, ttl_sec: 59)
+
+      assert :expired_denied =
+               Quorum.classify_outcome(1_000, evaluated_at_utc_sec: 1_000 + 86_400, ttl_sec: 86_400)
+
+      assert :input_required_parked =
+               Quorum.classify_outcome(1_000, evaluated_at_utc_sec: 1_000 + 86_399, ttl_sec: 86_400)
+    end
+  end
 end

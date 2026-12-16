@@ -761,4 +761,137 @@ defmodule AshA2A.Courts.LangsecWireQuarantineCourtTest do
 
     assert [{2, :unsafe_atom, _}, {3, :unsafe_binary_to_term, _}] = scan_source(source)
   end
+
+  # -- BCR Airlock: zero-persuasion detachment intake + outbound anti-solicitation --
+  #
+  # RFC-BCR-0001 base sections (Level 2 BCR-DETACHMENT-AIRLOCK), W-C2 lane
+  # L4-BCR-AIRLOCK. Pure gate: the park state is passed, the clock is injected.
+
+  describe "BCR Airlock: detachment intake and outbound anti-solicitation (RFC-BCR-0001)" do
+    alias AshA2A.BCR.Airlock
+    alias AshA2A.Genesis.DigestCanon
+
+    @detached %{
+      counterparty: "did:example:counterparty1",
+      authority: true,
+      cutover: true,
+      advisors: true,
+      commercial: true
+    }
+
+    @attached %{@detached | advisors: false}
+
+    test "4/4 Equal Business Stature admits detached_ready" do
+      assert Airlock.intake(@detached, %{}) == {:ok, :detached_ready}
+    end
+
+    test "red witness: 3/4 is terminally parked with the exact failed_points list" do
+      assert {:error,
+              %{
+                outcome: :attached_parked,
+                refusal: :bcr_e007,
+                failed_points: [:advisors]
+              }} = Airlock.intake(@attached, %{})
+
+      # two failed points are listed exactly and in gate order, never collapsed
+      two_down = %{@detached | cutover: false, commercial: "not a boolean"}
+      assert {:error, %{failed_points: [:cutover, :commercial], refusal: :bcr_e007}} =
+               Airlock.intake(two_down, %{})
+
+      # a float answer is a typed precision refusal, never a stature answer
+      assert {:error, %{refusal: :bcr_e012}} = Airlock.intake(%{@detached | authority: 1.5}, %{})
+    end
+
+    test "red witness: park-once law — the second outreach attempt refuses BCR-E007 with zero retries" do
+      assert {:error, %{outcome: :attached_parked}} = Airlock.intake(@attached, %{})
+
+      # first park records exactly one terminal notice
+      assert {:ok, parked} = Airlock.park_once(%{}, @attached)
+      assert parked["did:example:counterparty1"] == %{
+               outcome: :attached_parked,
+               refusal: :bcr_e007,
+               notices: 1,
+               retries: 0
+             }
+
+      # a second park_once for the same counterparty refuses
+      assert Airlock.park_once(parked, @attached) == {:error, :bcr_e007}
+
+      # a second intake through the parked state refuses with the exhausted shape
+      assert {:error,
+              %{
+                refusal: :bcr_e007,
+                park_once_exhausted: true,
+                notices: 1,
+                retries: 0,
+                failed_points: []
+              }} = Airlock.intake(@attached, parked)
+
+      # an even fully-detached retry through the parked state still refuses: zero retries
+      assert {:error, %{park_once_exhausted: true}} = Airlock.intake(@detached, parked)
+
+      # unparked counterparties are unaffected by another's park
+      other = %{@detached | counterparty: "did:example:counterparty2", cutover: false}
+      assert {:error, %{failed_points: [:cutover], refusal: :bcr_e007}} =
+               Airlock.intake(other, parked)
+    end
+
+    test "outbound with pull_event provenance is admitted" do
+      assert Airlock.outbound_gate(%{target: "did:example:counterparty1", provenance: :pull_event},
+               now: 1_000
+             ) == {:ok, :outbound_admitted}
+    end
+
+    test "outbound with a valid unexpired matching warm-intro token is admitted" do
+      {:ok, token_ni} = DigestCanon.encode_canon(:crypto.hash(:sha512, "warm-intro-voucher-1"))
+
+      token = %{
+        target: "did:example:counterparty1",
+        expires_at: 2_000,
+        token_ni: token_ni
+      }
+
+      assert Airlock.outbound_gate(%{target: "did:example:counterparty1", warm_intro: token},
+               now: 1_500
+             ) == {:ok, :outbound_admitted}
+    end
+
+    test "red witness: outbound with neither pull provenance nor token refuses BCR-E008" do
+      assert Airlock.outbound_gate(%{target: "did:example:counterparty1"}, now: 1_000) ==
+               {:error, :bcr_e008}
+
+      # no-provenance and no injected now must never admit
+      assert Airlock.outbound_gate(%{target: "did:example:counterparty1", provenance: :cold_blast}, []) ==
+               {:error, :bcr_e008}
+
+      assert Airlock.outbound_gate("not a delivery", now: 1_000) == {:error, :bcr_e008}
+    end
+
+    test "red witness: an expired warm-intro token refuses BCR-E008 (injected clock)" do
+      token = %{target: "did:example:counterparty1", expires_at: 2_000}
+
+      # before expiry it admits; at and past the expiry instant it refuses
+      delivery = %{target: "did:example:counterparty1", warm_intro: token}
+      assert Airlock.outbound_gate(delivery, now: 1_999) == {:ok, :outbound_admitted}
+      assert Airlock.outbound_gate(delivery, now: 2_000) == {:error, :bcr_e008}
+      assert Airlock.outbound_gate(delivery, now: 3_000) == {:error, :bcr_e008}
+
+      # a token addressed to a different target refuses even unexpired
+      misdirected = %{target: "did:example:counterparty1", warm_intro: %{token | target: "did:example:other"}}
+      assert Airlock.outbound_gate(misdirected, now: 1_000) == {:error, :bcr_e008}
+
+      # a non-integer injected clock fails closed, never guesses the wall clock
+      assert Airlock.outbound_gate(delivery, now: "soon") == {:error, :bcr_e008}
+
+      # a malformed token digest refuses even unexpired and matching
+      bad_digest = %{target: "did:example:counterparty1", expires_at: 2_000, token_ni: "zz"}
+      assert Airlock.outbound_gate(%{target: "did:example:counterparty1", warm_intro: bad_digest},
+               now: 1_000
+             ) == {:error, :bcr_e008}
+
+      # a float anywhere in the delivery is a typed BCR-E012 precision refusal
+      assert Airlock.outbound_gate(%{target: "did:example:counterparty1", fee: 1.5}, now: 1_000) ==
+               {:error, :bcr_e012}
+    end
+  end
 end

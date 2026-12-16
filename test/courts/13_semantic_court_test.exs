@@ -692,4 +692,273 @@ defmodule AshA2A.Courts.SemanticCourt13Test do
                )
     end
   end
+
+  # -- RFC-BCR-0001 A2 exact-integer executive capacity (lane L3-EHT) ------
+  # Every refusal leg mutates the ONE eligible assay from the positive leg,
+  # so each red is witnessed as a flip through the same public function.
+
+  describe "AshA2A.EHT.Capacity (RFC-BCR-0001 A2, BCR-E022..E025)" do
+    alias AshA2A.EHT.Capacity
+
+    defp eht_stations do
+      oids = [
+        "urn:oid:2.999.eht.station.StatutoryRegistry",
+        "urn:oid:2.999.eht.station.RegulatoryDisclosure",
+        "urn:oid:2.999.eht.station.JudicialDocket",
+        "urn:oid:2.999.eht.station.PublicInfrastructure"
+      ]
+
+      roots = ["root-registry", "root-disclosure", "root-docket", "root-pki"]
+
+      for {oid, root} <- Enum.zip(oids, roots) do
+        %{oid: oid, authority_root: root}
+      end
+    end
+
+    defp eht_assay(overrides \\ []) do
+      Map.merge(
+        %{
+          stations: eht_stations(),
+          l_obs: 1200,
+          u_gap: 300,
+          b_total: 3000,
+          sampled_baselines: 5,
+          total_baselines: 6,
+          delta_e_cutover: 360
+        },
+        Map.new(overrides)
+      )
+    end
+
+    test "closure_phase/1 hand-computed positives including wraparound and skew-symmetric cancellation" do
+      assert {:ok, 3000} = Capacity.closure_phase([1000, 2333, 3667])
+      assert {:ok, 10} = Capacity.closure_phase([3330, 3330, 3330])
+      assert {:ok, 0} = Capacity.closure_phase({4000, 3000, 3000})
+      assert {:ok, 0} = Capacity.closure_phase([1500, 2300, -3800])
+      assert {:ok, 5000} = Capacity.closure_phase([9999, 2, 4999])
+    end
+
+    test "closure_phase/1 refuses a float and a wrong arity with the BCR-E012-class atom" do
+      assert {:error, %{code: :bcr_e012, detail: :closure_phase_not_exact_integers}} =
+               Capacity.closure_phase([1000, 2333.5, 3667])
+
+      assert {:error, %{code: :bcr_e012, detail: :closure_phase_not_three_phases}} =
+               Capacity.closure_phase([1000, 2333])
+    end
+
+    test "closure_amplitude/1 reduces the rational pair and computes delta_bps by integer cross-multiplication" do
+      assert {:ok, %{delta_bps: 0, rational: {1, 1}}} =
+               Capacity.closure_amplitude(%{v_ij: 100, v_kl: 100, v_ik: 200, v_jl: 50})
+
+      # Same closure amplitude under entirely different absolute station gains.
+      assert {:ok, %{delta_bps: 0, rational: {1, 1}}} =
+               Capacity.closure_amplitude(%{v_ij: 600, v_kl: 350, v_ik: 210, v_jl: 1000})
+
+      # 10000*|60000-50000| / 60000 = 1666.66... -> ceiling 1667, div-based.
+      assert {:ok, %{delta_bps: 1667, rational: {6, 5}}} =
+               Capacity.closure_amplitude(%{v_ij: 300, v_kl: 200, v_ik: 250, v_jl: 200})
+    end
+
+    test "closure_amplitude/1 refuses floats and non-positive visibilities with the BCR-E012-class atom" do
+      assert {:error, %{code: :bcr_e012, detail: :closure_amplitude_not_positive_exact_integers}} =
+               Capacity.closure_amplitude(%{v_ij: 300.0, v_kl: 200, v_ik: 250, v_jl: 200})
+
+      assert {:error, %{code: :bcr_e012, detail: :closure_amplitude_not_positive_exact_integers}} =
+               Capacity.closure_amplitude(%{v_ij: 0, v_kl: 200, v_ik: 250, v_jl: 200})
+
+      assert {:error, %{code: :bcr_e012, detail: :closure_amplitude_missing_visibility_keys}} =
+               Capacity.closure_amplitude(%{v_ij: 300, v_kl: 200})
+    end
+
+    test "horizon_bounds/2 computes exact floor/ceil bounds and free-bandwidth interval" do
+      assert {:ok, bounds} =
+               Capacity.horizon_bounds(%{
+                 l_obs: 1200,
+                 u_gap: 300,
+                 b_total: 3000,
+                 sampled_baselines: 5,
+                 total_baselines: 6
+               })
+
+      assert bounds.eta_min_bps == 4000
+      # ceil(10000*1500/3000) = 5000 exactly (divisible case; the 1201 case
+      # below exercises the true ceiling path)
+      assert bounds.eta_max_bps == 5000
+      assert bounds.b_free_max == 1800
+      assert bounds.b_free_min == 1500
+
+      assert {:ok, ceil_bounds} =
+               Capacity.horizon_bounds(%{
+                 l_obs: 1201,
+                 u_gap: 300,
+                 b_total: 3000,
+                 sampled_baselines: 6,
+                 total_baselines: 6
+               })
+
+      assert ceil_bounds.eta_min_bps == 4003
+      assert ceil_bounds.eta_max_bps == 5004
+    end
+
+    test "horizon_bounds/2 admits the exact statutory cap and refuses one minute beyond it (BCR-E024)" do
+      assert {:ok, _} =
+               Capacity.horizon_bounds(%{
+                 l_obs: 1000,
+                 u_gap: 0,
+                 b_total: 3600,
+                 sampled_baselines: 6,
+                 total_baselines: 6
+               })
+
+      assert {:error, %{code: :bcr_e024, detail: :b_total_statutory_cap_violation}} =
+               Capacity.horizon_bounds(%{
+                 l_obs: 1000,
+                 u_gap: 0,
+                 b_total: 3601,
+                 sampled_baselines: 6,
+                 total_baselines: 6
+               })
+    end
+
+    test "RED WITNESS: the eligible assay classifies ESCAPE_VELOCITY_ELIGIBLE and each single defect flips it through the same public function" do
+      # Positive leg: eta_min 4000, eta_max 5000 < 7000, b_free_min 1500 >= 360.
+      assert {:ok, eligible} = Capacity.classify(eht_assay())
+
+      assert eligible.classification == :escape_velocity_eligible
+      assert eligible.horizon_trapped? == false
+      assert eligible.eta_min_bps == 4000
+      assert eligible.eta_max_bps == 5000
+      assert eligible.b_free_max == 1800
+      assert eligible.b_free_min == 1500
+      assert eligible.sovereign_authority == false
+      assert eligible.turnaround_attestation_verified == false
+
+      # BCR-E022 red: RW-22 vector — l_obs 3180 against b_total 3000 gives
+      # eta_min_bps 10600 AND b_free_max 0 < 360; trapped without attestation.
+      trapped_assay = eht_assay(l_obs: 3180, u_gap: 0, sampled_baselines: 6)
+
+      assert {:ok, trapped} = Capacity.classify(trapped_assay)
+      assert trapped.classification == :horizon_trapped
+      assert trapped.horizon_trapped? == true
+      assert trapped.eta_min_bps == 10600
+      assert trapped.b_free_max == 0
+      assert trapped.trapped_predicate? == true
+
+      # The verified external TurnaroundDelegationAttestation converts the
+      # same trapped assay out of HORIZON_TRAPPED (routing, not refusal).
+      assert {:ok, rescued} =
+               Capacity.classify(trapped_assay,
+                 turnaround_attestation: %{verified: true, operator_b_free_min: 360}
+               )
+
+      assert rescued.classification == :indeterminate_gap_bound
+      assert rescued.horizon_trapped? == false
+      assert rescued.turnaround_attestation_verified == true
+
+      # An attestation below the cutover energy does not rescue.
+      assert {:ok, still_trapped} =
+               Capacity.classify(trapped_assay,
+                 turnaround_attestation: %{verified: true, operator_b_free_min: 359}
+               )
+
+      assert still_trapped.classification == :horizon_trapped
+    end
+
+    test "RED WITNESS: gap honesty — u_gap 0 with sampled < total baselines is refused (BCR-E024)" do
+      assert {:error, %{code: :bcr_e024, detail: :gap_honesty_u_gap_not_positive}} =
+               Capacity.classify(eht_assay(u_gap: 0))
+    end
+
+    test "RED WITNESS: a float anywhere in the assay is a BCR-E012-class precision refusal" do
+      assert {:error, %{code: :bcr_e012, detail: :delta_e_cutover_not_positive_exact_integer}} =
+               Capacity.classify(eht_assay(delta_e_cutover: 360.0))
+
+      assert {:error, %{code: :bcr_e012, detail: :horizon_bounds_not_exact_integers}} =
+               Capacity.classify(eht_assay(l_obs: 1200.5))
+
+      assert {:error, %{code: :bcr_e012, detail: :delta_e_cutover_not_positive_exact_integer}} =
+               Capacity.classify(eht_assay(delta_e_cutover: 0))
+    end
+
+    test "RED WITNESS: two stations sharing one authority root is refused (BCR-E023)" do
+      assert Capacity.stations_ok?(eht_stations()) == true
+      assert Capacity.stations_ok?(Enum.take(eht_stations(), 3)) == false
+
+      shared_root =
+        List.replace_at(eht_stations(), 3, %{
+          oid: "urn:oid:2.999.eht.station.TemporalCadence",
+          authority_root: "root-registry"
+        })
+
+      assert Capacity.stations_ok?(shared_root) == false
+
+      assert {:error, %{code: :bcr_e023, detail: :insufficient_or_correlated_stations}} =
+               Capacity.classify(eht_assay(stations: shared_root))
+    end
+
+    test "RED WITNESS: sovereign_authority: true in opts is an unconditional BCR-E025 authority-leak refusal" do
+      assert {:error, %{code: :bcr_e025, detail: :sovereign_authority_leak}} =
+               Capacity.classify(eht_assay(), sovereign_authority: true)
+    end
+
+    test "RED WITNESS: gain-invariance — scaling one station's amplitude 10x and shifting its phase +1777 mod 10000 leaves ALL outputs bit-identical" do
+      # 4-station assay over stations 1..4. Measured phi_ij = true_ij + t_i - t_j
+      # and V_ij *= |g_i|*|g_j|; corrupting station 1 means t_1 += 1777 and
+      # |g_1| *= 10, so phi_12 and phi_31 move by +1777/-1777 mod 10000 while
+      # V_12 and V_13 (the station-1 baselines) each scale by 10.
+      base = %{
+        phases: [1000, 2333, 6667],
+        quadrangle: %{v_ij: 300, v_kl: 200, v_ik: 250, v_jl: 200},
+        stations: eht_stations(),
+        l_obs: 1200,
+        u_gap: 300,
+        b_total: 3000,
+        sampled_baselines: 5,
+        total_baselines: 6,
+        delta_e_cutover: 360
+      }
+
+      corrupted = %{
+        base
+        | phases: [Integer.mod(1000 + 1777, 10_000), 2333, Integer.mod(6667 - 1777, 10_000)],
+          quadrangle: %{v_ij: 3000, v_kl: 200, v_ik: 2500, v_jl: 200}
+      }
+
+      assert eht_capacity_outputs(base) == eht_capacity_outputs(corrupted)
+
+      # Non-vacuity: the compared map carries real coherent outputs, not
+      # refusals on both sides.
+      outputs = eht_capacity_outputs(base)
+      assert {:ok, 0} = outputs.phase
+      assert {:ok, %{delta_bps: 1667, rational: {6, 5}}} = outputs.amplitude
+      assert {:ok, %{classification: :escape_velocity_eligible}} = outputs.classified
+    end
+
+    defp eht_capacity_outputs(p) do
+      horizon = %{
+        l_obs: p.l_obs,
+        u_gap: p.u_gap,
+        b_total: p.b_total,
+        sampled_baselines: p.sampled_baselines,
+        total_baselines: p.total_baselines
+      }
+
+      assay = %{
+        l_obs: p.l_obs,
+        u_gap: p.u_gap,
+        b_total: p.b_total,
+        sampled_baselines: p.sampled_baselines,
+        total_baselines: p.total_baselines,
+        stations: p.stations,
+        delta_e_cutover: p.delta_e_cutover
+      }
+
+      %{
+        phase: Capacity.closure_phase(p.phases),
+        amplitude: Capacity.closure_amplitude(p.quadrangle),
+        bounds: Capacity.horizon_bounds(horizon),
+        classified: Capacity.classify(assay)
+      }
+    end
+  end
 end

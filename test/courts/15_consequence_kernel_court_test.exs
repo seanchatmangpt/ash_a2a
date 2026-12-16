@@ -1153,4 +1153,97 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
 
     assert Ingress.held(registry) == [oversized]
   end
+
+  # -- BCR Airlock: shadow->sovereign promotion + non-custodial lease validation ----------
+  #
+  # RFC-BCR-0001 base sections, W-C2 lane L4-BCR-AIRLOCK. Pure gate; every
+  # refusal law is witnessed through the same public function as its positive leg.
+
+  describe "BCR Airlock: shadow->sovereign promotion and non-custodial lease (RFC-BCR-0001)" do
+    alias AshA2A.BCR.Airlock
+    alias AshA2A.Genesis.DigestCanon
+
+    @shadow_tier "urn:oid:2.999.obs.tier.SHADOW_ADVISORY_ONLY"
+
+    defp fresh_proof_ni do
+      {:ok, ni} = DigestCanon.encode_canon(:crypto.hash(:sha512, "live-ledger-snapshot-1"))
+      ni
+    end
+
+    defp promotion_opts do
+      [live_ledger_verified: true, live_ledger_proof_ni: fresh_proof_ni()]
+    end
+
+    test "positive leg: a sovereign delta with fresh live-ledger proof promotes" do
+      delta = %{sovereign_authority: true, assurance_tier: "urn:oid:2.999.obs.tier.LIVE_LEDGER_VERIFIED"}
+      assert Airlock.promote(delta, promotion_opts()) == {:ok, :sovereign_promoted}
+    end
+
+    test "RED WITNESS: a SHADOW_ADVISORY_ONLY or sovereign_authority:false delta refuses BCR-E025" do
+      shadow = %{sovereign_authority: true, assurance_tier: @shadow_tier}
+      assert Airlock.promote(shadow, promotion_opts()) == {:error, :bcr_e025}
+
+      non_sovereign = %{sovereign_authority: false, assurance_tier: "urn:oid:2.999.obs.tier.LIVE_LEDGER_VERIFIED"}
+      assert Airlock.promote(non_sovereign, promotion_opts()) == {:error, :bcr_e025}
+
+      # O*_E untouched: the refusal is total regardless of how fresh the proof is
+      assert Airlock.promote(%{assurance_tier: @shadow_tier}, live_ledger_verified: true) ==
+               {:error, :bcr_e025}
+    end
+
+    test "RED WITNESS: promotion without fresh live-ledger proof refuses BCR-E006" do
+      delta = %{sovereign_authority: true, assurance_tier: "urn:oid:2.999.obs.tier.LIVE_LEDGER_VERIFIED"}
+
+      assert Airlock.promote(delta, []) == {:error, :bcr_e006}
+      assert Airlock.promote(delta, live_ledger_verified: false, live_ledger_proof_ni: fresh_proof_ni()) ==
+               {:error, :bcr_e006}
+
+      # a proof digest outside the canonical ni:///sha-512; 86-char unpadded form is no proof
+      assert Airlock.promote(delta, live_ledger_verified: true, live_ledger_proof_ni: "deadbeef") ==
+               {:error, :bcr_e006}
+
+      assert Airlock.promote(delta, live_ledger_verified: true, live_ledger_proof_ni: 42) ==
+               {:error, :bcr_e006}
+
+      # a float in the delta is a typed BCR-E012 precision refusal, never promoted
+      assert Airlock.promote(Map.put(delta, :custody_balance_minor_units, 0.5), promotion_opts()) ==
+               {:error, :bcr_e012}
+    end
+
+    test "positive leg: a zero-custody, zero-split integer lease validates" do
+      lease = %{custody_balance_minor_units: 0, platformFeeSplitBps: 0, agreed_fee_minor_units: 250_000}
+      assert Airlock.validate_lease(lease) == {:ok, :lease_admitted}
+    end
+
+    test "RED WITNESS: custody or brokerage split above zero refuses BCR-E010" do
+      assert Airlock.validate_lease(%{custody_balance_minor_units: 100, platformFeeSplitBps: 0}) ==
+               {:error, :bcr_e010}
+
+      assert Airlock.validate_lease(%{custody_balance_minor_units: 0, platformFeeSplitBps: 15}) ==
+               {:error, :bcr_e010}
+
+      assert Airlock.validate_lease(%{custody_balance_minor_units: -1, platformFeeSplitBps: 0}) ==
+               {:error, :bcr_e010}
+    end
+
+    test "RED WITNESS: float minor units refuse BCR-E012 (exact integers only)" do
+      assert Airlock.validate_lease(%{custody_balance_minor_units: 100.5, platformFeeSplitBps: 0}) ==
+               {:error, :bcr_e012}
+
+      assert Airlock.validate_lease(%{custody_balance_minor_units: 0, platformFeeSplitBps: 15.0}) ==
+               {:error, :bcr_e012}
+
+      assert Airlock.validate_lease(%{
+               custody_balance_minor_units: 0,
+               platformFeeSplitBps: 0,
+               agreed_fee_minor_units: 250_000.00
+             }) == {:error, :bcr_e012}
+
+      # a non-integer minor unit (string) is a precision violation, never admitted
+      assert Airlock.validate_lease(%{custody_balance_minor_units: "0", platformFeeSplitBps: 0}) ==
+               {:error, :bcr_e012}
+
+      assert Airlock.validate_lease("not a lease") == {:error, :bcr_e012}
+    end
+  end
 end
