@@ -1,0 +1,485 @@
+@prefix rdf:            <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs:           <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix owl:            <http://www.w3.org/2002/07/owl#> .
+@prefix xsd:            <http://www.w3.org/2001/XMLSchema#> .
+@prefix time:           <http://www.w3.org/2006/time#> .
+@prefix ical:           <http://www.w3.org/2002/12/cal/ical#> .
+@prefix prov:           <http://www.w3.org/ns/prov#> .
+@prefix pplan:          <http://purl.org/net/p-plan#> .
+@prefix odrl:           <http://www.w3.org/ns/odrl/2/> .
+@prefix sh:             <http://www.w3.org/ns/shacl#> .
+@prefix earl:           <http://www.w3.org/ns/earl#> .
+@prefix skos:           <http://www.w3.org/2004/02/skos/core#> .
+@prefix qudt:           <http://qudt.org/schema/qudt/> .
+@prefix org:            <http://www.w3.org/ns/org#> .
+@prefix fibo-be-le-cb:  <https://spec.edmcouncil.org/fibo/ontology/BE/LegalEntities/CorporateBodies/> .
+
+# =============================================================================
+# 0. GRAPH CONSTITUTION & PROOF-BEFORE-NARRATIVE STATUS (CRON-GRAPH-RFC-0001)
+#    DCAT = false | Zero Private HTTP IRIs | ABox = urn:uuid: / ni:///sha-512;
+#    Zero dcterms:* per operator ruling D-ii (identifier->skos:notation,
+#    title->rdfs:label, conformsTo->rdfs:seeAlso, created->prov:generatedAtTime)
+# =============================================================================
+
+<urn:uuid:27000000-0000-4000-8000-000000000001>
+    a owl:Ontology , pplan:Plan , prov:Entity ;
+    skos:notation "CRON-2027-EXEC-TURNOVER-V27.01.01" ;
+    rdfs:label "2027 Full-Year Executive-Turnover & Statutory Cliff Trigger Playbook (CRON.ttl)"@en ;
+    rdfs:seeAlso "CRON-GRAPH-RFC-0001" ;
+    prov:generatedAtTime "2026-12-15T21:08:00-08:00"^^xsd:dateTime ;
+    rdfs:comment "Coverage window 2026-12-16/2027-12-31. Deterministic zero-LLM 2027 GTM schedule fusing SEC Form 8-K Item 5.02 turnover clocks (90-day post-turnover write-down windows), SEC 10-K/10-Q/DEF 14A deadlines, NSA CNSA 2.0, EU Data Act, Chrome/Edge P-256 distrust, EU AI Act Annex III, and EU CRA full enforcement under ODRL operational bulkheads."@en ;
+    prov:wasAttributedTo <urn:uuid:27000000-0000-4000-8000-000000000002> ;
+    earl:outcome earl:untested ;
+    rdfs:comment "UNSEALED DRAFT [0xE620 HOLD]: Do not compile into live runtime TOML or release externally until local ~/sjira OID unification, SPAR Ring 0 seal, GALL C0 7-leg seal, chatmangpt.com DNS/billing recovery, and NEAKO clean-room IP clearance pass."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000002>
+    a prov:Agent , org:Organization ;
+    rdfs:label "Sovereign Foundry / ChatmanGPT LLC (4-Compartment Bulkhead)"@en ;
+    skos:note "Compartments: (1) Sovereign Foundry Holding (BIS CCATS/EAR), (2) ChatmanGPT LLC SBIR Prime (13 CFR 121.103; <15% DCSA SF-328), (3) EU CRA Art. 24 OSS Steward (spar-courts/spar-pqc), (4) Independent Jobs-layer Vertical SPVs (P28-SIL v3.0)."@en .
+
+# =============================================================================
+# 1. CONSTITUTIONAL ODRL 2.2 BULKHEADS & REFUSAL GATES
+# =============================================================================
+
+<urn:uuid:27000000-0000-4000-8000-000000000100>
+    a odrl:Set ;
+    rdfs:label "2027 Sovereign Operator & Cryptographic Guard Policies"@en ;
+    odrl:prohibition
+        <urn:uuid:27000000-0000-4000-8000-000000000101> , # 0xE550 Weekend Blackout
+        <urn:uuid:27000000-0000-4000-8000-000000000102> , # 0xE606 Calendar Airlock (>3 slots/wk or outside Tue-Thu PM PT)
+        <urn:uuid:27000000-0000-4000-8000-000000000103> , # 0xE54B WIP Ceiling > 1
+        <urn:uuid:27000000-0000-4000-8000-000000000104> , # 0xE620 Proof-Before-Narrative Hold
+        <urn:uuid:27000000-0000-4000-8000-000000000105> , # 0xE541 Bypass 4-Gate Async TOML Intake / Trapped Incumbent Filter
+        <urn:uuid:27000000-0000-4000-8000-000000000106> , # 0xE820 + 0xE824 Crypto Profile & Legacy Algorithm Ban
+        <urn:uuid:27000000-0000-4000-8000-000000000107> . # ERR_CRON_001 & ERR_CRON_007 Namespace / Fence Epoch Refusals
+
+<urn:uuid:27000000-0000-4000-8000-000000000101>
+    a odrl:Prohibition ;
+    skos:notation "0xE550" ;
+    rdfs:label "Saturday-Sunday Pacific Somatic Rest Blackout"@en ;
+    odrl:action odrl:execute ;
+    skos:note "Zero production mutations, zero outreach dispatches, zero executive calls Sat 00:00 through Sun 23:59 America/Los_Angeles."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000102>
+    a odrl:Prohibition ;
+    skos:notation "0xE606" ;
+    rdfs:label "Calendar Airlock (Max 3 Slots/Week, Tue-Thu 13:00-17:00 PT Only)"@en ;
+    odrl:action odrl:distribute ;
+    qudt:numericValue 3 ;
+    skos:note "Protects $4k/wk Courtroom.ai consulting bridge (daily standups only) and blocks Thu 12:00-13:00 PT, Jan 26, Mar 26 13:30-14:30 PT, and Jun 12/19/25 personal blocks."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000103>
+    a odrl:Prohibition ;
+    skos:notation "0xE54B" ;
+    rdfs:label "Single-Item Operator WIP Ceiling (wip_ceiling = 1)"@en ;
+    odrl:action odrl:execute ;
+    qudt:numericValue 1 ;
+    skos:note "Enforces sequential attention and single-coordinator Quench."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000104>
+    a odrl:Prohibition ;
+    skos:notation "0xE620" ;
+    rdfs:label "Proof-Before-Narrative Hold (supersedes legacy foreign 0xE605)"@en ;
+    odrl:action odrl:present ;
+    skos:note "Refuses external CFO/CISO outreach until SPAR Ring 0 all-courts receipt, GALL C0 7-leg seal, and NEAKO clean-room IP clearance are verified earl:passed."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000105>
+    a odrl:Prohibition ;
+    skos:notation "0xE541" ;
+    rdfs:label "4-Gate Async TOML Intake & Trapped-Incumbent Exclusion"@en ;
+    odrl:action odrl:grantUse ;
+    skos:note "Rejects incumbent AI champions defending sunk GPU spend (eta_exec >= 1 / Horizon-Trapped VITO); admits only incoming 90-day turnover executives, CFOs, GCs, or EU CRA/CNSA 2.0 buyers."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000106>
+    a odrl:Prohibition ;
+    skos:notation "0xE820-0xE824" ;
+    rdfs:label "Zero-BLAKE3 & Dual-Profile PQC2 Partition"@en ;
+    odrl:action odrl:reproduce ;
+    skos:note "Globally bans BLAKE3, SHA-256, SHA-384, ML-DSA-65, ML-KEM-768, RSA, ECDSA-P256 (0xE820). Enforces mutually exclusive CNSA2-NSS (20.1, HSM-only LMS) vs. EU-NATO-HYBRID (20.2) builds (0xE824)."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000107>
+    a odrl:Prohibition ;
+    skos:notation "ERR_CRON_001-ERR_CRON_007" ;
+    rdfs:label "Namespace Smuggling & Stale Fence Epoch Refusal"@en ;
+    odrl:action odrl:execute ;
+    skos:note "ERR_CRON_001 refuses private HTTP IRIs or DCAT triples; ERR_CRON_007 refuses stale fence epochs or ordinal gaps at EOD seal."@en .
+
+# =============================================================================
+# 2. SHACL ADMISSION SHAPE (CLOSED-WORLD FAIL-CLOSED GATE)
+# =============================================================================
+
+<urn:uuid:27000000-0000-4000-8000-000000000200>
+    a sh:NodeShape ;
+    sh:targetClass pplan:Step ;
+    sh:property [
+        sh:path skos:notation ;
+        sh:datatype xsd:string ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:message "Every CRON.ttl trigger step MUST carry a unique skos:notation identifier."@en ;
+    ] ;
+    sh:property [
+        sh:path ical:tzid ;
+        sh:hasValue "America/Los_Angeles" ;
+        sh:minCount 1 ;
+        sh:message "All local operator firing windows MUST pin ical:tzid to America/Los_Angeles."@en ;
+    ] ;
+    sh:property [
+        sh:path odrl:hasPolicy ;
+        sh:minCount 1 ;
+        sh:message "Every trigger MUST bind explicitly to constitutional ODRL guard policies."@en ;
+    ] ;
+    sh:property [
+        sh:path earl:outcome ;
+        sh:in ( earl:untested earl:passed earl:failed earl:cantTell earl:inapplicable ) ;
+        sh:minCount 1 ;
+        sh:message "Every trigger MUST declare an honest W3C EARL 1.0 verification state."@en ;
+    ] .
+
+# =============================================================================
+# 3. CONTINUOUS RECURRING 2027 TRIGGER LOOPS (MON-FRI ONLY, GAPLESS ORDINALS)
+# =============================================================================
+
+<urn:uuid:27000000-0000-4000-8000-000000000301>
+    a pplan:Step , ical:Vevent ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "CRON-LOOP-01-EDGAR-8K-502" ;
+    rdfs:label "Daily SEC EDGAR Form 8-K Item 5.02 Executive Turnover Ingestion"@en ;
+    ical:dtstart "2027-01-04T06:15:00-08:00"^^xsd:dateTime ;
+    ical:tzid "America/Los_Angeles" ;
+    ical:rrule "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;UNTIL=20271231T235959Z" ;
+    time:hasDurationDescription [ time:seconds 17 ] ; # Deterministic jitter offset
+    prov:used <urn:uuid:27000000-0000-4000-8000-000000000901> ; # SEC 8-K Item 5.02 taxonomy
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Ingests SEC EDGAR Form 8-K Item 5.02(a) disagreement, 5.02(b) CEO/CFO/COO/NEO departure, 5.02(c) new principal appointment, 5.02(e) severance/comp mods (4-business-day statutory filing rule). Dedupes by accession number. Joins CIK/LEI against FIBO CorporateBody & EU AI Act / EU CRA / CNSA 2.0 exposure. Opens P90D post-turnover write-down window (peak Days 15-60)."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000302>
+    a pplan:Step , ical:Vevent ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "CRON-LOOP-02-EOD-CALVER-SEAL" ;
+    rdfs:label "Daily EOD CalVer Forcing Function & Gapless Ordinal Seal"@en ;
+    ical:dtstart "2027-01-04T17:00:00-08:00"^^xsd:dateTime ;
+    ical:tzid "America/Los_Angeles" ;
+    ical:rrule "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;UNTIL=20271231T235959Z" ;
+    time:hasDurationDescription [ time:seconds 43 ] ; # Deterministic jitter offset
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Enforces CRON-GRAPH-RFC-0001 gapless ordinal accounting (ERR_CRON_007 on gap), confirms wip_ceiling = 1 (0xE54B), and locks Friday 17:00 PT transition into Sat-Sun 0xE550 somatic blackout."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000303>
+    a pplan:Step , ical:Vevent ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "CRON-LOOP-03-AIRLOCK-DISPATCH" ;
+    rdfs:label "Tue-Thu Afternoon Executive Airlock Briefings (Max 3 Slots/Week)"@en ;
+    ical:dtstart "2027-01-05T13:00:00-08:00"^^xsd:dateTime ;
+    ical:tzid "America/Los_Angeles" ;
+    ical:rrule "FREQ=WEEKLY;BYDAY=TU,WE,TH;UNTIL=20271230T235959Z" ;
+    time:hasDurationDescription [ time:hours 4 ] ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "0xE606 bounded window (13:00-17:00 PT, avoiding Thu 12:00-13:00 PT personal block and Mar 26 13:30-14:30 PT Kaiser block). Admits ONLY incoming 90-day turnover CFO/CIO/CTO/CISO/GC prospects who passed 4-gate async TOML intake (0xE541) with verifiable TCO bleed or 2027 statutory cliff exposure."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000304>
+    a pplan:Step , ical:Vevent ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "CRON-LOOP-04-WEEKLY-CFO-DOSSIER" ;
+    rdfs:label "Weekly CFO Zero-LLM TCO Demolition & Earnings Write-Down Batch"@en ;
+    ical:dtstart "2027-01-08T14:00:00-08:00"^^xsd:dateTime ;
+    ical:tzid "America/Los_Angeles" ;
+    ical:rrule "FREQ=WEEKLY;BYDAY=FR;UNTIL=20271231T235959Z" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Compiles 1-page CFO TCO comparison (zero-LLM bare-metal CPU/Arrow/RDF vs. GPU/token OpEx + remediation tax) and 5-minute falsifiable compliance wedge for the top 3 active Day-15..60 turnover targets."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000305>
+    a pplan:Step , ical:Vevent ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "CRON-LOOP-05-MONTHLY-SOVEREIGN-AUDIT" ;
+    rdfs:label "Monthly Legal Bulkhead, Billing, DNS & P28-SIL Lease Audit"@en ;
+    ical:dtstart "2027-01-04T09:00:00-08:00"^^xsd:dateTime ;
+    ical:tzid "America/Los_Angeles" ;
+    ical:rrule "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=1;UNTIL=20271231T235959Z" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Verifies zero billing/DNS drift on chatmangpt.com & Vercel, 4-compartment legal separation (SBA 13 CFR 121.103 / DCSA SF-328 <15% foreign rev), and offline P28-SIL v3.0 lease accounting."@en .
+
+# Turnover Event Taxonomy (W3C ORG + FIBO CorporateBody)
+<urn:uuid:27000000-0000-4000-8000-000000000901>
+    a org:ChangeEvent , fibo-be-le-cb:Corporation ;
+    rdfs:label "SEC Form 8-K Item 5.02 Turnover Signal Class"@en ;
+    time:hasDurationDescription [ time:days 4 ] ;  # Statutory SEC filing window
+    skos:definition "Triggers a P90D incoming-executive write-down window upon Item 5.02(a)/(b)/(c)/(e) filing for CEO, CFO, COO, President, PAO, or named CIO/CTO/CAIO transition. Excludes trapped incumbents (0xE541)."@en .
+
+# =============================================================================
+# 4. PRE-YEAR UNLOCK GATES (DEC 16 - DEC 31, 2026) — MUST SEAL BEFORE Q1
+# =============================================================================
+
+<urn:uuid:27000000-0000-4000-8000-000000000400>
+    a pplan:Step , time:Instant ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "GATE-2026-12-16-DSIP-INFRA" ;
+    rdfs:label "Pre-Gate 0: Binary SAM.gov/DSIP Cutoff & Billing/DNS Recovery"@en ;
+    time:inXSDDateTimeStamp "2026-12-16T08:00:00-08:00"^^xsd:dateTimeStamp ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Disposition SAM.gov UEI/CAGE + DSIP DON27BZ02-NV012/NV014; restore chatmangpt.com Google Workspace/domain billing, fix 7 Vercel domains, resolve Anthropic payment pause (before ~Dec 26 cancellation), audit Atlassian $936 Loom decline."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000401>
+    a pplan:Step , time:Instant ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "GATE-2026-12-31-RING0-GALL-C0" ;
+    rdfs:label "Pre-Gate 1: Unify OID/Hex/SHA-512, Seal GALL C0 & SPAR Ring 0, Clear NEAKO IP"@en ;
+    time:inXSDDateTimeStamp "2026-12-31T16:00:00-08:00"^^xsd:dateTimeStamp ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Resolves CH-01 (one OID root, 0xE620 vs 0xE605, 86-char Base64url ni:///sha-512;), seals SPAR Ring 0 all-courts receipt + GALL C0 7 legs, clears Sept 30 2025 NEAKO IP separation, uses/closes $100 E2B credits before 2027-01-01T00:00:00Z. Required to lift 0xE620 hold."@en .
+
+# =============================================================================
+# 5. Q1 2027 (JAN-MAR): CRYPTOGRAPHIC SHOCKS & FY2026 10-K WRITE-DOWN WAVE
+# =============================================================================
+
+<urn:uuid:27000000-0000-4000-8000-000000000501>
+    a pplan:Step , time:Instant ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-01-01-CNSA2-NSS" ;
+    rdfs:label "Q1 Trigger 1: NSA CNSA 2.0 / CNSSP 15 Acquisition Cliff"@en ;
+    time:inXSDDateTimeStamp "2027-01-01T00:00:00-08:00"^^xsd:dateTimeStamp ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "All new US NSS acquisitions require CNSA 2.0 Category-5 pure PQC (ML-KEM-1024, ML-DSA-87, HSM-only LMS, zero hybrids). Target incoming DIB CISOs/CTOs facing FIPS 140-2 sunset + CMVP 500-day backlog."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000502>
+    a pplan:Step , time:Instant ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-01-06-DOW-SBIR" ;
+    rdfs:label "Q1 Trigger 2: DoW FY27 Release 2 SBIR/EBR Submission Window"@en ;
+    time:inXSDDateTimeStamp "2027-01-06T09:00:00-08:00"^^xsd:dateTimeStamp ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "ChatmanGPT LLC SBIR Prime compartment submission (isolated from Sovereign Foundry IP & commercial SPVs)."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000503>
+    a pplan:Step , time:Instant ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-01-10-CFP-GRANTS" ;
+    rdfs:label "Q1 Trigger 3: RustWeek 2027 CFP (Jan 10), CHES 2027 (Jan 16) & STA/DARPA Grants"@en ;
+    time:inXSDDateTimeStamp "2027-01-10T17:00:00-08:00"^^xsd:dateTimeStamp ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Submit RustWeek CFP (Jan 10), evaluate CHES 2027 paper (Jan 16), file Sovereign Tech Agency PQC/CRA non-dilutive grant (~6-month lead time) & DARPA TRACTOR/DSO BAA scoping."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000504>
+    a pplan:Step , time:Instant ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-01-12-EU-DATA-ACT" ;
+    rdfs:label "Q1 Trigger 4: EU Data Act Art. 29 Cloud Switching-Fee Ban Live"@en ;
+    time:inXSDDateTimeStamp "2027-01-12T09:00:00-08:00"^^xsd:dateTimeStamp ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Reg. (EU) 2023/2854 Art. 29 bans cloud switching & egress fees for EU customers. Pair with Q1 Item 5.02 CFO/CIO turnover hits: pitch zero-egress bare-metal Arrow/smalt exit from hyperscaler GPU/Sentinel/HSM rent meters."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000505>
+    a pplan:Step , time:Interval ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-01-30-FOSDEM-SPAR-COURTS" ;
+    rdfs:label "Q1 Trigger 5: FOSDEM 2027 (Brussels) & spar-courts Open-Source Launch"@en ;
+    time:hasBeginning [ time:inXSDDateTimeStamp "2027-01-30T09:00:00+01:00"^^xsd:dateTimeStamp ] ;
+    time:hasEnd       [ time:inXSDDateTimeStamp "2027-01-31T18:00:00+01:00"^^xsd:dateTimeStamp ] ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Publish reproducible 'State of Rust PQC Binaries 2027' via spar-courts (MIT/Apache-2.0) with responsible upstream disclosures; convert inbound security leads into paid Q2 audits."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000506>
+    a pplan:Step , time:Interval ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-03-01-SEC-10K-WRITEDOWN" ;
+    rdfs:label "Q1 Trigger 6: FY2026 SEC Form 10-K Cliff (Mar 1 / Mar 16 / Mar 31) & IETF 128"@en ;
+    time:hasBeginning [ time:inXSDDateTimeStamp "2027-03-01T06:15:00-08:00"^^xsd:dateTimeStamp ] ;
+    time:hasEnd       [ time:inXSDDateTimeStamp "2027-03-31T17:00:00-07:00"^^xsd:dateTimeStamp ] ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Large Accelerated (Mar 1), Accelerated (Mar 16), Non-Accelerated (Mar 31) 10-K filings expose FY2026 AI CapEx overruns, SOX 404 / ASC 450 contingencies, and peak Q1 CEO/CFO/CIO turnover. Also join IETF 128 (Mar 6-12) LAMPS/PQUIP/TLS."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000507>
+    a pplan:Step , time:Instant ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-03-15-P256-DISTRUST" ;
+    rdfs:label "Q1 Trigger 7: Chrome & Edge ECDSA P-256 CA Distrust Cutoff"@en ;
+    time:inXSDDateTimeStamp "2027-03-15T09:00:00-07:00"^^xsd:dateTimeStamp ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Deploy zero-dependency spar-p256-check CLI scanning TLS chains, private PKIs, and Cargo.lock trees. Immediate 5-minute falsifiable wedge for newly seated CISOs/CTOs."@en .
+
+# =============================================================================
+# 6. Q2 2027 (APR-JUN): PROXY REVOLTS, Q1 10-Q & VERIFIED spar-pqc v0.1
+# =============================================================================
+
+<urn:uuid:27000000-0000-4000-8000-000000000601>
+    a pplan:Step , time:Interval ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-04-05-RWC-ICMC" ;
+    rdfs:label "Q2 Trigger 1: Real World Crypto (Apr 5-7, Seattle) & ICMC (Apr 12-15, Toronto)"@en ;
+    time:hasBeginning [ time:inXSDDateTimeStamp "2027-04-05T09:00:00-07:00"^^xsd:dateTimeStamp ] ;
+    time:hasEnd       [ time:inXSDDateTimeStamp "2027-04-15T17:00:00-07:00"^^xsd:dateTimeStamp ] ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Engage NIST CMVP officials & accredited labs (atsec, Acumen, Lightship) on Apr 12 Post-Quantum Day; ship spar-pqc v0.1 (no_std ML-KEM/ML-DSA, Charon/Aeneas Lean 4, CNSA2 & BSI profiles) and convert 3-5 paid binary audits ($25K-$100K)."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000602>
+    a pplan:Step , time:Instant ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-04-30-SEC-PROXY-20F" ;
+    rdfs:label "Q2 Trigger 2: SEC DEF 14A Definitive Proxy & Form 20-F (Foreign Private Issuers) Cliff"@en ;
+    time:inXSDDateTimeStamp "2027-04-30T06:15:00-07:00"^^xsd:dateTimeStamp ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "120 days post-FYE proxy filings expose pay-vs-performance gaps and board governance rebellions; Form 20-F surfaces EU/transatlantic issuers exposed to Dec 2027 EU AI Act + CRA cliffs."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000603>
+    a pplan:Step , time:Interval ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-05-10-Q1-10Q-PASTORS-PQCRYPTO" ;
+    rdfs:label "Q2 Trigger 3: Q1 2027 Form 10-Q (May 10/17), LA Pastors Gathering (May 10-11), PQCrypto (May 12-14) & RustWeek (May 24-29)"@en ;
+    time:hasBeginning [ time:inXSDDateTimeStamp "2027-05-10T06:15:00-07:00"^^xsd:dateTimeStamp ] ;
+    time:hasEnd       [ time:inXSDDateTimeStamp "2027-05-29T17:00:00-07:00"^^xsd:dateTimeStamp ] ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Q1 10-Q (May 10 Large/Accel; May 17 Non-Accel) triggers Q2 AI budget freeze sweep; LA Pastors Gathering pull hospitality backed by <5s offline C0 P.L. 119-21 CPA dossier; RustWeek Utrecht technical stage."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000604>
+    a pplan:Step , time:Instant ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "GATE-2027-05-24-DOMAIN-RENEWAL-BUFFER" ;
+    rdfs:label "Q2 Infrastructure Gate: 7-Day Buffer Before chatmangpt.com May 31 Non-Renewal Cliff"@en ;
+    time:inXSDDateTimeStamp "2027-05-24T09:00:00-07:00"^^xsd:dateTimeStamp ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Hard verification that chatmangpt.com registrar renewal cleared well ahead of May 31, 2027 termination date from Oct 15, 2026 Google Workspace notice."@en .
+
+# =============================================================================
+# 7. Q3 2027 (JUL-SEP): EU AI ACT SANDBOXES, Q2 10-Q RESETS & 3RD-PARTY AUDIT
+# =============================================================================
+
+<urn:uuid:27000000-0000-4000-8000-000000000701>
+    a pplan:Step , time:Interval ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-07-17-IETF129-CRA-REFARCH" ;
+    rdfs:label "Q3 Trigger 1: IETF 129 (Berlin, Jul 17-23) & EU CRA / BSI-ANSSI Reference Architecture"@en ;
+    time:hasBeginning [ time:inXSDDateTimeStamp "2027-07-17T09:00:00+02:00"^^xsd:dateTimeStamp ] ;
+    time:hasEnd       [ time:inXSDDateTimeStamp "2027-07-23T18:00:00+02:00"^^xsd:dateTimeStamp ] ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Publish unredacted tier-1 external audit of spar-pqc; release SLH-DSA + FrodoKEM-976/1344 + ETSI CatKDF/KeyCombine + automated CycloneDX 1.6 CBOM & CRA Annex VII dossier export (target 5-10 EU OEM paid pilots)."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000702>
+    a pplan:Step , time:Instant ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-08-02-EU-AI-ACT-SANDBOX" ;
+    rdfs:label "Q3 Trigger 2: EU AI Act Member-State Sandbox & Annex I Sec. A Delegated Acts Cliff"@en ;
+    time:inXSDDateTimeStamp "2027-08-02T09:00:00-07:00"^^xsd:dateTimeStamp ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Digital Omnibus Reg. (EU) 2026/1744 milestone: 122-day countdown to Dec 2, 2027 Annex III high-risk enforcement. Trigger GC + incoming CAIO/CIO turnover sweep targeting failed probabilistic LLM compliance programs."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000703>
+    a pplan:Step , time:Interval ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-08-09-Q2-10Q-FY28-BUDGET" ;
+    rdfs:label "Q3 Trigger 3: Q2 2027 Form 10-Q (Aug 9/16) & DARPA DSO BAA Cutoff (Aug 27)"@en ;
+    time:hasBeginning [ time:inXSDDateTimeStamp "2027-08-09T06:15:00-07:00"^^xsd:dateTimeStamp ] ;
+    time:hasEnd       [ time:inXSDDateTimeStamp "2027-08-27T17:00:00-07:00"^^xsd:dateTimeStamp ] ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Mid-year earnings write-downs coincide with enterprise FY2028 budget locks—highest H2 CAIO/CIO firing velocity. Close DARPA DSO Office-Wide BAA submission before Aug 27 cutoff."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000704>
+    a pplan:Step , time:Interval ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-09-07-RUSTCONF" ;
+    rdfs:label "Q3 Trigger 4: RustConf 2027 (Vancouver, Sep 7-10) Binary-Verified PQC Talk"@en ;
+    time:hasBeginning [ time:inXSDDateTimeStamp "2027-09-07T09:00:00-07:00"^^xsd:dateTimeStamp ] ;
+    time:hasEnd       [ time:inXSDDateTimeStamp "2027-09-10T17:00:00-07:00"^^xsd:dateTimeStamp ] ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Live disassembly talk ('The Compiler Is Part of the Adversary') feeding Q4 SPAR Assurance LTS inbound pipeline."@en .
+
+# =============================================================================
+# 8. Q4 2027 (OCT-DEC): TERMINAL BRUSSELS EFFECT CONVERGENCE & LTS HARVEST
+# =============================================================================
+
+<urn:uuid:27000000-0000-4000-8000-000000000801>
+    a pplan:Step , time:Interval ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-10-13-EURORUST-IETF130-PKIC" ;
+    rdfs:label "Q4 Trigger 1: EuroRust (Oct 13-16), IETF 130 (Nov 6-12) & PKIC Toronto (Nov 16-18)"@en ;
+    time:hasBeginning [ time:inXSDDateTimeStamp "2027-10-13T09:00:00+02:00"^^xsd:dateTimeStamp ] ;
+    time:hasEnd       [ time:inXSDDateTimeStamp "2027-11-18T17:00:00-05:00"^^xsd:dateTimeStamp ] ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Launch SPAR Assurance LTS ($15K-$75K/yr commercial subscriptions, 5-10 yr CRA support branches, 24h ENISA SRP SLAs, Annex VII dossiers) and anchor 2-3 DIB/enterprise sponsors for 2028 pure-Rust FIPS 140-3 CMVP submission."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000802>
+    a pplan:Step , time:Interval ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-11-09-Q3-10Q-BOARD-CLIFF" ;
+    rdfs:label "Q4 Trigger 2: Q3 2027 Form 10-Q Cliff (Nov 9/15) — Final Year-End Accountability Wave"@en ;
+    time:hasBeginning [ time:inXSDDateTimeStamp "2027-11-09T06:15:00-08:00"^^xsd:dateTimeStamp ] ;
+    time:hasEnd       [ time:inXSDDateTimeStamp "2027-11-15T17:00:00-08:00"^^xsd:dateTimeStamp ] ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Last pre-December SEC filing window: captures pre-year-end C-suite exits and urgent CFO CapEx-cancellation deals ahead of Dec 2 & Dec 11 European statutory walls."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000803>
+    a pplan:Step , time:Instant ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-12-02-EU-AI-ACT-ANNEX3" ;
+    rdfs:label "Q4 Trigger 3: EU AI Act Annex III High-Risk Full Enforcement Cliff"@en ;
+    time:inXSDDateTimeStamp "2027-12-02T00:00:00+01:00"^^xsd:dateTimeStamp ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Digital Omnibus Reg. (EU) 2026/1744 hard cliff for standalone high-risk AI (employment, credit, critical infrastructure, biometrics). Probabilistic stacks without formal traceability/risk-management fail procurement; pitch zero-LLM deterministic substrate + P28-SIL v3.0."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000804>
+    a pplan:Step , time:Instant ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "TRIG-2027-12-11-EU-CRA-FULL" ;
+    rdfs:label "Q4 Trigger 4: EU Cyber Resilience Act (CRA) Full Application & CE Marking Cliff"@en ;
+    time:inXSDDateTimeStamp "2027-12-11T00:00:00+01:00"^^xsd:dateTimeStamp ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Reg. (EU) 2024/2847 Art. 71(2) hard cliff: mandatory Annex I secure-by-design, CycloneDX 1.6 CBOM, 10-yr Annex VII dossiers, CE marking (fines up to EUR 15M or 2.5% global turnover). Harvest CRA Art. 32(5) Module A self-assessment LTS contracts."@en .
+
+<urn:uuid:27000000-0000-4000-8000-000000000805>
+    a pplan:Step , time:Instant ;
+    pplan:isStepOfPlan <urn:uuid:27000000-0000-4000-8000-000000000001> ;
+    skos:notation "SEAL-2027-12-31-YEAR-END-HANDOFF" ;
+    rdfs:label "Q4 Close: CalVer v27.12.31 Annual Audit Seal & 2028 Annex I / CMVP Handoff"@en ;
+    time:inXSDDateTimeStamp "2027-12-31T16:00:00-08:00"^^xsd:dateTimeStamp ;
+    ical:tzid "America/Los_Angeles" ;
+    odrl:hasPolicy <urn:uuid:27000000-0000-4000-8000-000000000100> ;
+    earl:outcome earl:untested ;
+    skos:note "Seals full-year 2027 ordinal ledger with zero gaps; rolls forward into Horizon 2 (Aug 2, 2028 EU AI Act Annex I embedded products & pure-Rust FIPS 140-3 CMVP submission)."@en .
+
+# landed 2026-12-15 v27.1.0 corpus wave; dcterms:* purged per operator ruling D-ii (identifier->skos:notation, title->rdfs:label, conformsTo->rdfs:seeAlso, created->prov:generatedAtTime, temporal folded into rdfs:comment); authored ontology source (not on-disk config authority); implementation UNVERIFIED (CRON-GRAPH-RFC-0001 text exists only as chat summary — registered gap); 0xE620 HOLD per graph constitution

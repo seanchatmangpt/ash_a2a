@@ -684,7 +684,7 @@ defmodule AshA2A.Courts.SA2AOntologyCourtTest do
 
   describe "sovereign control-plane TTL hygiene (v27.1.0 corpus)" do
     @sovereign_root Path.expand("../../priv/ontology/sovereign", __DIR__)
-    @sovereign_files ~w(hor_oracle_cards.ttl sovereign_cron_workspace.ttl t6_ui_shapes.ttl)
+    @sovereign_files ~w(cron_2027_exec_turnover.ttl hor_oracle_cards.ttl sovereign_cron_workspace.ttl t6_ui_shapes.ttl)
 
     # Public-prefix allowlist: court 16's @public_hosts (W3C, purl, a2a) extended
     # with the standards bodies the v27.1.0 sovereign corpus pins (FIBO/EDMC,
