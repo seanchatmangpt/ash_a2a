@@ -637,4 +637,147 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
                AshA2A.BurnIn.Soak.run(cycles: 1)
     end
   end
+
+  # --- COURT-11 W-FM VSM gate (W-FM lane L4-FM-VSM) -------------------------
+  # PRD capability 5 + DoD gate 6 semantics (ARDPRD_FM_REVOPS_ENGINE.md): the
+  # pure operator admission gate -- circuit-breaker precheck, the
+  # Tai.Planes-mirrored dual-plane clock law (fixed UTC-8 Pacific; Sat/Sun
+  # hold for :system5_explore; :autonomous_hardening admits 24/7), and the
+  # Little's Law operator WIP ceiling (default 1). Every refusal law is
+  # witnessed as a single-defect flip of an admitted control through the
+  # same public admit/2. Injected December PST-safe instants only; the
+  # module is pure -- no process, no clock read, no sleep, no mock.
+
+  describe "AshA2A.FM.VsmGate (PRD capability 5, DoD gate 6)" do
+    alias AshA2A.FM.VsmGate
+
+    doctest AshA2A.FM.VsmGate
+
+    @weekday ~U[2026-12-15T18:00:00Z]
+    @weekend ~U[2026-12-19T18:00:00Z]
+
+    test "weekday explore-plane admission through admit/2 (positive)" do
+      assert {:ok, %{plane: :system5_explore, pt_date: ~D[2026-12-15]}} =
+               VsmGate.admit(%{plane: :system5_explore, active_wip: 0}, now: @weekday)
+
+      assert {:ok, %{plane: :autonomous_hardening, pt_date: ~D[2026-12-15]}} =
+               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0}, now: @weekday)
+    end
+
+    test "weekend PT hold refuses explore work through admit/2 (RED WITNESS)" do
+      assert {:error, hold} =
+               VsmGate.admit(%{plane: :system5_explore, active_wip: 0}, now: @weekend)
+
+      assert hold.reason == :fm_clip
+      assert hold.law == :s5_explore_hold
+      assert hold.code == 58_704
+      assert hold.plane == :system5_explore
+      assert hold.pt_date == ~D[2026-12-19]
+
+      # Sunday is quiet too.
+      sunday = DateTime.add(@weekend, 24 * 3600, :second)
+
+      assert {:error, sunday_hold} =
+               VsmGate.admit(%{plane: :system5_explore, active_wip: 0}, now: sunday)
+
+      assert {sunday_hold.reason, sunday_hold.pt_date} == {:fm_clip, ~D[2026-12-20]}
+
+      # Control 1: the same request on the Tuesday instant admits, so only
+      # the quiet-window law can be the refusing law.
+      assert {:ok, _} = VsmGate.admit(%{plane: :system5_explore, active_wip: 0}, now: @weekday)
+
+      # Control 2: autonomous hardening admits on the SAME weekend instant,
+      # so the hold is plane-specific (mirrors Tai.Planes verdict/2).
+      assert {:ok, %{plane: :autonomous_hardening, pt_date: ~D[2026-12-19]}} =
+               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0}, now: @weekend)
+    end
+
+    test "WIP at the operator ceiling refuses through the same admit/2 (RED WITNESS)" do
+      # Default ceiling 1 (DoD gate 6): one in-flight work item saturates.
+      assert {:error, saturated} =
+               VsmGate.admit(%{plane: :system5_explore, active_wip: 1}, now: @weekday)
+
+      assert {saturated.reason, saturated.law, saturated.active_wip, saturated.wip_ceiling} ==
+               {:bcr_e018, :operator_wip_ceiling, 1, 1}
+
+      # Boundary control: strictly below the ceiling admits through the same
+      # public admit/2, so only the ceiling law can be the refusing law.
+      assert {:ok, _} =
+               VsmGate.admit(%{plane: :system5_explore, active_wip: 0}, now: @weekday)
+
+      # Explicit exact-integer ceiling override, boundary pinned both sides.
+      assert {:ok, _} =
+               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 3},
+                 now: @weekday,
+                 wip_ceiling: 4
+               )
+
+      assert {:error, %{reason: :bcr_e018, active_wip: 4, wip_ceiling: 4}} =
+               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 4},
+                 now: @weekday,
+                 wip_ceiling: 4
+               )
+    end
+
+    test "an open circuit breaker refuses before any other law (RED WITNESS)" do
+      # :open is the FM contract's spelling; :open_tripped is the Soak-visible
+      # AshPPlan.Breaker open state (witnessed by the burn-in legs above).
+      for state <- [:open, :open_tripped] do
+        assert {:error, %{reason: :breaker_open_tripped, breaker: ^state}} =
+                 VsmGate.admit(%{plane: :system5_explore, active_wip: 0},
+                   now: @weekday,
+                   breaker: state
+                 )
+      end
+
+      # Control: the same request with the breaker closed admits, so only
+      # the trip state can be the refusing law.
+      assert {:ok, _} =
+               VsmGate.admit(%{plane: :system5_explore, active_wip: 0},
+                 now: @weekday,
+                 breaker: :closed
+               )
+
+      # Fail-closed: an unknown breaker value is a typed refusal, not a raise.
+      assert {:error,
+              %{
+                reason: :canonical_type_forbidden,
+                field: :breaker,
+                value: "open"
+              }} =
+               VsmGate.admit(%{plane: :system5_explore, active_wip: 0},
+                 now: @weekday,
+                 breaker: "open"
+               )
+    end
+
+    test "float clock and float WIP are typed refusals before any law (RED WITNESS)" do
+      # A float spelling of the injected clock is refused, field-pinned,
+      # before any behavioural law runs.
+      assert {:error, clock} =
+               VsmGate.admit(%{plane: :system5_explore, active_wip: 0}, now: 1_765_833_600.0)
+
+      assert clock.reason == :canonical_float_forbidden
+      assert clock.field == :now
+      assert clock.value == 1_765_833_600.0
+
+      # Control: the DateTime spelling of the clock admits, so only the
+      # float literal can be the refusing law.
+      assert {:ok, _} = VsmGate.admit(%{plane: :system5_explore, active_wip: 0}, now: @weekday)
+
+      # Other wrong clock types are the type-class refusal, never a raise.
+      assert {:error, %{reason: :canonical_type_forbidden, field: :now, value: nil}} =
+               VsmGate.admit(%{plane: :system5_explore, active_wip: 0}, now: nil)
+
+      # The exact-integer law covers every integer field: float WIP refuses.
+      assert {:error, %{reason: :canonical_float_forbidden, field: :active_wip, value: 0.5}} =
+               VsmGate.admit(%{plane: :system5_explore, active_wip: 0.5}, now: @weekday)
+
+      assert {:error, %{reason: :canonical_float_forbidden, field: :wip_ceiling, value: 1.5}} =
+               VsmGate.admit(%{plane: :system5_explore, active_wip: 0},
+                 now: @weekday,
+                 wip_ceiling: 1.5
+               )
+    end
+  end
 end

@@ -42,6 +42,11 @@ defmodule AshA2A.ConsequenceKernel.RefusalCodes do
     bcr_e016: :blocked_policy,
     bcr_e017: :blocked_integrity,
     bcr_e018: :blocked_invalid,
+    fm_clip: :blocked_policy,
+    station_floor: :blocked_policy,
+    zero_custom: :blocked_policy,
+    horizon_trap: :blocked_policy,
+    custody_breach: :blocked_evidence,
     pccf_len_not_binary: :blocked_invalid,
     # W-C2 RFC-HOR-0001 Human-Oracle Membrane refusal vocabulary (additive, zero B-9 deferred band)
     hor_e001: :blocked_invalid,

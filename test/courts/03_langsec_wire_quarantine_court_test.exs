@@ -19,6 +19,12 @@ defmodule AshA2A.Courts.LangsecWireQuarantineCourtTest do
   same frame declaring more is refused; a valid JWT is admitted while a
   payload-tampered one is refused; the scanner is shown to flag a synthetic
   violating source.
+
+  The FM Hard Amplitude Limiter describe appends the PRD capability 1 court
+  (`ARDPRD_FM_REVOPS_ENGINE.md`): seven AM-band noise filters evaluated in
+  order over one payload by `AshA2A.FM.Limiter.evaluate/2`, every clip
+  refusing at W=0 with zero pages sent, zero queue writes, the clipping
+  filter name, and the content-addressed payload digest.
   """
 
   use ExUnit.Case, async: false
@@ -1086,6 +1092,204 @@ defmodule AshA2A.Courts.LangsecWireQuarantineCourtTest do
 
       assert {:error, %{refusal: :bcr_e017, detail: :rom_pin_not_canonical}} =
                Grammar.acoustic_rom_check(1.5, pin)
+    end
+  end
+
+  # -- FM Hard Amplitude Limiter: seven AM-band noise filters clip at W=0 --------
+  #
+  # ARDPRD_FM_REVOPS_ENGINE PRD functional capability 1 (ARD-INV-03..08,
+  # symbolic), W-FM lane L1-FM-LIMITER. Pure gate: payload + injected opts in,
+  # admission or W=0 clip refusal out; every clip carries pages_sent: 0,
+  # queue_writes: 0, the clipping filter's name, and the content-addressed
+  # payload digest. Hex codes 0xE541-0xE545 stay unemitted (collided avec
+  # band / B-9): the interim symbolic atom set is the vocabulary.
+
+  describe "FM limiter: seven AM-band noise filters clip at W=0 (ARDPRD_FM_REVOPS_ENGINE)" do
+    alias AshA2A.FM.Limiter
+    alias AshA2A.Genesis.DigestCanon
+
+    doctest Limiter
+
+    @clean %{
+      counterparty: "did:example:vito1",
+      intent: "capital coordination dossier request",
+      custody_balance_minor_units: 0
+    }
+
+    @clean_opts [station_count: 4, eta_min_bps: 6_900, ebs_score: 4]
+
+    defp admit(payload, overrides \\ []) do
+      Limiter.evaluate(payload, Keyword.merge(@clean_opts, overrides))
+    end
+
+    test "clean Sovereign-VITO payload admits with W=0 fields and a canonical payload digest" do
+      assert {:ok, admission} = admit(@clean)
+      assert admission.outcome == :admitted
+      assert admission.clipped_at == nil
+      assert admission.pages_sent == 0
+      assert admission.queue_writes == 0
+
+      assert String.starts_with?(admission.payload_ni, "ni:///sha-512;")
+      assert {:ok, <<_::size(512)>>} = DigestCanon.decode(admission.payload_ni)
+
+      # one payload is one content address; any mutation is a different one
+      assert {:ok, same} = admit(@clean)
+      assert same.payload_ni == admission.payload_ni
+
+      mutated = Map.put(@clean, :intent, "different dossier request")
+      assert {:ok, other} = admit(mutated)
+      refute other.payload_ni == admission.payload_ni
+
+      # boundary controls: exactly 4 stations, exactly 9999 bps at full stature
+      assert {:ok, _} = admit(@clean, station_count: 4, eta_min_bps: 9_999)
+    end
+
+    test "red witness: unsolicited prose (non-map payload) clips fm_clip at W=0" do
+      assert {:error, clip} = admit("please book a meeting to discuss")
+      assert clip.code == :fm_clip
+      assert clip.clipped_at == :unsolicited_prose
+      assert clip.detail == :payload_not_a_map
+      assert clip.pages_sent == 0 and clip.queue_writes == 0
+
+      assert {:error, list_clip} = admit([%{"say" => "hello"}])
+      assert {list_clip.code, list_clip.clipped_at} == {:fm_clip, :unsolicited_prose}
+    end
+
+    test "red witness: station count below the EHT N>=4 floor clips station_floor" do
+      for count <- [0, 3] do
+        assert {:error, clip} = admit(@clean, station_count: count)
+        assert clip.code == :station_floor
+        assert clip.clipped_at == :station_floor
+        assert clip.detail == %{declared: count}
+        assert clip.pages_sent == 0 and clip.queue_writes == 0
+      end
+
+      # fail-closed: an undeclared station count is not a passing station count
+      assert {:error, absent} = admit(@clean, station_count: nil)
+      assert absent.code == :station_floor
+      assert absent.detail == %{declared: 0}
+    end
+
+    test "red witness: synchronous meeting verbs clip fm_clip at W=0, case-insensitively" do
+      vectors = [
+        {"intro call", %{"plan" => "a quick 15-min intro call first"}},
+        {"book a meeting", %{"ask" => "Book a Meeting at your convenience"}},
+        {"discovery call", %{"next_step" => "schedule a DISCOVERY CALL"}},
+        {"intro call", %{"nested" => %{"deep" => ["an intro call"]}}}
+      ]
+
+      for {verb, payload} <- vectors do
+        assert {:error, clip} = admit(payload)
+        assert clip.code == :fm_clip
+        assert clip.clipped_at == :meeting_verb
+        assert clip.detail == %{matched_verb: verb}
+        assert clip.pages_sent == 0 and clip.queue_writes == 0
+      end
+
+      # order witness: the meeting-verb filter precedes the zero-custom filter
+      both = %{ask: "book a meeting", custom_thing__c: "value"}
+      assert {:error, order_clip} = admit(both)
+      assert order_clip.clipped_at == :meeting_verb
+    end
+
+    test "red witness: custom RFP/schema asks clip zero_custom at W=0" do
+      vectors = [
+        {:private_schema_c_field, %{account_escalation__c: "1"}},
+        {:private_schema_c_field, %{"nested" => %{"owner__c" => "x"}}},
+        {{:custom_ask, "custom schema"}, %{"scope" => "please do custom schema work"}},
+        {{:custom_ask, "rfp"}, %{"scope" => "fill out our RFP"}},
+        {{:custom_ask, "questionnaire"}, %{"scope" => "complete this vendor questionnaire"}}
+      ]
+
+      for {detail, payload} <- vectors do
+        assert {:error, clip} = admit(payload)
+        assert clip.code == :zero_custom
+        assert clip.clipped_at == :zero_custom
+        assert clip.detail == detail
+        assert clip.pages_sent == 0 and clip.queue_writes == 0
+      end
+    end
+
+    test "red witness: horizon trap clips eta_min_bps >= 10000 or EBS < 4/4 at W=0" do
+      assert {:error, eta_clip} = admit(@clean, eta_min_bps: 10_000)
+      assert {eta_clip.code, eta_clip.clipped_at} == {:horizon_trap, :horizon_trap}
+      assert eta_clip.detail == :capacity_or_stature_trapped
+
+      assert {:error, over} = admit(@clean, eta_min_bps: 10_001)
+      assert over.code == :horizon_trap
+
+      assert {:error, ebs_clip} = admit(@clean, ebs_score: 3)
+      assert {ebs_clip.code, ebs_clip.clipped_at} == {:horizon_trap, :horizon_trap}
+
+      # boundary control already pinned in the positive: 9999 bps at 4/4 admits.
+      # fail-closed: absent capacity or stature evidence is treated as trapped.
+      assert {:error, absent} = admit(@clean, eta_min_bps: nil, ebs_score: nil)
+      assert absent.code == :horizon_trap
+    end
+
+    test "red witness: non-zero (or absent) custody clips custody_breach at W=0" do
+      assert {:error, clip} = admit(Map.put(@clean, :custody_balance_minor_units, 1))
+      assert {clip.code, clip.clipped_at} == {:custody_breach, :custody_breach}
+      assert clip.detail == :custody_balance_not_zero
+
+      assert {:error, negative} = admit(Map.put(@clean, :custody_balance_minor_units, -250))
+      assert negative.code == :custody_breach
+
+      # fail-closed: an undeclared custody balance is never an admissible zero
+      assert {:error, absent} = admit(Map.delete(@clean, :custody_balance_minor_units))
+      assert absent.code == :custody_breach
+    end
+
+    test "red witness: truthy 2-hop LEI interlock clips bcr_e023 at W=0" do
+      assert {:error, clip} = admit(@clean, interlock: true)
+      assert {clip.code, clip.clipped_at, clip.detail} ==
+               {:bcr_e023, :two_hop_lei_interlock, :two_hop_lei_interlock}
+
+      assert {:error, truthy} = admit(@clean, interlock: 1)
+      assert truthy.code == :bcr_e023
+
+      # control: a falsy interlock admits
+      assert {:ok, _} = admit(@clean, interlock: false)
+    end
+
+    test "red witness: any float anywhere in payload or opts refuses bcr_e012 ahead of every filter" do
+      assert {:error, float_clip} = admit(Map.put(@clean, :intent, 1.5))
+      assert {float_clip.code, float_clip.clipped_at, float_clip.detail} ==
+               {:bcr_e012, :exact_integer_precision, :float_forbidden}
+
+      assert {:error, opts_float} = admit(@clean, eta_min_bps: 6_900.5)
+      assert opts_float.code == :bcr_e012
+
+      # order witness: the precision law precedes even the prose filter
+      assert {:error, raw} = Limiter.evaluate(1.5, @clean_opts)
+      assert {raw.code, raw.clipped_at} == {:bcr_e012, :exact_integer_precision}
+    end
+
+    test "W=0 law holds on every refusal: zero pages, zero queue writes, canonical digest" do
+      vectors = [
+        admit("unsolicited prose"),
+        admit(@clean, station_count: 2),
+        admit(%{"plan" => "book a meeting"}),
+        admit(%{"scope" => "custom schema migration"}),
+        admit(@clean, eta_min_bps: 10_000),
+        admit(Map.put(@clean, :custody_balance_minor_units, 5)),
+        admit(@clean, interlock: true),
+        admit(Map.put(@clean, :intent, 0.5))
+      ]
+
+      for {:error, clip} <- vectors do
+        assert %{
+                 code: code,
+                 clipped_at: clipped_at,
+                 pages_sent: 0,
+                 queue_writes: 0,
+                 payload_ni: payload_ni
+               } = clip
+
+        assert is_atom(code) and is_atom(clipped_at)
+        assert String.starts_with?(payload_ni, "ni:///sha-512;")
+        assert {:ok, <<_::size(512)>>} = DigestCanon.decode(payload_ni)
+      end
     end
   end
 end

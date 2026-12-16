@@ -1497,4 +1497,122 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
       }
     end
   end
+
+  # -- FM shadow-parity conservation kernel ------------------------------------------------
+  #
+  # ARDPRD_FM_REVOPS_ENGINE.md PRD capability 4 / CTQ-04 (`14` consecutive
+  # days with `0` unexplained integer-cent drift), W-FM lane L3-FM-PARITY.
+  # Pure gate; every refusal law is witnessed through the same public
+  # function as its positive leg, with hand-computed integer-cent vectors.
+  # Hex codes 0xE541-0xE545 are COLLIDED (avec band + B-9): the interim
+  # symbolic atom :custody_breach (the 0xE545 conservation/custody law)
+  # and the registered :bcr_e012 precision code are used instead.
+
+  describe "FM shadow-parity conservation kernel and 14-day parity law (ARDPRD_FM)" do
+    alias AshA2A.FM.Parity
+
+    doctest Parity
+
+    test "positive leg: aligned integer-cent ledgers diff to the exact drift_cents" do
+      # |500-500| + |250-250| = 0 -> perfect parity
+      assert Parity.check(%{pricing: 500, metering: 250}, %{pricing: 500, metering: 250}) ==
+               {:ok, %{drift_cents: 0}}
+
+      # |500-480| + |250-250| = 20 (legacy records 20 more cents than projected)
+      assert Parity.check(%{pricing: 500, metering: 250}, %{pricing: 480, metering: 250}) ==
+               {:ok, %{drift_cents: 20}}
+
+      # drift integrates in both directions: |100-130| = 30
+      assert Parity.check(%{pricing: 100}, %{pricing: 130}) == {:ok, %{drift_cents: 30}}
+
+      # signed cents are lawful ledger values: |-30 - (-25)| = 5
+      assert Parity.check(%{refund: -30}, %{refund: -25}) == {:ok, %{drift_cents: 5}}
+
+      # multi-key vector: |1000-997| + |42-45| + |7-7| = 6
+      assert Parity.check(%{a: 1000, b: 42, c: 7}, %{a: 997, b: 45, c: 7}) ==
+               {:ok, %{drift_cents: 6}}
+    end
+
+    test "RED WITNESS: a legacy-only key refuses :custody_breach naming the key" do
+      assert Parity.check(%{pricing: 500, ghost: 12}, %{pricing: 500}) ==
+               {:error, :custody_breach, %{key: :ghost, side: :legacy_only}}
+    end
+
+    test "RED WITNESS: a projected-only key refuses :custody_breach naming the key" do
+      assert Parity.check(%{pricing: 500}, %{pricing: 500, phantom: 12}) ==
+               {:error, :custody_breach, %{key: :phantom, side: :projected_only}}
+
+      # an empty legacy ledger against a non-empty projected one is a custody
+      # break, never a 100%-drift measurement
+      assert Parity.check(%{}, %{pricing: 480}) ==
+               {:error, :custody_breach, %{key: :pricing, side: :projected_only}}
+    end
+
+    test "RED WITNESS: float cents refuse typed :bcr_e012 through check/2" do
+      assert Parity.check(%{pricing: 500.5}, %{pricing: 500}) ==
+               {:error, :bcr_e012, %{detail: :ledger_cents_not_exact_integers}}
+
+      assert Parity.check(%{pricing: 500}, %{pricing: 499.25}) ==
+               {:error, :bcr_e012, %{detail: :ledger_cents_not_exact_integers}}
+
+      # a float in an otherwise aligned ledger refuses before any alignment or
+      # drift work is performed
+      assert Parity.check(%{pricing: 500, metering: 250.0}, %{pricing: 480, metering: 250}) ==
+               {:error, :bcr_e012, %{detail: :ledger_cents_not_exact_integers}}
+
+      # even a float KEY refuses (fail-closed precision scan covers keys)
+      assert Parity.check(%{500.5 => 1}, %{500.5 => 1}) ==
+               {:error, :bcr_e012, %{detail: :ledger_cents_not_exact_integers}}
+    end
+
+    test "RED WITNESS: non-integer cents and non-map ledgers refuse typed :bcr_e012" do
+      assert Parity.check(%{pricing: "500"}, %{pricing: 500}) ==
+               {:error, :bcr_e012, %{detail: :ledger_cents_not_exact_integers}}
+
+      assert Parity.check(%{pricing: nil}, %{pricing: 500}) ==
+               {:error, :bcr_e012, %{detail: :ledger_cents_not_exact_integers}}
+
+      assert Parity.check("not a ledger", %{pricing: 500}) ==
+               {:error, :bcr_e012, %{detail: :ledgers_not_maps}}
+    end
+
+    test "positive leg: 14 (and more) all-zero days prove cutover parity" do
+      assert Parity.parity_days(List.duplicate(0, 14)) ==
+               {:ok, %{status: :proven, first_bad_day: nil}}
+
+      assert Parity.parity_days(List.duplicate(0, 15)) ==
+               {:ok, %{status: :proven, first_bad_day: nil}}
+    end
+
+    test "RED WITNESS: 13 clean days cannot prove the 14-day window" do
+      assert Parity.parity_days(List.duplicate(0, 13)) ==
+               {:ok, %{status: :unproven, first_bad_day: nil}}
+    end
+
+    test "RED WITNESS: any nonzero day anywhere unproves the log at its exact index" do
+      # 13 clean days then a 7-cent day: unproven at 0-based day 13
+      assert Parity.parity_days(List.duplicate(0, 13) ++ [7]) ==
+               {:ok, %{status: :unproven, first_bad_day: 13}}
+
+      # a nonzero day disqualifies the whole log even with clean days after it
+      assert Parity.parity_days([1 | List.duplicate(0, 20)]) ==
+               {:ok, %{status: :unproven, first_bad_day: 0}}
+
+      assert Parity.parity_days([0, 5, 0]) == {:ok, %{status: :unproven, first_bad_day: 1}}
+    end
+
+    test "RED WITNESS: float, negative and non-integer day entries refuse typed :bcr_e012" do
+      assert Parity.parity_days(List.duplicate(0, 13) ++ [0.5]) ==
+               {:error, :bcr_e012, %{detail: :parity_days_not_exact_non_negative_integers}}
+
+      assert Parity.parity_days([-1, 0, 0]) ==
+               {:error, :bcr_e012, %{detail: :parity_days_not_exact_non_negative_integers}}
+
+      assert Parity.parity_days(["0", 0, 0]) ==
+               {:error, :bcr_e012, %{detail: :parity_days_not_exact_non_negative_integers}}
+
+      assert Parity.parity_days(:not_a_list) ==
+               {:error, :bcr_e012, %{detail: :parity_days_not_a_list}}
+    end
+  end
 end

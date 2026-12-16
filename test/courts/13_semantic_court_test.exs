@@ -1112,4 +1112,189 @@ defmodule AshA2A.Courts.SemanticCourt13Test do
       end
     end
   end
+
+  # -- FM PRD capability 3: zero-meeting 5-axis lattice routing (W-FM lane L2-FM-LATTICE) --
+  # Five exact-integer axes (each enumerated 1..5); each axis is governed by one
+  # symbolic interim FM gate atom (ARD-INV-03..07). The ARD hex band 0xE541-0xE545
+  # is COLLIDED with the registered avec band (B-9 pending), so the hex codes are
+  # never emitted: out-of-range coordinates refuse with the governed axis' own
+  # gate atom and precision laws ride the registered :bcr_e012. Every refusal law
+  # is witnessed as a single-defect flip through the same public route/2 as the
+  # positive legs, and the dossier is content-addressed with a canonical ni digest.
+
+  describe "AshA2A.FM.Lattice (FM PRD capability 3, interim gate atoms)" do
+    alias AshA2A.FM.Lattice
+
+    doctest AshA2A.FM.Lattice
+
+    test "route/2 compiles the hand-computed vertical dossier for two axis tuples" do
+      assert {:ok, d1} = Lattice.route({1, 1, 1, 1, 1})
+      assert d1.vertical == {1, 1, 1, 1, 1}
+
+      assert d1.gates == [
+               %{axis: :amplitude, value: 1, gate: :fm_clip},
+               %{axis: :stations, value: 1, gate: :station_floor},
+               %{axis: :custom, value: 1, gate: :zero_custom},
+               %{axis: :horizon, value: 1, gate: :horizon_trap},
+               %{axis: :settlement, value: 1, gate: :custody_breach}
+             ]
+
+      assert d1.lease_terms == %{
+               p28_sil: true,
+               custody_cents: 0,
+               settlement_axis: 1,
+               flat_fee_bps: 100
+             }
+
+      # The list form is the same coordinate; axis values span both enum edges.
+      assert {:ok, d2} = Lattice.route([2, 4, 3, 1, 5])
+      assert d2.vertical == {2, 4, 3, 1, 5}
+
+      assert d2.gates == [
+               %{axis: :amplitude, value: 2, gate: :fm_clip},
+               %{axis: :stations, value: 4, gate: :station_floor},
+               %{axis: :custom, value: 3, gate: :zero_custom},
+               %{axis: :horizon, value: 1, gate: :horizon_trap},
+               %{axis: :settlement, value: 5, gate: :custody_breach}
+             ]
+
+      assert d2.lease_terms == %{
+               p28_sil: true,
+               custody_cents: 0,
+               settlement_axis: 5,
+               flat_fee_bps: 500
+             }
+
+      refute d1 == d2
+      assert d1.digest != d2.digest
+
+      assert MapSet.new(Map.keys(d1)) == MapSet.new([:vertical, :gates, :lease_terms, :digest])
+      assert MapSet.new(Map.keys(d2)) == MapSet.new([:vertical, :gates, :lease_terms, :digest])
+    end
+
+    test "route/2 is deterministic and content-addresses the dossier with a canonical ni digest" do
+      assert {:ok, a} = Lattice.route({3, 3, 3, 3, 3})
+      assert {:ok, b} = Lattice.route([3, 3, 3, 3, 3])
+      assert a == b
+      assert a.digest == b.digest
+      assert Regex.match?(~r/\Ani:\/\/\/sha-512;[A-Za-z0-9_-]{86}\z/, a.digest)
+
+      # Non-vacuity: each single-axis perturbation moves the digest.
+      perturbations = [
+        {:amplitude, {4, 3, 3, 3, 3}},
+        {:stations, {3, 4, 3, 3, 3}},
+        {:custom, {3, 3, 4, 3, 3}},
+        {:horizon, {3, 3, 3, 4, 3}},
+        {:settlement, {3, 3, 3, 3, 4}}
+      ]
+
+      assert length(perturbations) == 5
+
+      for {axis, tuple} <- perturbations do
+        assert {:ok, moved} = Lattice.route(tuple)
+        assert moved.vertical == tuple
+        assert moved.digest != a.digest, "perturbing the #{axis} axis did not move the digest"
+      end
+    end
+
+    test "RED WITNESS: an out-of-range axis flips the eligible tuple through route/2 with the governed axis' gate atom" do
+      assert {:ok, _} = Lattice.route({1, 1, 1, 1, 1})
+
+      mutations = [
+        {:amplitude_low, {0, 1, 1, 1, 1}, :fm_clip, :amplitude, 0},
+        {:amplitude_high, {6, 1, 1, 1, 1}, :fm_clip, :amplitude, 6},
+        {:amplitude_negative, {-1, 1, 1, 1, 1}, :fm_clip, :amplitude, -1},
+        {:stations_low, {1, 0, 1, 1, 1}, :station_floor, :stations, 0},
+        {:stations_high, {1, 6, 1, 1, 1}, :station_floor, :stations, 6},
+        {:custom_low, {1, 1, 0, 1, 1}, :zero_custom, :custom, 0},
+        {:custom_high, {1, 1, 6, 1, 1}, :zero_custom, :custom, 6},
+        {:horizon_low, {1, 1, 1, 0, 1}, :horizon_trap, :horizon, 0},
+        {:horizon_high, {1, 1, 1, 6, 1}, :horizon_trap, :horizon, 6},
+        {:settlement_low, {1, 1, 1, 1, 0}, :custody_breach, :settlement, 0},
+        {:settlement_high, {1, 1, 1, 1, 6}, :custody_breach, :settlement, 6},
+        {:settlement_negative, {1, 1, 1, 1, -1}, :custody_breach, :settlement, -1}
+      ]
+
+      assert length(mutations) == 12
+
+      for {name, tuple, gate, axis, value} <- mutations do
+        assert {:error,
+                %{
+                  code: ^gate,
+                  detail: :fm_lattice_axis_out_of_range,
+                  axis: ^axis,
+                  value: ^value
+                }} = Lattice.route(tuple), "mutation #{name} did not flip"
+      end
+    end
+
+    test "RED WITNESS: a float axis is a BCR-E012 precision refusal naming the offending axis" do
+      assert {:error,
+              %{
+                code: :bcr_e012,
+                detail: :fm_lattice_axis_not_exact_integer,
+                axis: :amplitude,
+                value: 1.0
+              }} = Lattice.route({1.0, 1, 1, 1, 1})
+
+      assert {:error,
+              %{
+                code: :bcr_e012,
+                detail: :fm_lattice_axis_not_exact_integer,
+                axis: :horizon,
+                value: 2.5
+              }} = Lattice.route({1, 1, 1, 2.5, 1})
+
+      assert {:error,
+              %{
+                code: :bcr_e012,
+                detail: :fm_lattice_axis_not_exact_integer,
+                axis: :settlement,
+                value: 2.0
+              }} = Lattice.route({1, 1, 1, 1, 2.0})
+    end
+
+    test "RED WITNESS: a non-integer axis (atom/binary/boolean) rides the same BCR-E012 precision law" do
+      assert {:error,
+              %{
+                code: :bcr_e012,
+                detail: :fm_lattice_axis_not_exact_integer,
+                axis: :stations,
+                value: :four
+              }} = Lattice.route({1, :four, 1, 1, 1})
+
+      assert {:error,
+              %{
+                code: :bcr_e012,
+                detail: :fm_lattice_axis_not_exact_integer,
+                axis: :custom,
+                value: "3"
+              }} = Lattice.route({1, 1, "3", 1, 1})
+
+      assert {:error,
+              %{
+                code: :bcr_e012,
+                detail: :fm_lattice_axis_not_exact_integer,
+                axis: :horizon,
+                value: true
+              }} = Lattice.route({1, 1, 1, true, 1})
+    end
+
+    test "RED WITNESS: a missing axis (wrong arity or non-coordinate shape) is a BCR-E012 shape refusal" do
+      assert {:error, %{code: :bcr_e012, detail: :fm_lattice_not_five_axes}} =
+               Lattice.route({1, 1, 1, 1})
+
+      assert {:error, %{code: :bcr_e012, detail: :fm_lattice_not_five_axes}} =
+               Lattice.route([1, 1, 1, 1, 1, 1])
+
+      assert {:error, %{code: :bcr_e012, detail: :fm_lattice_not_five_axes}} =
+               Lattice.route(%{amplitude: 1, stations: 1, custom: 1, horizon: 1, settlement: 1})
+
+      assert {:error, %{code: :bcr_e012, detail: :fm_lattice_not_five_axes}} =
+               Lattice.route(nil)
+
+      assert {:error, %{code: :bcr_e012, detail: :fm_lattice_opts_invalid}} =
+               Lattice.route({1, 1, 1, 1, 1}, :bogus)
+    end
+  end
 end
