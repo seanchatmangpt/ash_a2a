@@ -239,6 +239,7 @@ defmodule AshA2A.Courts.TaskStoreStateMachineCourtTest do
 
     doctest AshA2A.HumanOracle.PreCall
     doctest AshA2A.HumanOracle.Dossier
+    doctest AshA2A.Protocol.HumanOracleCard
 
     @base_request %{
       entity_lei: "5493001KJTIIGC8Y1R12",
@@ -342,5 +343,170 @@ defmodule AshA2A.Courts.TaskStoreStateMachineCourtTest do
 
       assert {:ok, :blocked_invalid} = RefusalCodes.classify(:bcr_e012)
     end
+  end
+
+  # -- WB-L2 (X01 deferred integration): AshPPlan.Cron.Exclusion seam legs -----
+  # Path-mode probe per docs/explanation/pplan-seams.md: the seam legs compile
+  # only when the sealed ash_pplan cron surface is loadable
+  # (ASH_A2A_LOCAL_DEPS=1); Hex-pin mode must stay green with a loud [SKIP].
+  if Code.ensure_loaded?(AshPPlan.Cron.Lease) do
+    # Real caller-wired verdict sources for the {:predicate, {m, f, a}} seam.
+    # Exported on purpose: AshPPlan.Cron.Exclusion checks function_exported?/3
+    # before admitting a predicate MFA (invoked as apply(m, f, [tick | args]));
+    # per its moduledoc this is "a real collaborator by construction" -- the
+    # court wires its own verdict source, no stubs, no mocks.
+    def exclusion_seam_predicate(tick, :odd), do: rem(tick, 2) == 1
+    def exclusion_seam_predicate(_tick, :never), do: false
+
+    def exclusion_seam_non_boolean_verdict(tick, _marker), do: {:refused, tick}
+
+    describe "COURT-06/WB-L2: AshPPlan.Cron.Exclusion seam partition + Non-Firing Attestation (RFC-CRON-0001 §3.1 / §4.4 Example A, CRON-E007)" do
+      alias AshPPlan.Cron.Exclusion
+
+      @tag :pplan_court
+      test "span partition positive: bare span and {:spans, [...]} group exclude only inside ticks, inclusive on both ends, input order preserved" do
+        span = {1_700_000_000, 1_700_000_600}
+
+        assert {:ok, %{admissible: [1_699_999_999, 1_700_000_601], excluded: excluded}} =
+                 Exclusion.admissible(
+                   [1_699_999_999, 1_700_000_000, 1_700_000_300, 1_700_000_600, 1_700_000_601],
+                   [span]
+                 )
+
+        assert excluded == [
+                 %AshPPlan.Cron.Exclusion{tick: 1_700_000_000, span: span, reason: :span},
+                 %AshPPlan.Cron.Exclusion{tick: 1_700_000_300, span: span, reason: :span},
+                 %AshPPlan.Cron.Exclusion{tick: 1_700_000_600, span: span, reason: :span}
+               ]
+
+        # the tagged {:spans, [...]} source spelling partitions identically
+        assert {:ok, %{admissible: [1_699_999_999, 1_700_000_601], excluded: tagged}} =
+                 Exclusion.admissible(
+                   [1_699_999_999, 1_700_000_000, 1_700_000_300, 1_700_000_600, 1_700_000_601],
+                   [{:spans, [span]}]
+                 )
+
+        assert tagged == excluded
+      end
+
+      @tag :pplan_court
+      test "predicate positive: a real caller-wired exported MFA excludes exactly its matched ticks" do
+        assert {:ok, %{admissible: [2_000, 2_002], excluded: excluded}} =
+                 Exclusion.admissible([2_000, 2_001, 2_002, 2_003], [
+                   {:predicate, {__MODULE__, :exclusion_seam_predicate, [:odd]}}
+                 ])
+
+        assert excluded == [
+                 %AshPPlan.Cron.Exclusion{tick: 2_001, span: nil, reason: :predicate},
+                 %AshPPlan.Cron.Exclusion{tick: 2_003, span: nil, reason: :predicate}
+               ]
+      end
+
+      @tag :pplan_court
+      test "RED WITNESS: strict exclusion dominance -- a tick inside a span lands in :excluded with the matched span and no later source re-admits it" do
+        span = {9_000, 10_000}
+        later = {9_500, 9_600}
+
+        # both spans match; the FIRST matching span is recorded and the tick is
+        # excluded exactly once (strict dominance: never re-admitted, never doubled)
+        assert {:ok, %{admissible: [], excluded: [dominant]}} =
+                 Exclusion.admissible([9_500], [span, later])
+
+        assert dominant == %AshPPlan.Cron.Exclusion{tick: 9_500, span: {9_000, 10_000}, reason: :span}
+
+        # a later PREDICATE verdict source cannot re-admit the span-excluded tick
+        assert {:ok, %{admissible: [], excluded: [still]}} =
+                 Exclusion.admissible([9_500], [
+                   span,
+                   {:predicate, {__MODULE__, :exclusion_seam_predicate, [:never]}}
+                 ])
+
+        assert still == %AshPPlan.Cron.Exclusion{tick: 9_500, span: {9_000, 10_000}, reason: :span}
+
+        # reverse composition: when the predicate source matches first, its
+        # verdict is the recorded exclusion, not the later span behind it
+        assert {:ok, %{admissible: [], excluded: [pred_first]}} =
+                 Exclusion.admissible([9_501], [
+                   {:predicate, {__MODULE__, :exclusion_seam_predicate, [:odd]}},
+                   {9_501, 9_600}
+                 ])
+
+        assert pred_first == %AshPPlan.Cron.Exclusion{tick: 9_501, span: nil, reason: :predicate}
+      end
+
+      @tag :pplan_court
+      test "RED WITNESS: invalid spans and predicate verdict sources refuse the whole evaluation fail-closed" do
+        # inverted bounds
+        assert {:error, %{reason: :invalid_exclusion_span, span: {3, 1}, detail: :inverted}} =
+                 Exclusion.admissible([2], [{3, 1}])
+
+        # IEEE 754 floating-point bounds are banned on this surface
+        assert {:error, %{reason: :invalid_exclusion_span, span: {1.5, 2}, detail: :non_integer_bounds}} =
+                 Exclusion.admissible([2], [{1.5, 2}])
+
+        # a non-2-tuple is not a span at all
+        assert {:error, %{reason: :invalid_exclusion_spec, exclusion: {1, 2, 3}}} =
+                 Exclusion.admissible([2], [{1, 2, 3}])
+
+        # a malformed exclusion spec refuses the WHOLE evaluation: no partial
+        # admissible set leaks past a malformed source (fail closed)
+        assert {:error, %{reason: :invalid_exclusion_spec, exclusion: :bogus}} =
+                 Exclusion.admissible([2, 3], [:bogus, {0, 1}])
+
+        assert {:error, %{reason: :invalid_admissible_request, ticks: :not_a_list}} =
+                 Exclusion.admissible(:not_a_list, [])
+
+        # the predicate verdict source must be an exported MFA...
+        assert {:error, %{reason: :unknown_predicate, exclusion: {:predicate, refused_mfa}}} =
+                 Exclusion.admissible([2], [
+                   {:predicate, {__MODULE__, :missing_seam_predicate_xyz, []}}
+                 ])
+
+        assert refused_mfa == {__MODULE__, :missing_seam_predicate_xyz, []}
+
+        # ...and it must return a boolean verdict for every candidate tick
+        assert {:error, %{reason: :invalid_predicate_result, tick: 2, result: {:refused, 2}}} =
+                 Exclusion.admissible([2], [
+                   {:predicate, {__MODULE__, :exclusion_seam_non_boolean_verdict, [:marker]}}
+                 ])
+      end
+
+      @tag :pplan_court
+      test "excluded_tick_attestation/3 shape: deterministic Non-Firing Attestation content, plan_invocations: 0" do
+        span = {1_700_000_000, 1_700_000_600}
+
+        attestation = Exclusion.excluded_tick_attestation(1_700_000_300, span, :span)
+
+        assert %{
+                 tick: 1_700_000_300,
+                 span: {1_700_000_000, 1_700_000_600},
+                 reason: :ulysses_exclusion_dominance,
+                 plan_invocations: 0,
+                 rfc: "RFC-CRON-0001:3.1"
+               } = attestation
+
+        # a pure function of its inputs: term-identical across calls
+        assert :erlang.term_to_binary(attestation) ==
+                 :erlang.term_to_binary(
+                   Exclusion.excluded_tick_attestation(1_700_000_300, span, :span)
+                 )
+
+        # predicate-excluded tick: matched span is nil, zero-invocation law unchanged
+        assert %{span: nil, reason: :ulysses_exclusion_dominance, plan_invocations: 0, rfc: "RFC-CRON-0001:3.1"} =
+                 Exclusion.excluded_tick_attestation(2_001, nil, :predicate)
+
+        # RED WITNESS through the same public function: a non-integer tick and a
+        # reason outside the span/predicate vocabulary both refuse typed
+        assert {:error, %{reason: :invalid_attestation_tick, tick: "not-a-tick"}} =
+                 Exclusion.excluded_tick_attestation("not-a-tick", span, :span)
+
+        assert {:error, %{reason: :invalid_attestation_tick, tick: 1}} =
+                 Exclusion.excluded_tick_attestation(1, span, :bogus)
+      end
+    end
+  else
+    IO.puts(
+      "[SKIP] 06_task_store_statemachine_court_test.exs: AshPPlan.Cron.{Lease,Exclusion} not loadable (Hex-pin mode) -- Cron.Exclusion seam legs not compiled"
+    )
   end
 end

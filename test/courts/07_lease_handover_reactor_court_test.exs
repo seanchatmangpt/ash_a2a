@@ -1080,4 +1080,387 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
                Quorum.classify_outcome(1_000, evaluated_at_utc_sec: 1_000 + 86_399, ttl_sec: 86_400)
     end
   end
+
+  # ---------------------------------------------------------------------
+  # W-INT / WB-L1-CRONLEASE: AshPPlan.Cron.Lease seam legs
+  # (deferred W-C1 integration; sealed ash_pplan heads 4105c19+70b803f+09a87b6)
+  #
+  # Path-mode probe per docs/explanation/pplan-seams.md: the seam legs compile
+  # only when the sealed ash_pplan cron surface is loadable
+  # (ASH_A2A_LOCAL_DEPS=1); Hex-pin mode stays green with a loud [SKIP].
+  # KEY LAW: every arbiter starts with a unique name atom through
+  # start_supervised! (the module default name would collide across stacked
+  # runs); every refusal law below is exercised through the same public
+  # acquire/complete/classify_missed functions as its positive, and final
+  # state is asserted after each refusal.
+  # ---------------------------------------------------------------------
+  if Code.ensure_loaded?(AshPPlan.Cron.Lease) do
+    defp cronlease_t0, do: 1_797_861_600
+
+    # Real compensation collaborator for the TTL-expiry leg: the arbiter
+    # invokes this exported MFA exactly once with the expiry receipt appended
+    # as the final argument. The receipt content and the sealed terminal tick
+    # state are what is asserted -- no fakes, no interaction-only assertions.
+    def cronlease_compensate_probe(parent, receipt),
+      do: send(parent, {:cronlease_compensated, receipt})
+
+    defp start_cron_lease! do
+      # fully qualified: the CronLease alias below is lexically forward-only
+      name = :"c07_cron_lease_#{System.unique_integer([:positive])}"
+
+      # Explicit unique child id: ExUnit's supervisor keys children by the
+    # spec's module atom, so a second start_supervised! of the same module
+    # reads the supervisor's {:already_started, pid}.
+    start_supervised!(%{
+      id: {:c07_cron_lease, name},
+      start: {AshPPlan.Cron.Lease, :start_link, [[name: name]]}
+    })
+
+      name
+    end
+
+    describe "COURT-07/WB-L1-CRONLEASE: AshPPlan.Cron.Lease seam legs (RFC-CRON-0001 §3.2 / §6.1)" do
+      alias AshPPlan.Cron.Lease, as: CronLease
+      alias AshA2A.Semantic.Refusal
+
+      @tag :pplan_court
+      test "unique-named arbiters run the acquire/complete digest chain; per-instance tables do not collide" do
+        a = start_cron_lease!()
+        b = start_cron_lease!()
+        sid = "c07-cron-chain"
+
+        assert {:ok, granted} =
+                 CronLease.acquire(a, sid, cronlease_t0(),
+                   tick_seq: 1,
+                   now: cronlease_t0(),
+                   ttl: 10
+                 )
+
+        assert granted.state == :lease_active
+        assert granted.tick_seq == 1
+        assert granted.granted_at == cronlease_t0()
+        assert granted.expires_at == cronlease_t0() + 10
+
+        assert {:ok, sealed} =
+                 CronLease.complete(a, sid, cronlease_t0(), now: cronlease_t0() + 3)
+
+        assert sealed.state == :fired_completed
+        assert sealed.receipt.tick_seq == 1
+        assert sealed.receipt.completed_at == cronlease_t0() + 3
+        assert is_binary(sealed.digest) and byte_size(sealed.digest) == 64
+
+        assert {:ok, snap_a} = CronLease.snapshot(a, sid)
+        assert snap_a.seq == 1
+        assert snap_a.last_digest == sealed.digest
+        assert snap_a.active == nil
+        assert snap_a.ticks[cronlease_t0()].state == :fired_completed
+        assert snap_a.ticks[cronlease_t0()].receipt == sealed.receipt
+
+        # The second unique-named arbiter owns an independent register for the
+        # SAME schedule id: its first tick_seq is 1 again and its digest chain
+        # is empty (a shared table would refuse tick_seq 1 as a seq gap).
+        assert {:ok, granted_b} =
+                 CronLease.acquire(b, sid, cronlease_t0(), tick_seq: 1, now: cronlease_t0(), ttl: 10)
+
+        assert granted_b.tick_seq == 1
+
+        assert {:ok, snap_b} = CronLease.snapshot(b, sid)
+        assert snap_b.seq == 1
+        assert snap_b.last_digest == nil
+        assert snap_b.active.tick_seq == 1
+      end
+
+      @tag :pplan_court
+      test "RED WITNESS: CRON-E003 terminal replay, tick-seq gap, and prev-digest mismatch refuse and leave the chain untouched" do
+        arbiter = start_cron_lease!()
+        sid = "c07-cron-e003"
+
+        assert {:ok, _} =
+                 CronLease.acquire(arbiter, sid, cronlease_t0(),
+                   tick_seq: 1,
+                   now: cronlease_t0(),
+                   ttl: 100
+                 )
+
+        assert {:ok, sealed} =
+                 CronLease.complete(arbiter, sid, cronlease_t0(), now: cronlease_t0() + 1)
+
+        d1 = sealed.digest
+
+        # (1) terminal replay: an already-terminal tick can never be re-acquired
+        assert {:error, %{reason: :lease_replay_refused, wire_code: "CRON-E003"} = r1} =
+                 CronLease.acquire(arbiter, sid, cronlease_t0(),
+                   tick_seq: 2,
+                   now: cronlease_t0() + 2,
+                   prev_digest: d1
+                 )
+
+        assert r1.sealed_state == :fired_completed
+        assert r1.scheduled_utc_sec == cronlease_t0()
+
+        # (2) a seq gap 2 -> 5 on the next admissible tick refuses with the
+        # exact expected/got sequence numbers
+        assert {:error, %{reason: :tick_seq_gap_refused, wire_code: "CRON-E003"} = r2} =
+                 CronLease.acquire(arbiter, sid, cronlease_t0() + 60,
+                   tick_seq: 5,
+                   now: cronlease_t0() + 60,
+                   prev_digest: d1
+                 )
+
+        assert r2.expected_seq == 2
+        assert r2.got_seq == 5
+
+        # (3) prev_digest mismatch (and its missing-prev_digest spelling) both
+        # disclose the expected digest and seal nothing
+        assert {:error, %{reason: :prev_digest_mismatch_refused, wire_code: "CRON-E003"} = r3} =
+                 CronLease.acquire(arbiter, sid, cronlease_t0() + 60,
+                   tick_seq: 2,
+                   now: cronlease_t0() + 60,
+                   prev_digest: "c07-not-the-chain-digest"
+                 )
+
+        assert r3.expected_digest == d1
+        assert r3.got_digest == "c07-not-the-chain-digest"
+
+        assert {:error,
+                %{
+                  reason: :prev_digest_mismatch_refused,
+                  wire_code: "CRON-E003",
+                  expected_digest: ^d1,
+                  got_digest: nil
+                }} =
+                 CronLease.acquire(arbiter, sid, cronlease_t0() + 60,
+                   tick_seq: 2,
+                   now: cronlease_t0() + 60
+                 )
+
+        # RED WITNESS state closure: every refusal left the committed sequence,
+        # the digest chain, and the lease register exactly as the positive
+        # control sealed them (zero partial mutation)
+        assert {:ok, snap} = CronLease.snapshot(arbiter, sid)
+        assert snap.seq == 1
+        assert snap.last_digest == d1
+        assert snap.active == nil
+
+        # ...and the chain still advances with the correct prev_digest
+        assert {:ok, granted} =
+                 CronLease.acquire(arbiter, sid, cronlease_t0() + 120,
+                   tick_seq: 2,
+                   now: cronlease_t0() + 120,
+                   prev_digest: d1
+                 )
+
+        assert granted.tick_seq == 2
+
+        assert {:ok, snap2} = CronLease.snapshot(arbiter, sid)
+        assert snap2.seq == 2
+        assert snap2.last_digest == d1
+        assert snap2.active.scheduled_utc_sec == cronlease_t0() + 120
+      end
+
+      @tag :pplan_court
+      test "RED WITNESS: CRON-E008 overlap refuses tick k+1 and the duplicate trigger; the active lease is preserved undisturbed" do
+        arbiter = start_cron_lease!()
+        sid = "c07-cron-e008"
+
+        assert {:ok, first} =
+                 CronLease.acquire(arbiter, sid, cronlease_t0(),
+                   tick_seq: 1,
+                   now: cronlease_t0(),
+                   ttl: 100
+                 )
+
+        assert {:error, %{reason: :lease_overlap_refused, wire_code: "CRON-E008"} = r2} =
+                 CronLease.acquire(arbiter, sid, cronlease_t0() + 60,
+                   tick_seq: 2,
+                   now: cronlease_t0() + 1
+                 )
+
+        assert r2.active_tick == cronlease_t0()
+        assert r2.active_tick_seq == 1
+        assert r2.active_expires_at == cronlease_t0() + 100
+
+        assert {:error, %{reason: :lease_overlap_refused, detail: :duplicate_trigger_on_live_lease}} =
+                 CronLease.acquire(arbiter, sid, cronlease_t0(), tick_seq: 2, now: cronlease_t0() + 1)
+
+        # a completion proof aimed at a tick other than the active one is a
+        # typed no-active-lease refusal; the active lease is not disturbed
+        assert {:error, %{reason: :no_active_lease}} =
+                 CronLease.complete(arbiter, sid, cronlease_t0() + 60, now: cronlease_t0() + 2)
+
+        assert {:ok, sealed} =
+                 CronLease.complete(arbiter, sid, cronlease_t0(), now: cronlease_t0() + 2)
+
+        assert sealed.receipt.tick_seq == 1
+        assert first.granted_at == cronlease_t0()
+
+        assert {:ok, snap} = CronLease.snapshot(arbiter, sid)
+        assert snap.active == nil
+        assert snap.seq == 1
+        assert snap.last_digest == sealed.digest
+        assert snap.ticks[cronlease_t0()].state == :fired_completed
+      end
+
+      @tag :pplan_court
+      test "TTL expiry compensates exactly once per expired tick through the injected clock" do
+        arbiter = start_cron_lease!()
+        sid = "c07-cron-ttl"
+        parent = self()
+
+        assert {:ok, granted} =
+                 CronLease.acquire(arbiter, sid, cronlease_t0(),
+                   tick_seq: 1,
+                   now: cronlease_t0(),
+                   ttl: 10,
+                   on_expire: {__MODULE__, :cronlease_compensate_probe, [parent]}
+                 )
+
+        assert granted.expires_at == cronlease_t0() + 10
+
+        # completing the still-active lease after its TTL is a typed refusal
+        # (compensation owns the tick); no acquire has run, so the expired
+        # lease is still the active one and no compensation has fired yet
+        assert {:error,
+                %{
+                  reason: :lease_already_expired,
+                  expires_at: expired_at,
+                  detail: :compensation_on_next_acquire
+                }} =
+                 CronLease.complete(arbiter, sid, cronlease_t0(), now: cronlease_t0() + 11)
+
+        assert expired_at == cronlease_t0() + 10
+
+        # detecting acquire past the TTL: the sweep compensates the expired
+        # lease synchronously inside the arbiter BEFORE the reply -- the typed
+        # refusal discloses the compensation digest and proves the rollback
+        # already fired exactly once
+        assert {:error, %{reason: :prev_digest_mismatch_refused, expected_digest: d1}} =
+                 CronLease.acquire(arbiter, sid, cronlease_t0() + 60,
+                   tick_seq: 2,
+                   now: cronlease_t0() + 11,
+                   ttl: 10
+                 )
+
+        assert_receive {:cronlease_compensated, r1}, 2_000
+        assert r1.state == :lease_expired_compensated
+        assert r1.scheduled_utc_sec == cronlease_t0()
+        assert r1.tick_seq == 1
+        assert r1.granted_at == cronlease_t0()
+        assert r1.compensated_at == cronlease_t0() + 11
+        assert r1.digest == d1
+
+        # the detecting tick is admitted once the disclosed digest is presented
+        assert {:ok, granted2} =
+                 CronLease.acquire(arbiter, sid, cronlease_t0() + 60,
+                   tick_seq: 2,
+                   now: cronlease_t0() + 11,
+                   ttl: 10,
+                   prev_digest: d1,
+                   # the exactly-once law is per-lease: each new lease carries
+                   # its own rollback probe, or its expiry compensates without
+                   # notifying this test process
+                   on_expire: {__MODULE__, :cronlease_compensate_probe, [parent]}
+                 )
+
+        assert granted2.tick_seq == 2
+
+        # second cycle: the same exactly-once law on the next tick -- one
+        # compensation per expired tick, never two for one tick
+        assert {:error,
+                %{
+                  reason: :lease_already_expired,
+                  expires_at: second_expires_at,
+                  detail: :compensation_on_next_acquire
+                }} =
+                 CronLease.complete(arbiter, sid, cronlease_t0() + 60, now: cronlease_t0() + 30)
+
+        assert second_expires_at == cronlease_t0() + 21
+
+        assert {:error, %{reason: :prev_digest_mismatch_refused, expected_digest: d2}} =
+                 CronLease.acquire(arbiter, sid, cronlease_t0() + 120,
+                   tick_seq: 3,
+                   now: cronlease_t0() + 40
+                 )
+
+        assert_receive {:cronlease_compensated, r2}, 2_000
+        assert r2.state == :lease_expired_compensated
+        assert r2.scheduled_utc_sec == cronlease_t0() + 60
+        assert r2.tick_seq == 2
+        assert r2.compensated_at == cronlease_t0() + 40
+        assert r2.digest == d2
+
+        assert {:ok, granted3} =
+                 CronLease.acquire(arbiter, sid, cronlease_t0() + 120,
+                   tick_seq: 3,
+                   now: cronlease_t0() + 40,
+                   ttl: 10,
+                   prev_digest: d2
+                 )
+
+        assert granted3.tick_seq == 3
+
+        # exactly once, structurally: no third compensation can fire while the
+        # tick-3 lease is live, and the sealed terminals can never re-fire
+        refute_receive {:cronlease_compensated, _}, 100
+
+        assert {:ok, snap} = CronLease.snapshot(arbiter, sid)
+        assert snap.ticks[cronlease_t0()].state == :lease_expired_compensated
+        assert snap.ticks[cronlease_t0() + 60].state == :lease_expired_compensated
+        assert snap.seq == 3
+        assert snap.active.tick_seq == 3
+        assert snap.last_digest == d2
+      end
+
+      @tag :pplan_court
+      test "SEAM: the bounded FOND recovery classifier joins the ash_a2a S42 refusal taxonomy" do
+        ticks = Enum.map(1..10, fn i -> cronlease_t0() + 3600 * i end)
+
+        # CRON-E012 positive through the same public function as the refusal:
+        # a lawful batch (n <= k_max) replays sequentially, zero attested
+        assert {:ok, lawful} = CronLease.classify_missed(:bounded_replay_n, Enum.take(ticks, 2), 2)
+        assert lawful.mode == :bounded_replay_n
+        assert lawful.catchup == Enum.take(ticks, 2)
+        assert lawful.attested == []
+        assert lawful.sequential == true
+
+        # CRON-E012 red: 10 missed ticks against a declared K_max of 2 refuse
+        # fail-closed (thundering herd), never a silent cap-and-continue
+        assert {:error, herd} = CronLease.classify_missed(:bounded_replay_n, ticks, 2)
+        assert herd.reason == :thundering_herd_catchup_breach
+        assert herd.wire_code == "CRON-E012"
+        assert herd.requested_catchup == 10
+        assert herd.declared_k_max == 2
+
+        # Cross-repo vocabulary join: the ash_pplan refusal lifts through the
+        # total ash_a2a S42 lift without renaming -- the original refusal map
+        # (reason atom + wire code) is preserved verbatim as :detail. The
+        # closed 18-class taxonomy carries no CRON class yet, so the honest
+        # fail-closed landing is BLOCKED_UNKNOWN (:unknown standing), never a
+        # silent admit and never a crash.
+        lifted = Refusal.from_error({:error, herd}, :cron_lease_classify_missed)
+        assert %Refusal{} = lifted
+        assert lifted.class == :blocked_unknown
+        assert lifted.code == :unclassified_error
+        assert lifted.stage == :cron_lease_classify_missed
+        assert lifted.detail == herd
+        assert lifted.lawful? == true
+        assert Refusal.class?(:blocked_unknown)
+        assert Refusal.terminal_standing(lifted) == :unknown
+
+        # the direct atom classification agrees with the lifted envelope
+        assert Refusal.classify(:thundering_herd_catchup_breach) == :blocked_unknown
+
+        # Anti-vacuity contrast: the same helper and the same call shape
+        # classify a shared-vocabulary code positively -- :blocked_unknown
+        # above is the taxonomy's real verdict on the CronLease vocabulary,
+        # not a dead classifier.
+        assert %Refusal{class: :refused_authority, code: :authority_required, stage: :cron_lease_classify_missed} =
+                 Refusal.from_error({:error, %{code: :authority_required}}, :cron_lease_classify_missed)
+      end
+    end
+  else
+    IO.puts(
+      "[SKIP] 07_lease_handover_reactor_court_test.exs: AshPPlan.Cron.Lease not loadable (Hex-pin mode) -- CronLease seam legs not compiled"
+    )
+  end
 end
