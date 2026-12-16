@@ -39,6 +39,9 @@ defmodule AshA2A.ConsequenceKernel.RefusalCodes do
     standing_unknown_outcome: :blocked_state,
     standing_evidence_missing: :blocked_evidence,
     effector_contract_violation: :blocked_architecture,
+    bcr_e016: :blocked_policy,
+    bcr_e017: :blocked_integrity,
+    bcr_e018: :blocked_invalid,
     pccf_len_not_binary: :blocked_invalid,
     # W-C2 RFC-HOR-0001 Human-Oracle Membrane refusal vocabulary (additive, zero B-9 deferred band)
     hor_e001: :blocked_invalid,

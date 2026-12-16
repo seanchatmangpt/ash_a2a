@@ -894,4 +894,198 @@ defmodule AshA2A.Courts.LangsecWireQuarantineCourtTest do
                {:error, :bcr_e012}
     end
   end
+
+  # -- BCR Amendment A1: sub-Turing V-TAS grammar gate + acoustic ROM pin ------------
+  #
+  # RFC-BCR-0001 A1 §13.8 grammar table (0xE701 law), §13.13 BCR-E016/E017,
+  # W-C3 lane L1-VTAS-GRAMMAR. Pure gate: typed token list in, candidate
+  # delta or typed refusal out; the ROM digest is passed in, never read from
+  # ambient state; no clock plays any role.
+
+  describe "V-TAS grammar gate: sub-Turing parse, mode pruning, ROM pin (RFC-BCR-0001 A1)" do
+    alias AshA2A.Genesis.DigestCanon
+    alias AshA2A.Vtas.Grammar
+
+    @edit_armed 0x0002
+    @parity_mode 0x0006
+    @sim_mode 0x000A
+    @cutover_mode 0x0008
+
+    # {name, mode_mask, tokens, expected candidate delta}
+    defp positives do
+      [
+        {"arm from bit0 mode", 0x0001, ["ARM SANDBOX EDIT"],
+         %{verb: :arm_sandbox_edit, opcode: 0x00, operand: nil}},
+        {"phrase form at the lo bound", @edit_armed, ["set margin floor", 1500],
+         %{verb: :set_margin_floor_bps, opcode: 0x01, operand: 1500}},
+        {"atom form at the hi bound", @edit_armed, [:set_margin_floor_bps, 8500],
+         %{verb: :set_margin_floor_bps, opcode: 0x01, operand: 8500}},
+        {"opcode form at the lo bound", @edit_armed, [0x02, 15],
+         %{verb: :set_sla_window_min, opcode: 0x02, operand: 15}},
+        {"sla window at the hi bound", @edit_armed, ["SET SLA WINDOW", 1440],
+         %{verb: :set_sla_window_min, opcode: 0x02, operand: 1440}},
+        {"sla penalty zero is a lawful bound", @edit_armed, ["set sla penalty", 0],
+         %{verb: :set_sla_penalty_bps, opcode: 0x03, operand: 0}},
+        {"sla penalty at the hi bound", @edit_armed, [0x03, 2500],
+         %{verb: :set_sla_penalty_bps, opcode: 0x03, operand: 2500}},
+        {"crew wip cap at the lo bound", @edit_armed, [0x04, 1],
+         %{verb: :set_crew_wip_cap, opcode: 0x04, operand: 1}},
+        {"shift ceiling at the hi bound", @edit_armed, ["set shift ceiling", 720],
+         %{verb: :set_shift_ceiling_min, opcode: 0x05, operand: 720}},
+        {"cooldown at the hi bound", @edit_armed, [0x06, 120],
+         %{verb: :set_cooldown_min, opcode: 0x06, operand: 120}},
+        {"mixed-case phrase with binary enum operand", @edit_armed, ["Add Field Step", "Sign_Off"],
+         %{verb: :add_field_step, opcode: 0x07, operand: :sign_off}},
+        {"remove field step allows only the unlocked subset", @edit_armed,
+         ["remove field step", :photo_proof],
+         %{verb: :remove_field_step, opcode: 0x08, operand: :photo_proof}},
+        {"parity needs bit1+bit2", @parity_mode, ["run parity check"],
+         %{verb: :run_parity_check, opcode: 0x0A, operand: nil}},
+        {"simulate dispatch with an atom scenario", @sim_mode, [:simulate_dispatch, :storm_surge],
+         %{verb: :simulate_dispatch, opcode: 0x0B, operand: :storm_surge}},
+        {"compile sandbox ui", @edit_armed, ["compile sandbox ui"],
+         %{verb: :compile_sandbox_ui, opcode: 0x0C, operand: nil}},
+        {"commit sandbox epoch by opcode", @sim_mode, [0x0D],
+         %{verb: :commit_sandbox_epoch, opcode: 0x0D, operand: nil}},
+        {"rollback sandbox", @parity_mode, ["rollback sandbox"],
+         %{verb: :rollback_sandbox, opcode: 0x0E, operand: nil}},
+        {"cutover needs only bit3", @cutover_mode, ["REQUEST CUTOVER"],
+         %{verb: :request_cutover, opcode: 0x0F, operand: nil}}
+      ]
+    end
+
+    test "positive parses: every pinned verb parses in its enabling mode at its operand bounds" do
+      for {name, mode, tokens, expected} <- positives() do
+        assert Grammar.parse(mode, tokens) == {:ok, expected}, name
+      end
+    end
+
+    test "red witness: escalation verbs refuse under any casing, any mode, any position" do
+      vectors = [
+        {"upper-case, full-session mode", 0x000F, ["CALL FOUNDER"]},
+        {"mixed-case with trailing operand", @edit_armed, ["Schedule Human Review", 1500]},
+        {"lower-case in operand position", @edit_armed,
+         ["set margin floor", "please escalate operator"]}
+      ]
+
+      for {name, mode, tokens} <- vectors do
+        assert {:error, %{refusal: :bcr_e016, detail: :human_escalation_unrepresentable}} =
+                 Grammar.parse(mode, tokens), name
+      end
+    end
+
+    test "red witness: out-of-mask verbs are pruned before any operand is scored" do
+      vectors = [
+        {"arm without bit0", 0x0000, ["arm sandbox edit"]},
+        {"set without the edit-armed bit", 0x0001, ["set margin floor", 1500]},
+        {"parity without bit2", 0x0002, [0x0A]},
+        {"cutover without bit3", 0x0006, ["request cutover"]},
+        {"commit without bit3", 0x0002, ["commit sandbox epoch"]}
+      ]
+
+      for {name, mode, tokens} <- vectors do
+        assert {:error, %{refusal: :bcr_e016, detail: :mode_mask_pruned}} =
+                 Grammar.parse(mode, tokens), name
+      end
+    end
+
+    test "red witness: out-of-bounds operands refuse with the pinned bounds law" do
+      vectors = [
+        {"margin below floor", @edit_armed, [:set_margin_floor_bps, 1499]},
+        {"margin above ceiling", @edit_armed, ["set margin floor", 8501]},
+        {"sla window below", @edit_armed, [0x02, 14]},
+        {"sla window above", @edit_armed, [:set_sla_window_min, 1441]},
+        {"negative penalty via text operand", @edit_armed, ["set sla penalty", "-1"]},
+        {"penalty above cap", @edit_armed, [0x03, 2501]},
+        {"wip cap zero", @edit_armed, [0x04, 0]},
+        {"wip cap nine", @edit_armed, [:set_crew_wip_cap, 9]},
+        {"shift ceiling below", @edit_armed, [0x05, 239]},
+        {"cooldown above", @edit_armed, [0x06, 121]}
+      ]
+
+      for {name, mode, tokens} <- vectors do
+        assert {:error, %{refusal: :bcr_e016, detail: :operand_out_of_bounds}} =
+                 Grammar.parse(mode, tokens), name
+      end
+    end
+
+    test "red witness: float operands refuse BCR-E012; non-integer operands refuse BCR-E016" do
+      assert {:error, %{refusal: :bcr_e012, detail: :float_forbidden}} =
+               Grammar.parse(@edit_armed, [:set_margin_floor_bps, 1.5])
+
+      assert {:error, %{refusal: :bcr_e012, detail: :float_forbidden}} =
+               Grammar.parse(1.5, [:arm_sandbox_edit])
+
+      vectors = [
+        {"alphabetic operand", ["set sla window", "abc"]},
+        {"decimal text operand", ["set sla window", "1.5"]},
+        {"boolean operand", [:set_crew_wip_cap, true]}
+      ]
+
+      for {name, tokens} <- vectors do
+        assert {:error, %{refusal: :bcr_e016, detail: :non_integer_operand}} =
+                 Grammar.parse(@edit_armed, tokens), name
+      end
+    end
+
+    test "red witness: masked 0xF0-0xFF opcodes refuse under any mode mask" do
+      for opcode <- [0xF0, 0xF5, 0xFF] do
+        assert {:error, %{refusal: :bcr_e016, detail: :masked_opcode_range}} =
+                 Grammar.parse(0x000F, [opcode]), "opcode 0x" <> Integer.to_string(opcode, 16)
+      end
+    end
+
+    test "red witness: out-of-table verbs, >4 tokens and stray operand tokens refuse" do
+      assert {:error, %{refusal: :bcr_e016, detail: :unknown_verb}} =
+               Grammar.parse(0x000F, ["open the pod bay doors"])
+
+      assert {:error, %{refusal: :bcr_e016, detail: :unknown_verb}} =
+               Grammar.parse(0x000F, [:make_me_money])
+
+      assert {:error, %{refusal: :bcr_e016, detail: :unknown_verb}} = Grammar.parse(0x000F, [0x10])
+
+      assert {:error, %{refusal: :bcr_e016, detail: :token_bound_exceeded}} =
+               Grammar.parse(0x000F, [1, 2, 3, 4, 5])
+
+      assert {:error, %{refusal: :bcr_e016, detail: :unexpected_operand_token}} =
+               Grammar.parse(0x000F, ["run parity check", 5])
+
+      assert {:error, %{refusal: :bcr_e016, detail: :missing_operand}} =
+               Grammar.parse(@edit_armed, ["set margin floor"])
+
+      assert {:error, %{refusal: :bcr_e016, detail: :empty_command}} = Grammar.parse(0x000F, [])
+
+      assert {:error, %{refusal: :bcr_e016, detail: :tokens_not_a_list}} =
+               Grammar.parse(0x000F, "run parity check")
+    end
+
+    test "acoustic ROM pin: any decodable form of the pinned digest verifies — a form change is never a digest change" do
+      raw = :crypto.hash(:sha512, "c03-acoustic-template-rom")
+      {:ok, pin} = DigestCanon.encode_canon(raw)
+      hex = Base.encode16(raw, case: :lower)
+      bare = Base.url_encode64(raw, padding: false)
+
+      assert Grammar.acoustic_rom_check(pin, pin) == {:ok, :acoustic_rom_verified}
+      assert Grammar.acoustic_rom_check(pin, hex) == {:ok, :acoustic_rom_verified}
+      assert Grammar.acoustic_rom_check(pin, bare) == {:ok, :acoustic_rom_verified}
+    end
+
+    test "red witness: ROM drift, malformed presented digest and non-canonical pin refuse BCR-E017" do
+      raw = :crypto.hash(:sha512, "c03-acoustic-template-rom")
+      {:ok, pin} = DigestCanon.encode_canon(raw)
+      {:ok, tampered} = DigestCanon.encode_canon(:crypto.hash(:sha512, "tampered-rom"))
+
+      assert {:error, %{refusal: :bcr_e017, detail: :rom_digest_mismatch}} =
+               Grammar.acoustic_rom_check(pin, tampered)
+
+      assert {:error, %{refusal: :bcr_e017, detail: :rom_digest_malformed}} =
+               Grammar.acoustic_rom_check(pin, "zz")
+
+      assert {:error, %{refusal: :bcr_e017, detail: :rom_pin_not_canonical}} =
+               Grammar.acoustic_rom_check(Base.encode16(raw, case: :lower), raw)
+
+      assert {:error, %{refusal: :bcr_e017, detail: :rom_pin_not_canonical}} =
+               Grammar.acoustic_rom_check(1.5, pin)
+    end
+  end
 end

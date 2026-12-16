@@ -1246,4 +1246,255 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
       assert Airlock.validate_lease("not a lease") == {:error, :bcr_e012}
     end
   end
+
+  # -- V-TAS proxies + 1-safe Petri guard --------------------------------------------------
+  #
+  # RFC-BCR-0001 Amendment A1 S13.9 (1-safe Petri guard matrix) and S13.10
+  # (Commercial Margin / Operational Workload proxy invariants), W-C3 lane
+  # L2-PROXIES. Pure gate; every refusal law is witnessed through the same
+  # public function as its positive leg, with hand-computed counter-bounds.
+
+  describe "V-TAS Domain Governance Proxies and 1-safe Petri guard (RFC-BCR-0001 A1)" do
+    alias AshA2A.Vtas.Proxies
+
+    @floor 2800
+
+    test "INV-CM-01 positive leg: margin at and above the floor admits" do
+      assert Proxies.margin_proxy(%{revenue_minor: 100_000, cost_parts_minor: 70_000},
+               margin_floor_bps: @floor
+             ) == {:ok, :margin_admitted}
+
+      # exact boundary: 10000*(100000-72000) == 2800*100000
+      assert Proxies.margin_proxy(%{revenue_minor: 100_000, cost_parts_minor: 72_000},
+               margin_floor_bps: @floor
+             ) == {:ok, :margin_admitted}
+    end
+
+    test "RED WITNESS INV-CM-01: RFC S13.10 vector refuses with the exact counter-bound 4167" do
+      # 10000*(100000-75000) = 250_000_000 < 2800*100000 = 280_000_000
+      # dR_min = ceil((2800*100000 - 10000*25000) / (10000-2800)) = ceil(30_000_000/7200) = 4167
+      assert Proxies.margin_proxy(%{revenue_minor: 100_000, cost_parts_minor: 75_000},
+               margin_floor_bps: @floor
+             ) == {:error, {:bcr_e018, :inv_cm_01, %{min_revenue_uplift_minor: 4167}}}
+    end
+
+    test "INV-CM-02: penalty exactly at the exposure cap admits; one bps over refuses with the exact cap" do
+      base = %{revenue_minor: 100_000, cost_parts_minor: 70_000}
+      opts = [margin_floor_bps: @floor, sla_exposure_cap_bps: 1500]
+
+      # 450*100000 == 1500*30000 -> equality admits
+      assert Proxies.margin_proxy(Map.put(base, :sla_penalty_bps, 450), opts) ==
+               {:ok, :margin_admitted}
+
+      # 451*100000 = 45_100_000 > 45_000_000; max lawful P_sla = floor(1500*30000/100000) = 450
+      assert Proxies.margin_proxy(Map.put(base, :sla_penalty_bps, 451), opts) ==
+               {:error, {:bcr_e018, :inv_cm_02, %{max_penalty_bps: 450}}}
+    end
+
+    test "INV-CM-03: billed step admits, headroom absorbs an unbilled step, no headroom refuses" do
+      opts = [margin_floor_bps: @floor]
+
+      # offsetting billable line item: R_eff = 105000, C_eff = 75000, 300M >= 294M
+      assert Proxies.margin_proxy(
+               %{
+                 revenue_minor: 100_000,
+                 cost_parts_minor: 70_000,
+                 scope_steps: [%{parts_minor: 5000, labor_minor: 0, billed_minor: 5000}]
+               },
+               opts
+             ) == {:ok, :margin_admitted}
+
+      # existing headroom: C_eff = 65000, 350M >= 280M
+      assert Proxies.margin_proxy(
+               %{
+                 revenue_minor: 100_000,
+                 cost_parts_minor: 60_000,
+                 scope_steps: [%{parts_minor: 5000, labor_minor: 0, billed_minor: 0}]
+               },
+               opts
+             ) == {:ok, :margin_admitted}
+
+      # no headroom: folded C_eff = 75000 -> folded CM-01 fails -> INV-CM-03 refusal,
+      # counter-bound computed on the folded totals: ceil(30_000_000/7200) = 4167
+      assert Proxies.margin_proxy(
+               %{
+                 revenue_minor: 100_000,
+                 cost_parts_minor: 70_000,
+                 scope_steps: [%{parts_minor: 5000, labor_minor: 0, billed_minor: 0}]
+               },
+               opts
+             ) == {:error, {:bcr_e018, :inv_cm_03, %{min_revenue_uplift_minor: 4167}}}
+    end
+
+    test "INV-CM-04: a custodial balance refuses bcr_e010; zero custody admits" do
+      assert Proxies.margin_proxy(%{revenue_minor: 100_000, cost_parts_minor: 70_000, custody_minor: 100},
+               margin_floor_bps: @floor
+             ) == {:error, :bcr_e010}
+
+      assert Proxies.margin_proxy(%{revenue_minor: 100_000, cost_parts_minor: 70_000, custody_minor: 0},
+               margin_floor_bps: @floor
+             ) == {:ok, :margin_admitted}
+    end
+
+    test "RED WITNESS: float operands refuse typed bcr_e012 through the same public functions" do
+      assert Proxies.margin_proxy(%{revenue_minor: 100_000.0, cost_parts_minor: 70_000},
+               margin_floor_bps: @floor
+             ) == {:error, {:bcr_e012, :revenue_minor}}
+
+      assert Proxies.margin_proxy(%{revenue_minor: 100_000}, []) ==
+               {:error, {:bcr_e012, :margin_floor_bps}}
+
+      assert Proxies.margin_proxy(%{revenue_minor: 100_000}, [margin_floor_bps: 28.0]) ==
+               {:error, {:bcr_e012, :margin_floor_bps}}
+
+      assert Proxies.workload_proxy(
+               %{
+                 peak_daily_arrivals: 10,
+                 mean_job_minutes: 60.0,
+                 active_crew_count: 3,
+                 shift_minutes: 480
+               },
+               []
+             ) == {:error, {:bcr_e012, :mean_job_minutes}}
+
+      assert Proxies.petri(%{places: %{p: 1}, transitions: %{}, marking: 1.0}, :p) ==
+               {:error, {:bcr_e012, :marking}}
+    end
+
+    test "INV-OW-01: Littles Law admits under the ceiling and at exact equality, refuses with the exact minimum crew count" do
+      # 10000*(10*60) = 6_000_000 <= 8500*(3*480) = 12_240_000
+      assert Proxies.workload_proxy(
+               %{peak_daily_arrivals: 10, mean_job_minutes: 60, active_crew_count: 3, shift_minutes: 480},
+               []
+             ) == {:ok, :workload_admitted}
+
+      # 10000*(85*10) = 8_500_000 == 8500*(2*500) -> equality admits
+      assert Proxies.workload_proxy(
+               %{peak_daily_arrivals: 85, mean_job_minutes: 10, active_crew_count: 2, shift_minutes: 500},
+               []
+             ) == {:ok, :workload_admitted}
+
+      # 10000*(40*60) = 24_000_000 > 12_240_000;
+      # N_crew_min = ceil(24_000_000 / (8500*480)) = ceil(24_000_000/4_080_000) = 6
+      assert Proxies.workload_proxy(
+               %{peak_daily_arrivals: 40, mean_job_minutes: 60, active_crew_count: 3, shift_minutes: 480},
+               []
+             ) == {:error, {:bcr_e018, :inv_ow_01, %{min_crew_count: 6}}}
+    end
+
+    test "INV-OW-02: shift ceiling and cooldown floor admit at the bounds and refuse one step past" do
+      crews_at_bounds = [%{work_minutes: 480, cooldown_minutes: 15}]
+
+      assert Proxies.workload_proxy(%{crews: crews_at_bounds}, []) == {:ok, :workload_admitted}
+
+      assert Proxies.workload_proxy(%{crews: [%{work_minutes: 481, cooldown_minutes: 15}]}, []) ==
+               {:error, {:bcr_e018, :inv_ow_02, %{max_shift_minutes: 480}}}
+
+      assert Proxies.workload_proxy(%{crews: [%{work_minutes: 480, cooldown_minutes: 14}]}, []) ==
+               {:error, {:bcr_e018, :inv_ow_02, %{min_cooldown_minutes: 15}}}
+
+      # config above the hard ceiling (720) is itself a typed precision refusal
+      assert Proxies.workload_proxy(%{crews: crews_at_bounds}, shift_ceiling_minutes: 721) ==
+               {:error, {:bcr_e012, :shift_ceiling_minutes}}
+    end
+
+    test "INV-OW-03: RFC S13.10 trace refuses SLA 30 below the transit floor 45; 45 admits" do
+      delta = %{mobilization_minutes: 10, transit_p95_minutes: 35}
+
+      assert Proxies.workload_proxy(Map.put(delta, :proposed_sla_minutes, 30), []) ==
+               {:error, {:bcr_e018, :inv_ow_03, 45}}
+
+      assert Proxies.workload_proxy(Map.put(delta, :proposed_sla_minutes, 45), []) ==
+               {:ok, :workload_admitted}
+    end
+
+    test "INV-OW-04: WIP at the cap admits; zero and one over the cap refuse naming the cap" do
+      assert Proxies.workload_proxy(%{crew_wip: 3}, []) == {:ok, :workload_admitted}
+      assert Proxies.workload_proxy(%{crew_wip: 4}, []) == {:error, {:bcr_e018, :inv_ow_04, 3}}
+      assert Proxies.workload_proxy(%{crew_wip: 0}, []) == {:error, {:bcr_e018, :inv_ow_04, 3}}
+
+      assert Proxies.workload_proxy(%{crew_wip: 8}, crew_wip_cap: 8) == {:ok, :workload_admitted}
+      assert Proxies.workload_proxy(%{crew_wip: 9}, crew_wip_cap: 8) == {:error, {:bcr_e018, :inv_ow_04, 8}}
+    end
+
+    test "workload proxy with no evaluable invariant group is a typed precision refusal" do
+      assert Proxies.workload_proxy(%{unrelated: 1}, []) == {:error, {:bcr_e012, :no_evaluable_invariant}}
+    end
+
+    test "Petri positive leg: T2 and T4_PROX fire per the RFC transition guard matrix" do
+      net = %{places: places(), transitions: transitions()}
+
+      # T2: PRE 0x0002, POST 0x0006 at M = 0x0002 -> (0x0002 & ~0x0002) | 0x0006 = 0x0006
+      assert Proxies.petri(Map.put(net, :marking, 0x0002), :t2) == {:ok, 0x0006}
+
+      # T4_PROX: PRE 0x0004, POST 0x0018 at M = 0x0004 -> 0x0018
+      assert Proxies.petri(Map.put(net, :marking, 0x0004), :t4_prox) == {:ok, 0x0018}
+    end
+
+    test "RED WITNESS Petri: contact violation (1-safeness) refuses naming the occupied output place" do
+      net = %{places: places(), transitions: transitions()}
+
+      # T1 at M = 0x0003: PRE (P0) held, INH 0x0C00 clear, but POST & ~PRE = 0x0002
+      # (P1 edit_armed) already holds a token -> strict 1-safeness contact refusal
+      assert Proxies.petri(Map.put(net, :marking, 0x0003), :t1) ==
+               {:error, {:bcr_e018, {:petri_contact_violation, :edit_armed}}}
+    end
+
+    test "RED WITNESS Petri: missing PRE token refuses naming the starved input place" do
+      net = %{places: places(), transitions: transitions()}
+      assert Proxies.petri(Map.put(net, :marking, 0x0000), :t4_prox) ==
+               {:error, {:bcr_e018, {:petri_pre_missing, :staged_delta}}}
+    end
+
+    test "RED WITNESS Petri: inhibitor places refuse and are named" do
+      net = %{places: places(), transitions: transitions()}
+
+      # M = 0x0804: PRE (P2) present but INH 0x0818 & M = 0x0800 (P11 refusal hold)
+      assert Proxies.petri(Map.put(net, :marking, 0x0804), :t4_prox) ==
+               {:error, {:bcr_e018, {:petri_inhibited, :refusal_hold}}}
+
+      # M = 0x001C: PRE held, refusal hold clear, but INH 0x0818 & M = 0x0018
+      # (P3 margin quote + P4 workload quote already present) -> lowest named bit 0x0008
+      assert Proxies.petri(Map.put(net, :marking, 0x001C), :t4_prox) ==
+               {:error, {:bcr_e018, {:petri_inhibited, :margin_quote}}}
+
+      # T2 with a staged delta (M = 0x0006): INH 0x0804 & M = 0x0004 (P2) inhibits re-edit
+      assert Proxies.petri(Map.put(net, :marking, 0x0006), :t2) ==
+               {:error, {:bcr_e018, {:petri_inhibited, :staged_delta}}}
+    end
+
+    test "Petri malformed input refuses typed: unknown transition, negative and float markings" do
+      net = %{places: places(), transitions: transitions()}
+
+      assert Proxies.petri(Map.put(net, :marking, 0x0002), :no_such_transition) ==
+               {:error, {:bcr_e012, :transition}}
+
+      assert Proxies.petri(Map.put(net, :marking, -1), :t2) == {:error, {:bcr_e012, :marking}}
+    end
+
+    defp places do
+      %{
+        sandbox_idle: 0x0001,
+        edit_armed: 0x0002,
+        staged_delta: 0x0004,
+        margin_quote: 0x0008,
+        workload_quote: 0x0010,
+        ui_projection: 0x0020,
+        parity_mirror: 0x0040,
+        dispatch_sim: 0x0080,
+        sandbox_receipt: 0x0100,
+        cutover_lease: 0x0200,
+        sovereign_compartment: 0x0400,
+        refusal_hold: 0x0800
+      }
+    end
+
+    defp transitions do
+      %{
+        t1: %{pre: 0x0001, post: 0x0002, inh: 0x0C00},
+        t2: %{pre: 0x0002, post: 0x0006, inh: 0x0804},
+        t4_prox: %{pre: 0x0004, post: 0x0018, inh: 0x0818}
+      }
+    end
+  end
 end

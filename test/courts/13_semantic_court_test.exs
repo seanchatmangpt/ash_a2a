@@ -961,4 +961,155 @@ defmodule AshA2A.Courts.SemanticCourt13Test do
       }
     end
   end
+
+  # -- RFC-BCR-0001 A1 T6 SHACL UI court (lane L3-UI-COURT) ----------------
+  # Rules G1-G4 plus the 48px/56px ergonomics floors and the V-TAS grammar
+  # lock (§13.17 t6_ui_shapes.ttl semantics). Every refusal law is witnessed
+  # as a single-defect flip of the ONE compliant screen through the same
+  # public evaluate/2 (and screen_court/2) as the positive leg.
+
+  describe "AshA2A.Vtas.UiCourt (RFC-BCR-0001 A1 T6, G1-G4 + ergonomics/grammar)" do
+    alias AshA2A.Vtas.UiCourt
+
+    doctest AshA2A.Vtas.UiCourt
+
+    test "compliant screen passes evaluate/2 with an exact-integer summary" do
+      assert {:ok, summary} = UiCourt.evaluate(UiCourt.compliant_example())
+      assert summary == %{screens: 1, widgets_checked: 2, interactive_controls: 2}
+    end
+
+    test "screen_court/2 aggregates compliant screens and names the failing screen on refusal" do
+      compliant = UiCourt.compliant_example()
+      second = compliant |> Map.delete(:id) |> put_in([:widgets], [hd(compliant.widgets)])
+
+      assert {:ok, %{screens: 2, widgets_checked: 3, interactive_controls: 3}} =
+               UiCourt.screen_court([compliant, second])
+
+      assert {:error, %{code: :bcr_e018, detail: :screens_not_a_list, rule: :structure}} =
+               UiCourt.screen_court(:not_a_list)
+
+      broken = put_in(compliant, [:widgets, Access.at(1), :box, :width_px], 52)
+
+      assert {:error,
+              %{
+                code: :bcr_e018,
+                detail: :lockout_touch_target_below_56px_floor,
+                rule: :ergonomics,
+                widget: :w2,
+                screen: :compliant_screen
+              }} = UiCourt.screen_court([compliant, broken])
+    end
+
+    test "evaluate/2 refuses a non-map screen as BCR-E018-class structure" do
+      assert {:error, %{code: :bcr_e018, detail: :screen_not_a_map, rule: :structure}} =
+               UiCourt.evaluate("not a screen")
+    end
+
+    test "RED WITNESS: each single defect flips the compliant screen through evaluate/2" do
+      base = UiCourt.compliant_example()
+
+      # w2 is lockout-named ("Safety Lockout Release"), so the G2-edge case
+      # must keep the 56x56 gloved floor while landing the exact 8px gap
+      # (w1 right edge 136 + min_gap 8 = x 144).
+      g2_same_row_edge = %{
+        x_px: 144,
+        y_px: 100,
+        width_px: 56,
+        height_px: 56,
+        z_layer: 0
+      }
+
+      g2_same_row_violation = %{g2_same_row_edge | x_px: 143}
+
+      passing_mutations = [
+        # G2 minGap edge: horizontal separation is EXACTLY min_gap_px (8px),
+        # which is lawful (the SHACL FILTER is a strict >).
+        {:g2_min_gap_edge_ok, put_in(base, [:widgets, Access.at(1), :box], g2_same_row_edge)}
+      ]
+
+      refusal_mutations = [
+        {:g1_overflow_right, put_in(base, [:widgets, Access.at(0), :box, :x_px], 360),
+         :bcr_e018, :viewport_safe_area_overflow, :g1, :w1},
+        {:g1_overflow_top, put_in(base, [:widgets, Access.at(0), :box, :y_px], 20),
+         :bcr_e018, :viewport_safe_area_overflow, :g1, :w1},
+        {:g2_min_gap_violation, put_in(base, [:widgets, Access.at(1), :box], g2_same_row_violation),
+         :bcr_e018, :z_layer_overlap_or_gap_violation, :g2, {:w1, :w2}},
+        {:g3_dominance, put_in(base, [:widgets, Access.at(0), :clearance_rank], 3),
+         :bcr_e021, :clearance_rank_dominance_violation, :g3, :w1},
+        {:g4_duplicate_tab, put_in(base, [:widgets, Access.at(1), :tab_order], 1),
+         :bcr_e018, :duplicate_tab_order, :g4, {:w1, :w2}},
+        {:below_48px_floor, put_in(base, [:widgets, Access.at(0), :box, :height_px], 44),
+         :bcr_e018, :touch_target_below_48px_floor, :ergonomics, :w1},
+        {:lockout_below_56px_floor, put_in(base, [:widgets, Access.at(1), :box, :width_px], 52),
+         :bcr_e018, :lockout_touch_target_below_56px_floor, :ergonomics, :w2},
+        {:escalation_oid_bind,
+         put_in(base, [:widgets, Access.at(0), :binds_vtas_verb],
+           "urn:oid:2.999.vtas.escalation.CallFounder"),
+         :bcr_e016, :escalation_or_out_of_grammar_verb, :vtas_grammar, :w1},
+        {:out_of_grammar_atom_bind,
+         put_in(base, [:widgets, Access.at(0), :binds_vtas_verb], :bogus_verb),
+         :bcr_e016, :escalation_or_out_of_grammar_verb, :vtas_grammar, :w1},
+        {:float_in_box, put_in(base, [:widgets, Access.at(0), :box, :width_px], 48.0),
+         :bcr_e012, :bounding_box_not_exact_integers, :structure, :w1},
+        {:float_in_viewport, put_in(base, [:viewport, :width_px], 390.0),
+         :bcr_e012, :viewport_not_exact_integers, :structure, nil},
+        {:float_in_min_gap, put_in(base, [:min_gap_px], 8.0),
+         :bcr_e012, :min_gap_px_not_exact_integer, :structure, nil},
+        {:float_in_tab_order, put_in(base, [:widgets, Access.at(0), :tab_order], 1.0),
+         :bcr_e012, :tab_order_not_exact_integer, :structure, :w1},
+        {:float_in_clearance, put_in(base, [:widgets, Access.at(0), :clearance_rank], 1.0),
+         :bcr_e012, :clearance_rank_not_exact_integer, :structure, :w1},
+        {:min_gap_below_8, put_in(base, [:min_gap_px], 6),
+         :bcr_e018, :screen_min_gap_px_below_8, :structure, nil},
+        {:empty_widget_list, put_in(base, [:widgets], []),
+         :bcr_e018, :screen_has_no_widgets, :structure, nil},
+        {:viewport_out_of_range, put_in(base, [:viewport, :height_px], 400),
+         :bcr_e018, :viewport_dimensions_out_of_range, :structure, nil}
+      ]
+
+      # Non-vacuity: the tables keep their full real vector count and every
+      # named mutation is distinct.
+      assert length(passing_mutations) == 1
+      assert length(refusal_mutations) == 17
+
+      assert refusal_mutations |> Enum.map(fn {n, _s, _c, _d, _r, _w} -> n end) |> Enum.uniq() ==
+               Enum.map(refusal_mutations, fn {n, _s, _c, _d, _r, _w} -> n end)
+
+      for {_name, screen} <- passing_mutations do
+        assert {:ok, %{screens: 1, widgets_checked: 2, interactive_controls: 2}} =
+                 UiCourt.evaluate(screen)
+      end
+
+      for {_name, screen, code, detail, rule, expected_ws} <- refusal_mutations do
+        # {widget, screen} per the lib's violation/5 call sites: widget-level
+        # rules name the widget + the screen id; pre-widget structure gates
+        # (bounding box) report nil/nil; screen-level gates report nil widget.
+        {ew, es} =
+          case detail do
+            :bounding_box_not_exact_integers -> {:w1, nil}
+            d when d in [:viewport_not_exact_integers, :min_gap_px_not_exact_integer,
+                         :screen_min_gap_px_below_8, :screen_has_no_widgets,
+                         :viewport_dimensions_out_of_range] -> {nil, :compliant_screen}
+            _ -> {expected_ws, :compliant_screen}
+          end
+
+        assert {:error,
+                %{
+                  code: ^code,
+                  detail: ^detail,
+                  rule: ^rule,
+                  widget: ^ew,
+                  screen: ^es
+                }} = UiCourt.evaluate(screen)
+      end
+
+      # The same flips surface through screen_court/2 with the screen named.
+      for {_name, screen, code, _detail, _rule, _widget} <- refusal_mutations do
+        # screen_court names the screen for widget-level violations; the
+        # pre-widget bounding-box gate reports screen nil — the same flip is
+        # proven through screen_court by code identity alone.
+        assert {:error, %{code: ^code}} = UiCourt.screen_court([screen])
+      end
+    end
+  end
 end

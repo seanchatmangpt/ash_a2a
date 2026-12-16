@@ -567,4 +567,74 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
     File.write!(path, bytes)
     path
   end
+
+  # --- COURT-07 simulated quiet-host burn-in (W-C3 lane L4-BURNIN-SIM) -----
+
+  describe "BurnIn.Soak deterministic quiet-host burn-in" do
+    @replay_budget_ms 5000
+
+    test "50-cycle soak is green: zero ETS and process leaks, replay probe within budget" do
+      assert {:ok, summary} = AshA2A.BurnIn.Soak.run(cycles: 50)
+
+      assert summary.cycles == 50
+      # Churn restarts a lease process every 10th cycle: 5 restarts over 50.
+      assert summary.churns == 5
+      assert summary.replay_events == 1000
+      assert summary.digest_links_verified == 1000
+
+      # The one disclosed wall-clock observation: real monotonic-time
+      # measurement of the 1000-link re-verification, under the budget law.
+      assert is_integer(summary.replay_ms)
+      assert summary.replay_ms < @replay_budget_ms
+
+      assert summary.leaks.ets_named == 0
+      assert summary.leaks.ets_total == 0
+      assert summary.leaks.processes == 0
+      assert summary.leaks.pids_alive == []
+    end
+
+    test "tampered digest chain refuses through the same public verifier as the positive (RED WITNESS)" do
+      events = Enum.map(1..8, &:erlang.term_to_binary({:burnin_event, &1}))
+
+      chain = AshA2A.BurnIn.Soak.digest_chain(events)
+      assert {:ok, %{links_verified: 8}} = AshA2A.BurnIn.Soak.verify_chain(chain)
+
+      # Flip one event: verification refuses at the carrying link.
+      flipped_event = List.update_at(chain, 3, &%{&1 | event: :erlang.term_to_binary(:tampered)})
+
+      assert {:error, %{reason: :canonical_digest_mismatch, index: 4}} =
+               AshA2A.BurnIn.Soak.verify_chain(flipped_event)
+
+      # A corrupted link digest refuses identically (integrity, not format):
+      # deterministically flip the digest's first byte.
+      corrupted_digest =
+        List.update_at(chain, 6, fn link ->
+          <<first, rest::binary>> = link.digest
+          flipped = if first == ?A, do: ?B, else: ?A
+          %{link | digest: <<flipped, rest::binary>>}
+        end)
+
+      assert {:error, %{reason: :canonical_digest_mismatch, index: 7}} =
+               AshA2A.BurnIn.Soak.verify_chain(corrupted_digest)
+    end
+
+    test "float and non-integer cycle counts are typed refusals before any process starts (RED WITNESS)" do
+      assert {:error, %{reason: :canonical_float_forbidden, field: :cycles, value: 50.5}} =
+               AshA2A.BurnIn.Soak.run(cycles: 50.5)
+
+      assert {:error, %{reason: :canonical_type_forbidden, field: :cycles, value: "50"}} =
+               AshA2A.BurnIn.Soak.run(cycles: "50")
+
+      assert {:error, %{reason: :canonical_float_forbidden, field: :churn_every, value: 2.5}} =
+               AshA2A.BurnIn.Soak.run(cycles: 10, churn_every: 2.5)
+
+      assert {:error, %{reason: :canonical_type_forbidden, field: :now_fn, value: :clock}} =
+               AshA2A.BurnIn.Soak.run(cycles: 10, now_fn: :clock)
+
+      # Control: the same integer spelling is admitted, so only the
+      # exact-integer law can be the refusing law.
+      assert {:ok, %{cycles: 1, churns: 0, leaks: %{ets_named: 0, processes: 0, pids_alive: []}}} =
+               AshA2A.BurnIn.Soak.run(cycles: 1)
+    end
+  end
 end
