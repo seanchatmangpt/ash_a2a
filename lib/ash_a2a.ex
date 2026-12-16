@@ -28,5 +28,9 @@ defmodule AshA2A do
   use Spark.Dsl.Extension,
     sections: AshA2A.Dsl.sections(),
     transformers: [AshA2A.Transformers.BuildCapabilityIndex],
-    verifiers: [AshA2A.Verify, AshA2A.Verifiers.VerifySkills]
+    verifiers: [
+      AshA2A.Verify,
+      AshA2A.Verifiers.VerifySkills,
+      AshA2A.Verifiers.VerifyPowl2ActionBinding
+    ]
 end

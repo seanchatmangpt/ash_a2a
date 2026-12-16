@@ -1111,4 +1111,139 @@ defmodule AshA2A.WaveR1ConformanceTest do
       assert {:error, :"0xE811"} == MerkleLoader.load_verified(@manifests, expected_root_ni: bogus_leaf)
     end
   end
+
+  describe "v27.1.1 Clean-Room Membrane (RW-A2A-01..04 + GW-GALL-C0 / RW-GALL-C0 Leg 6)" do
+    alias AshA2A.V27Membrane
+
+    test "bijective 8<->5 A2A v1.0 <-> MCP 2026-07-28 task state round-trip" do
+      for s <- V27Membrane.a2a_states() do
+        assert {:ok, env} = V27Membrane.a2a_to_mcp(s)
+        assert env.mcp_state in V27Membrane.mcp_states()
+        assert {:ok, ^s} = V27Membrane.mcp_to_a2a(env)
+      end
+    end
+
+    test "RW-A2A-01 (0xE898): VerifyPowl2ActionBinding refuses unbound mutating skill at compile time" do
+      {:module, mod, _, _} =
+        defmodule UnboundMutatingV27Resource do
+          use Ash.Resource, domain: nil, extensions: [AshA2A]
+
+          attributes do
+            uuid_primary_key :id
+          end
+
+          actions do
+            defaults [:read, :create]
+          end
+
+          saga_membrane do
+            enforce_powl2_binding? true
+          end
+
+          a2a do
+            skill :raw_create, :create do
+              consequence :change
+            end
+          end
+        end
+
+      assert {:error, %Spark.Error.DslError{message: msg}} =
+               AshA2A.Verifiers.VerifyPowl2ActionBinding.verify(mod.spark_dsl_config())
+
+      assert msg =~ "0xE898"
+      assert RefusalCodes.known?(:"0xE898")
+      assert Refusal.classify(:"0xE898") == :refused_plan
+    end
+
+    test "RW-A2A-02 (0xE864 / 0xE898): legacy_compat, A2A v0.3.0, MCP 2025-11-25, Ash.Signals, notifications/progress refused" do
+      idem = "ni:///sha-512;" <> String.duplicate("a", 86)
+
+      assert {:error, :"0xE898"} ==
+               V27Membrane.admit_call(%{
+                 protocol: "a2a/0.3.0",
+                 powl2_step: :step_a,
+                 enabled_frontier: [:step_a],
+                 idempotency_key: idem
+               })
+
+      assert {:error, :"0xE898"} ==
+               V27Membrane.admit_call(%{
+                 protocol: "mcp/2025-11-25",
+                 powl2_step: :step_a,
+                 enabled_frontier: [:step_a],
+                 idempotency_key: idem
+               })
+
+      assert {:error, :"0xE898"} ==
+               V27Membrane.admit_call(%{
+                 method: "notifications/progress",
+                 powl2_step: :step_a,
+                 enabled_frontier: [:step_a],
+                 idempotency_key: idem
+               })
+
+      assert {:error, :"0xE898"} ==
+               V27Membrane.admit_call(%{
+                 uses_pubsub_notifier: true,
+                 powl2_step: :step_a,
+                 enabled_frontier: [:step_a],
+                 idempotency_key: idem
+               })
+    end
+
+    test "RW-A2A-03 (0xE898 / 0xE896): causal frontier bypass and idempotency payload conflict refused" do
+      idem = "ni:///sha-512;" <> String.duplicate("b", 86)
+
+      # Out-of-order frontier bypass
+      assert {:error, :"0xE898"} ==
+               V27Membrane.admit_call(%{
+                 powl2_step: :step_b,
+                 enabled_frontier: [:step_a],
+                 idempotency_key: idem,
+                 payload: %{amount: 100}
+               })
+
+      # Admitted frontier call + same-key divergent payload -> 0xE896
+      assert {:ok, _res, store} =
+               V27Membrane.admit_call(%{
+                 powl2_step: :step_a,
+                 enabled_frontier: [:step_a],
+                 idempotency_key: idem,
+                 payload: %{amount: 100}
+               })
+
+      assert {:error, :"0xE896"} ==
+               V27Membrane.admit_call(
+                 %{
+                   powl2_step: :step_a,
+                   enabled_frontier: [:step_a],
+                   idempotency_key: idem,
+                   payload: %{amount: 200}
+                 },
+                 store
+               )
+    end
+
+    test "RW-A2A-04 (0xE549 / 0xE885) & GW-GALL-C0 / RW-GALL-C0 Leg 6 membrane admission" do
+      idem = "ni:///sha-512;" <> String.duplicate("c", 86)
+
+      assert {:error, :"0xE549"} ==
+               V27Membrane.admit_call(%{
+                 powl2_step: :art14_approve,
+                 enabled_frontier: [:art14_approve],
+                 idempotency_key: idem,
+                 contains_g_vault_triples: true
+               })
+
+      assert {:error, :"0xE885"} ==
+               V27Membrane.admit_call(%{
+                 powl2_step: :art14_approve,
+                 enabled_frontier: [:art14_approve],
+                 idempotency_key: idem,
+                 gleif_elf: "INVALID"
+               })
+
+      assert {:ok, %{rung: :c0, rw_killed: true}} = AshPPlan.Chronon.GallLadder.run_c0_art14_seed()
+    end
+  end
 end

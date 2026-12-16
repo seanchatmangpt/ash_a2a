@@ -91,6 +91,7 @@ defmodule AshA2A.Skill do
           on_cancel: module() | mfa() | nil,
           argument_mapping: %{optional(String.t()) => atom()},
           get?: boolean(),
+          powl2_step: atom() | nil,
           lease_required?: boolean(),
           examples: [String.t()] | nil,
           input_modes: [String.t()] | nil,
@@ -129,6 +130,7 @@ defmodule AshA2A.Skill do
     __spark_metadata__: nil,
     argument_mapping: %{},
     get?: false,
+    powl2_step: nil,
     lease_required?: false
   ]
 end

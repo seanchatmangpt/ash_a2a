@@ -98,6 +98,13 @@ defmodule AshA2A.Dsl do
           "semantic). Purely declarative metadata on the skill entity; consumers " <>
           "read it via the compiled capability index."
     ],
+    powl2_step: [
+      type: :atom,
+      required: false,
+      doc:
+        "Verified POWL 2.0 workflow frontier step identifier enforced by " <>
+          "`AshA2A.Verifiers.VerifyPowl2ActionBinding` (`0xE898`) on `saga_membrane` resources."
+    ],
     lease_required?: [
       type: :boolean,
       default: false,
@@ -303,5 +310,72 @@ defmodule AshA2A.Dsl do
     ]
   }
 
-  def sections, do: [@a2a, @authority, @hooks]
+  @agent_card %Spark.Dsl.Section{
+    name: :agent_card,
+    describe: "v27.1.1 signed capability card metadata (A2A v1.0).",
+    schema: [
+      agent_did: [type: :string, required: false],
+      gleif_elf: [type: :string, required: false]
+    ]
+  }
+
+  @capabilities %Spark.Dsl.Section{
+    name: :capabilities,
+    describe: "v27.1.1 declared protocol capabilities (streaming, push, async tasks).",
+    schema: [
+      mcp_tasks: [type: :boolean, default: true],
+      a2a_v1: [type: :boolean, default: true]
+    ]
+  }
+
+  @tasks %Spark.Dsl.Section{
+    name: :tasks,
+    describe: "v27.1.1 bijective 8<->5 A2A/MCP task lifecycle projection settings.",
+    schema: [
+      projection_mode: [type: {:one_of, [:bijective_8_5]}, default: :bijective_8_5]
+    ]
+  }
+
+  @interactions %Spark.Dsl.Section{
+    name: :interactions,
+    describe: "v27.1.1 INPUT_REQUIRED / AUTH_REQUIRED elicitation pause settings.",
+    schema: [
+      require_art14_oversight?: [type: :boolean, default: true]
+    ]
+  }
+
+  @transports %Spark.Dsl.Section{
+    name: :transports,
+    describe: "v27.1.1 wire transport bindings (HTTP+JSON, JSON-RPC, GenStage SSE).",
+    schema: [
+      allow_notifications_progress?: [type: :boolean, default: false]
+    ]
+  }
+
+  @saga_membrane %Spark.Dsl.Section{
+    name: :saga_membrane,
+    describe: "v27.1.1 POWL 2.0 saga frontier binding and clean-room membrane enforcement.",
+    schema: [
+      enforce_powl2_binding?: [type: :boolean, default: false],
+      wire_profile: [
+        type: {:one_of, [:v27_clean_room, :a2a_v0_3_0, :mcp_2025_11_25]},
+        default: :v27_clean_room
+      ],
+      legacy_compat?: [type: :boolean, default: false],
+      ash_ai_prompt_loop?: [type: :boolean, default: false]
+    ]
+  }
+
+  def sections,
+    do: [
+      @a2a,
+      @authority,
+      @hooks,
+      @agent_card,
+      @capabilities,
+      @tasks,
+      @interactions,
+      @transports,
+      @saga_membrane
+    ]
 end

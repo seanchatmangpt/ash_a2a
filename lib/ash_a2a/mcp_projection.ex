@@ -23,8 +23,8 @@ defmodule AshA2A.McpProjection do
         domain |> index() |> Enum.map(&{domain, &1})
       end)
 
-    # Memoized per domain list; invalidated by a digest of the capability index.
-    digest = :crypto.hash(:sha256, :erlang.term_to_binary({naming_style(), skills}))
+    # Memoized per domain list; invalidated by an untruncated SHA-512 digest (0xE820).
+    digest = :crypto.hash(:sha512, :erlang.term_to_binary({naming_style(), skills}))
     key = {__MODULE__, :tools, domains}
 
     case :persistent_term.get(key, nil) do
