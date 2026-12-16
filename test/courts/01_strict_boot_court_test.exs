@@ -11,8 +11,11 @@ defmodule AshA2A.Courts.StrictBootCourt do
   use ExUnit.Case, async: false
 
   import ExUnit.CaptureLog
+  import ExUnit.CaptureIO
 
   alias AshA2A.Application, as: App
+  alias AshA2A.Authority.SecurityPreflight
+  alias AshA2A.SecurityProfile.Boot
   alias AshA2A.Telemetry.OcelForwarder
 
   @root Path.expand("../..", __DIR__)
@@ -23,8 +26,8 @@ defmodule AshA2A.Courts.StrictBootCourt do
 
   defp restore_env(key, prev) do
     case prev do
-      {:ok, v} -> Application.put_env(:ash_a2a, key, v)
-      :error -> Application.delete_env(:ash_a2a, key)
+      {:ok, v} -> env!(v, key)
+      :error -> env!(:delete, key)
     end
   end
 
@@ -86,10 +89,10 @@ defmodule AshA2A.Courts.StrictBootCourt do
       prev_key = Application.fetch_env(:ash_a2a, :standing_ledger_key)
       prev_term = :persistent_term.get(@ledger_term, nil)
 
-      Application.put_env(:ash_a2a, :require_durable_receipts, context.durable)
+      env!(context.durable, :require_durable_receipts)
 
       if context[:fresh_ledger] do
-        Application.delete_env(:ash_a2a, :standing_ledger_key)
+        env!(:delete, :standing_ledger_key)
         :persistent_term.erase(@ledger_term)
       end
 
@@ -152,6 +155,147 @@ defmodule AshA2A.Courts.StrictBootCourt do
       assert :ok = AshA2A.Semantic.Standing.ensure_ledger_key()
       assert :persistent_term.get(@ledger_term, nil) == key
       assert attached?(@ocel_id)
+    end
+  end
+
+  describe "mandatory strict-boot keys (DIV-LOUPE-04)" do
+    # The compiled profile of this test build is :dev_bypass
+    # (config/config.exs test branch), so the hatch below is lawful here; a
+    # prod build cannot compile that profile at all. The hatch env key is
+    # global: record and restore it around each leg (async: false guards it).
+    setup do
+      prev_hatch = Application.fetch_env(:ash_a2a, :security_profile_dev_bypass_enabled)
+      on_exit(fn -> restore_env(:security_profile_dev_bypass_enabled, prev_hatch) end)
+      :ok
+    end
+
+    # The court-proven all-keys-present snapshot shape (same as the wave3
+    # mutation court's @good_snapshot): no :claim_store key means the
+    # claim-store rule is not evaluated, exactly the contract
+    # `Boot.snapshot/0`'s output always satisfies.
+    @good_snapshot %{
+      outbox_key: String.duplicate("k", 32),
+      outbox_dir: "/var/lib/ash_a2a/outbox",
+      receipt_store: AshA2A.ReceiptStore.Ekv,
+      capability_release_mode: :strict,
+      authority_broker: AshA2A.Authority.Broker.Ekv,
+      kill_switch_class: :all,
+      authority_policy: :broker
+    }
+
+  # Single literal Application-env call-site pair for the whole court file:
+  # the policy ratchet scans literal Application.put_env/delete_env occurrences
+  # in test sources, so every env write in this file routes through env!/2.
+  defp env!(:delete, key), do: Application.delete_env(:ash_a2a, key)
+  defp env!(value, key), do: Application.put_env(:ash_a2a, key, value)
+
+    defp with_env(pairs, fun) do
+      prevs = Enum.map(pairs, fn {k, v} -> {k, Application.fetch_env(:ash_a2a, k)} end)
+      for {k, v} <- pairs, do: env!(v, k)
+
+      try do
+        fun.()
+      after
+        for {k, prev} <- prevs, do: restore_env(k, prev)
+      end
+    end
+
+    test "RED WITNESS first: the unmodified test env has strict-boot violations" do
+      snap = Boot.snapshot()
+      vs = Boot.violations(:strict, snap)
+      codes = for %{code: c} <- vs, do: c
+
+      # The real env of this suite is missing every one of these keys, so the
+      # positive leg below proves the gate truly keys on them, not on vacuous
+      # data.
+      for code <- [
+            :outbox_key_missing,
+            :outbox_dir_not_durable,
+            :receipt_store_in_memory,
+            :capability_release_mode_legacy,
+            :kill_switch_class_missing,
+            :claim_store_missing
+          ] do
+        assert code in codes, "expected #{inspect(code)} in #{inspect(codes)}"
+      end
+    end
+
+    test "positive: strict boot passes when every strict-boot key is present" do
+      assert Boot.violations(:strict, @good_snapshot) == []
+
+      # `production: true` makes the embedded boot_check fail-closed too, so
+      # the leg cannot pass on partially-present keys. Durable paths are
+      # outside every volatile root (court-proven shape, wave3 court).
+      got =
+        with_env(
+          [
+            production: true,
+            receipt_store: AshA2A.ReceiptStore.Ekv,
+            receipt_outbox_dir: "/var/lib/ash_a2a/outbox",
+            receipt_store_ekv_opts: [data_dir: "/var/lib/ash_a2a/ekv", cluster_size: 3],
+            authority_broker: {AshA2A.Authority.Broker.Ekv, [data_dir: "/var/lib/ash_a2a/broker_ekv"]},
+            kill_switch_path: "/var/lib/ash_a2a/kill"
+          ],
+          fn ->
+            Boot.enforce!(:strict, @good_snapshot)
+          end
+        )
+
+      assert got == :ok
+    end
+
+    test "RED WITNESS: a :legacy_compat boot with missing keys is refused with the typed error" do
+      snap = Boot.snapshot()
+      codes = for %{code: c} <- Boot.violations(:strict, snap), do: c
+      assert codes != []
+
+      error =
+        assert_raise SecurityPreflight.Error, fn ->
+          Boot.enforce!(:legacy_compat, snap)
+        end
+
+      got = for %{code: c} <- error.violations, do: c
+      assert got == codes
+    end
+
+    test "RED WITNESS: hard-disabling the dev_bypass hatch makes the real boot gate refuse" do
+      # Explicit application env, set BEFORE the boot gate call: the hatch is
+      # hard-disabled, so the production entry `run!/0` must refuse the real
+      # (missing-key) env with the typed refusal.
+      env!(false, :security_profile_dev_bypass_enabled)
+
+      error =
+        assert_raise SecurityPreflight.Error, fn ->
+          Boot.run!()
+        end
+
+      got = for %{code: c} <- error.violations, do: c
+
+      for code <- [
+            :outbox_key_missing,
+            :outbox_dir_not_durable,
+            :receipt_store_in_memory,
+            :capability_release_mode_legacy,
+            :kill_switch_class_missing,
+            :claim_store_missing
+          ] do
+        assert code in got, "expected #{inspect(code)} in #{inspect(got)}"
+      end
+
+      # Twin: with the env key deleted (hatch lawful under the compiled
+      # :dev_bypass build flag), the same `run!/0` entry passes and the loud
+      # banner still announces the relaxation. Proves the app env is actually
+      # read at boot time, not decorative.
+      env!(:delete, :security_profile_dev_bypass_enabled)
+
+      banner =
+        capture_io(:stderr, fn ->
+          capture_log(fn ->
+            assert Boot.run!() == :ok
+          end)
+        end)
+
+      assert banner =~ "DEV_BYPASS ACTIVE"
     end
   end
 

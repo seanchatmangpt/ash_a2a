@@ -82,7 +82,7 @@ defmodule AshA2A.Genesis.DigestCanonTest do
 
   describe "decode/1 -- hand-derived fixed vectors, all three forms" do
     test "hex, bare base64url, and ni-prefixed forms of one digest decode to the same raw bytes" do
-      for {name, raw, hex, b64, ni} <- @hand_vectors do
+      for {name, _raw, hex, b64, ni} <- @hand_vectors do
         assert {:ok, raw} = DigestCanon.decode(hex), "vector #{name} hex form"
         assert {:ok, ^raw} = DigestCanon.decode(b64), "vector #{name} base64url form"
         assert {:ok, ^raw} = DigestCanon.decode(ni), "vector #{name} ni form"
@@ -94,8 +94,8 @@ defmodule AshA2A.Genesis.DigestCanonTest do
         assert byte_size(raw) == 64
         assert {:ok, decoded} = DigestCanon.decode(hex)
         assert byte_size(decoded) == 64
-        assert {:ok, decoded} = DigestCanon.decode(b64)
-        assert {:ok, decoded} = DigestCanon.decode(ni)
+        assert {:ok, _decoded} = DigestCanon.decode(b64)
+        assert {:ok, _decoded} = DigestCanon.decode(ni)
       end
     end
 
@@ -112,8 +112,8 @@ defmodule AshA2A.Genesis.DigestCanonTest do
 
   describe "encode_canon/1 -- hand-derived fixed vectors" do
     test "raw bytes encode to the exact canonical ni form of the vector" do
-      for {name, raw, _hex, _b64, ni} <- @hand_vectors do
-        assert {:ok, ni} = DigestCanon.encode_canon(raw), "vector #{name}"
+      for {name, raw, _hex, _b64, _ni} <- @hand_vectors do
+        assert {:ok, _ni} = DigestCanon.encode_canon(raw), "vector #{name}"
       end
     end
 
@@ -125,7 +125,7 @@ defmodule AshA2A.Genesis.DigestCanonTest do
 
   describe "cross-check property -- encode_canon(decode(x)) round-trips for both input forms" do
     test "hex form and base64url form of the SAME digest canonically re-encode identically" do
-      for {name, _raw, hex, b64, ni} <- @hand_vectors do
+      for {name, _raw, hex, b64, _ni} <- @hand_vectors do
         assert {:ok, raw_hex} = DigestCanon.decode(hex)
         assert {:ok, raw_b64} = DigestCanon.decode(b64)
         assert raw_hex == raw_b64, "vector #{name}: forms disagree on raw bytes"

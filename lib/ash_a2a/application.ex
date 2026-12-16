@@ -98,9 +98,16 @@ defmodule AshA2A.Application do
       and a `:kill_switch_class` are configured and the
       `:transport_verified_grants_capability` policy is absent; it also runs
       `SecurityPreflight.check!/1` (forced) and `ReceiptStore.boot_check/0`.
-    * `:legacy_compat` logs the same findings as warnings.
+    * `:legacy_compat` REFUSES boot with the same typed error whenever any
+      strict-boot key is missing -- the warn-and-boot fallback is removed
+      (DIV-LOUPE-04); with every key present it still emits
+      `[:ash_a2a, :security_profile, :legacy_compat]`.
     * `:dev_bypass` (compiled out of prod) prints a boot banner and emits
-      `[:ash_a2a, :security_profile, :dev_bypass]`.
+      `[:ash_a2a, :security_profile, :dev_bypass]`. It is the only escape
+      hatch from the mandatory strict-boot keys, it can only be selected in
+      build config before boot, and even a compiled `:dev_bypass` build is
+      refused when `config :ash_a2a, :security_profile_dev_bypass_enabled,
+      false` is set before boot.
 
   `ReceiptStore.boot_check/0` failures raise under `:strict` or
   `config :ash_a2a, :production, true`, and are logged otherwise. Nothing in

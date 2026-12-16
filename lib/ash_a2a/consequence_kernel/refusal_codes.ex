@@ -5,6 +5,20 @@
 defmodule AshA2A.ConsequenceKernel.RefusalCodes do
   @moduledoc false
   @rows %{
+    # Genesis ingress (slots 5/6): the EXISTING typed refusal vocabulary atoms
+    # registered for kernel classification (additive rows only; each atom is
+    # minted by its owning Genesis module -- lib/genesis/mcp_pin.ex,
+    # mcp_affordance.ex, a2a_delegation.ex -- never emitted raw anywhere else).
+    # (=>-form rows precede keyword rows per Elixir map-literal grammar.)
+    :"0xE840" => :blocked_integrity,
+    :"0xE843" => :blocked_integrity,
+    :"0xE844" => :blocked_policy,
+    :"0xE847" => :blocked_integrity,
+    # PccfV2 envelope bound on the ingress cross-compartment proof path (0xE549
+    # semantics as atoms in the existing :pccf_len_* family; the hex code
+    # 0xE549 itself stays unregistered and is never emitted).
+    pccf_len_not_768: :blocked_invalid,
+    pccf_len_vault_spill: :blocked_integrity,
     canonical_unencodable: :blocked_invalid,
     canonical_depth_exceeded: :blocked_invalid,
     canonical_float_forbidden: :blocked_invalid,
@@ -24,7 +38,8 @@ defmodule AshA2A.ConsequenceKernel.RefusalCodes do
     kernel_bypass: :blocked_architecture,
     standing_unknown_outcome: :blocked_state,
     standing_evidence_missing: :blocked_evidence,
-    effector_contract_violation: :blocked_architecture
+    effector_contract_violation: :blocked_architecture,
+    pccf_len_not_binary: :blocked_invalid
   }
   def rows, do: @rows
   def codes, do: Map.keys(@rows)

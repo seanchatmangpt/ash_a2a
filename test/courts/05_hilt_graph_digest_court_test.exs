@@ -136,4 +136,98 @@ defmodule AshA2A.Courts.HiltGraphDigestCourtTest do
       end
     end
   end
+
+  describe "projection seal (AshA2A.Genesis.ProjectionSeal)" do
+    alias AshA2A.Genesis.{DigestCanon, ProjectionSeal}
+
+    @seal_content "genesis-projection-seal-court-c05"
+
+    defp canon_digest(content) do
+      {:ok, canon} = AshA2A.Genesis.DigestCanon.encode_canon(:crypto.hash(:sha512, content))
+      canon
+    end
+
+    defp manifest(digest) do
+      %{
+        "source_graph_sha512" => digest,
+        "dcat_enabled" => false,
+        "crypto_profile" => "NIST-CNSA-2.0-PQC",
+        "digest_alg" => "SHA-512"
+      }
+    end
+
+    defp one_byte_tamper(digest) do
+      "ni:///sha-512;" <> body = digest
+      "ni:///sha-512;" <> ("+" <> binary_part(body, 1, 85))
+    end
+
+    test "positive: real SHA-512 digest round-trips through DigestCanon and is admitted" do
+      digest = canon_digest(@seal_content)
+
+      assert {:ok, raw} = DigestCanon.decode(digest)
+      assert {:ok, ^digest} = DigestCanon.encode_canon(raw)
+
+      assert :ok = ProjectionSeal.verify(manifest(digest), expected_digest: digest)
+      assert :ok = ProjectionSeal.verify(manifest(digest))
+    end
+
+    test "RED WITNESS: one-byte tamper of the sealed digest refuses 0xE811" do
+      digest = canon_digest(@seal_content)
+      tampered = one_byte_tamper(digest)
+
+      assert tampered != digest
+
+      tampered_result = ProjectionSeal.verify(manifest(tampered), expected_digest: digest)
+
+      assert {:error, {:"0xE811", {:malformed_source_graph_digest, ^tampered}}} = tampered_result
+
+      # canonical-form tamper: valid ni form, different raw bytes than the pin
+      alt = canon_digest(@seal_content <> "-alt")
+      alt_result = ProjectionSeal.verify(manifest(alt), expected_digest: digest)
+
+      assert {:error, {:"0xE811", {:digest_mismatch, ^alt}}} = alt_result
+
+      # dcat_enabled not exactly false lands in the same 0xE811 band
+      warm = %{manifest(digest) | "dcat_enabled" => true}
+      warm_result = ProjectionSeal.verify(warm)
+
+      assert {:error, {:"0xE811", {:invalid_field, {"dcat_enabled", true}}}} = warm_result
+    end
+
+    test "RED WITNESS: mixed or unknown crypto profiles refuse 0xE824" do
+      digest = canon_digest(@seal_content)
+      profiles = ProjectionSeal.crypto_profiles()
+
+      mixed_result = ProjectionSeal.verify(%{manifest(digest) | "crypto_profile" => profiles})
+
+      assert {:error, {:"0xE824", {:mixed_crypto_profiles, ^profiles}}} = mixed_result
+
+      unknown_result =
+        ProjectionSeal.verify(%{manifest(digest) | "crypto_profile" => "RSA-2048-classical"})
+
+      assert {:error, {:"0xE824", {:unknown_crypto_profile, "RSA-2048-classical"}}} =
+               unknown_result
+    end
+
+    test "RED WITNESS: SHA-384 and BLAKE3 digest_alg classes refuse 0xE820" do
+      digest = canon_digest(@seal_content)
+      warm_384 = %{manifest(digest) | "digest_alg" => "SHA-384"}
+      warm_blake3 = %{manifest(digest) | "digest_alg" => "BLAKE3"}
+
+      assert {:error, {:"0xE820", {:unsupported_digest_alg, "SHA-384"}}} =
+               ProjectionSeal.verify(warm_384)
+
+      assert {:error, {:"0xE820", {:unsupported_digest_alg, "BLAKE3"}}} =
+               ProjectionSeal.verify(warm_blake3)
+    end
+
+    test "RED WITNESS non-vacuity: the same code path admits the untampered twin" do
+      # The refusal legs above share verify/2 with this leg; a manifest built
+      # identically except for the mutation must admit.
+      digest = canon_digest(@seal_content)
+      assert :ok = ProjectionSeal.verify(manifest(digest), expected_digest: digest)
+    end
+
+    doctest AshA2A.Genesis.ProjectionSeal
+  end
 end

@@ -97,6 +97,8 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
   alias AshA2A.ConsequenceKernel.Wire
   alias AshA2A.Identity.Canonical
   alias AshA2A.Identity.Canonical.Migration
+  alias AshA2A.Genesis.HeuristicQuarantine
+  alias AshA2A.Genesis.Ingress
 
   @key16 "0123456789abcdef"
   @key32 String.duplicate("k", 32)
@@ -1078,5 +1080,77 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
     # record loss must not re-open the claim
     assert {:error, :claim_log_corrupt} = DurableFile.claim("x1", 1, h2)
     assert {:error, :claim_log_corrupt} = DurableFile.fetch("x1", h2)
+  end
+
+  # -- genesis ingress slots 5/6 wiring + PccfV2 envelope bound ----------------------------
+
+  test "genesis slot refusal vocabulary atoms are registered in the kernel refusal registry" do
+    # The four slot-5/6 band codes exist as handlers (McpPin / McpAffordance /
+    # A2aDelegation, proven through Ingress) and are now registered rows:
+    # every code classifies and every class is an atom.
+    for {code, class} <- [
+          {:"0xE840", :blocked_integrity},
+          {:"0xE843", :blocked_integrity},
+          {:"0xE844", :blocked_policy},
+          {:"0xE847", :blocked_integrity}
+        ] do
+      assert RefusalCodes.known?(code)
+      assert {:ok, ^class} = RefusalCodes.classify(code)
+      assert RefusalRegistry.known?(code)
+      assert {:ok, ^class} = RefusalRegistry.classify(code)
+    end
+  end
+
+  test "PccfV2 envelope bound: EXACTLY 768 bytes admits through the ingress proof path" do
+    assert :ok = Ingress.check_proof_envelope(:crypto.strong_rand_bytes(768))
+    assert :ok = Ingress.check_proof_envelope(String.duplicate("x", 768))
+
+    # Anti-vacuity through the same code path: the law is value-exact, not
+    # shape-exact -- one byte off the bound must not admit.
+    refute match?(:ok, Ingress.check_proof_envelope(String.duplicate("x", 767)))
+    refute match?(:ok, Ingress.check_proof_envelope(String.duplicate("x", 769)))
+  end
+
+  test "RED WITNESS: a 767-byte envelope refuses exact-typed :pccf_len_not_768" do
+    assert {:error, :pccf_len_not_768} = Ingress.check_proof_envelope(String.duplicate("x", 767))
+    assert {:error, :pccf_len_not_768} = Ingress.check_proof_envelope(<<>>)
+  end
+
+  test "RED WITNESS: a 769-byte envelope refuses exact-typed :pccf_len_vault_spill" do
+    assert {:error, :pccf_len_vault_spill} = Ingress.check_proof_envelope(String.duplicate("x", 769))
+  end
+
+  test "RED WITNESS: vault-shaped overflow and non-binary input refuse exact-typed" do
+    # Vault-shaped overflow: a well-formed 768-byte envelope prefix that spills
+    # past the fixed boundary. The spill must never be admitted.
+    envelope = String.duplicate("x", 768)
+    spill = envelope <> "vault-spill-bytes"
+    assert {:error, :pccf_len_vault_spill} = Ingress.check_proof_envelope(spill)
+
+    # Fail-closed on non-binary input: typed refusal, never raised on.
+    assert {:error, :pccf_len_not_binary} = Ingress.check_proof_envelope(42)
+    assert {:error, :pccf_len_not_binary} = Ingress.check_proof_envelope(nil)
+  end
+
+  test "cross-compartment proof path: bounded envelope admits, oversized envelope refuses AND is held" do
+    proof = String.duplicate("ab", 64)
+    bounded = %{earl_outcome: :passed, proof_digest: proof, proof_envelope: String.duplicate("x", 768)}
+
+    # Positive: an exactly-768-byte envelope rides through certification.
+    assert {:admit, ^bounded} = Ingress.quarantine(bounded)
+
+    oversized = %{earl_outcome: :passed, proof_digest: proof, proof_envelope: String.duplicate("x", 769)}
+
+    # A bad envelope refuses typed BEFORE certification -- it is never
+    # laundered into an 0xE801 missing-proof or malformed-digest refusal.
+    assert {:error, :pccf_len_vault_spill} = Ingress.quarantine(oversized)
+
+    # Trace law: the pccf-held output stays listed; the certified one does not.
+    registry =
+      HeuristicQuarantine.empty()
+      |> Ingress.record(bounded)
+      |> Ingress.record(oversized)
+
+    assert Ingress.held(registry) == [oversized]
   end
 end

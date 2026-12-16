@@ -36,14 +36,34 @@ defmodule AshA2A.SecurityProfile.Boot do
 
   ## `:legacy_compat`
 
-  Logs the strict violations as warnings and emits
-  `[:ash_a2a, :security_profile, :legacy_compat]`; the ordinary
-  `SecurityPreflight` rules (`strict_security` config) still apply.
+  REFUSES boot with the same typed `SecurityPreflight.Error` whenever any
+  strict-boot key is missing (DIV-LOUPE-04: the warn-and-boot fallback is
+  removed). With zero violations it emits
+  `[:ash_a2a, :security_profile, :legacy_compat]` and runs the ordinary
+  `SecurityPreflight` rules (`strict_security` config) non-forced.
 
   ## `:dev_bypass`
 
   Prints a loud banner and emits `[:ash_a2a, :security_profile, :dev_bypass]`.
   Receipt producers stamp receipts via `AshA2A.SecurityProfile.stamp/1`.
+
+  ## Mandatory strict-boot keys (DIV-LOUPE-04)
+
+  `run!/0` -- the only entry `AshA2A.Application.start/2` uses -- is
+  fail-closed: every strict-boot security key is mandatory in every build.
+  `violations(:strict, snapshot())` MUST be `[]` or the boot raises
+  `AshA2A.Authority.SecurityPreflight.Error`.
+
+  The ONLY lawful relaxation is the build's compiled `:dev_bypass` profile: a
+  build-config choice (`config :ash_a2a, :security_profile, :dev_bypass`)
+  made before boot and impossible in a prod build (the template raises
+  `CompileError` for `:dev_bypass` under `:prod`, and the dev_bypass code is
+  compiled out of prod, `dev_bypass_compiled?() == false`). Even a compiled
+  `:dev_bypass` build can be HARD-DISABLED at boot with
+  `config :ash_a2a, :security_profile_dev_bypass_enabled, false` (read from
+  application env at boot time): the gate then refuses missing keys exactly
+  as a strict build would. Court 01 proves both directions against the real
+  `run!/0`.
 
   In every profile `ReceiptStore.boot_check/0` failures raise when the
   profile is `:strict` or `config :ash_a2a, :production` is true, and are
@@ -224,10 +244,34 @@ defmodule AshA2A.SecurityProfile.Boot do
 
   defp durable_claim_store?(_), do: false
 
-  @doc "Enforces the compiled profile against the real env. Raises or returns `:ok`."
+  @doc """
+  The production boot gate. Fail-closed: `violations(:strict, snapshot())`
+  MUST be `[]` for the boot to proceed; otherwise the boot raises the typed
+  `AshA2A.Authority.SecurityPreflight.Error`. The only lawful relaxation is
+  the compiled `:dev_bypass` build flag (prod-impossible; see the moduledoc's
+  "Mandatory strict-boot keys" section), and even that can be hard-disabled
+  at boot with `config :ash_a2a, :security_profile_dev_bypass_enabled, false`.
+  """
   @spec run!() :: :ok
   def run! do
-    enforce!(SecurityProfile.current(), snapshot())
+    snap = snapshot()
+    vs = violations(:strict, snap)
+
+    if vs != [] and not dev_bypass_hatch_lawful?() do
+      raise SecurityPreflight.Error, vs
+    end
+
+    enforce!(SecurityProfile.current(), snap)
+  end
+
+  # The test-only escape hatch: the build explicitly opted into `:dev_bypass`
+  # in build config before boot (a prod build cannot carry that profile), and
+  # the runtime has not hard-disabled it with
+  # `config :ash_a2a, :security_profile_dev_bypass_enabled, false` (read at
+  # boot time, so an application env set before boot governs the gate).
+  defp dev_bypass_hatch_lawful? do
+    SecurityProfile.current() == :dev_bypass and
+      Application.get_env(:ash_a2a, :security_profile_dev_bypass_enabled, true) != false
   end
 
   @doc """
@@ -246,18 +290,23 @@ defmodule AshA2A.SecurityProfile.Boot do
   end
 
   def enforce!(:legacy_compat, snapshot) do
-    for %{code: code, detail: detail} <- violations(:strict, snapshot) do
-      Logger.warning("AshA2A legacy_compat profile: #{code}: #{detail}")
+    case violations(:strict, snapshot) do
+      [] ->
+        :telemetry.execute(
+          [:ash_a2a, :security_profile, :legacy_compat],
+          %{system_time: System.system_time()},
+          %{profile: :legacy_compat}
+        )
+
+        SecurityPreflight.check!()
+        boot_check!(false)
+
+      vs ->
+        # DIV-LOUPE-04: the warn-and-boot fallback is removed. A
+        # `:legacy_compat` boot with a missing strict-boot key is refused with
+        # the same typed error as `:strict`.
+        raise SecurityPreflight.Error, vs
     end
-
-    :telemetry.execute(
-      [:ash_a2a, :security_profile, :legacy_compat],
-      %{system_time: System.system_time()},
-      %{profile: :legacy_compat}
-    )
-
-    SecurityPreflight.check!()
-    boot_check!(false)
   end
 
   def enforce!(:dev_bypass, _snapshot) do

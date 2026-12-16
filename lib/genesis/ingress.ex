@@ -14,10 +14,13 @@ defmodule AshA2A.Genesis.Ingress do
   | `check_affordance/2`    | divergence / post-terminal (`0xE847`)  | `AshA2A.Genesis.McpAffordance`                            |
   | `check_delegation/2`    | acyclicity + depth ceiling (`0xE843`/`0xE844`) | `AshA2A.Genesis.A2aDelegation`                     |
   | `quarantine/1`+`record/2` | uncertified heuristic output (`0xE801`) | `AshA2A.Genesis.HeuristicQuarantine`                    |
+  | `check_proof_envelope/1` | PccfV2 fixed envelope bound (0xE549 semantics as the `:pccf_len_*` atom family) | this module (pure length law) |
 
   Every function here is a thin pure delegation: the verdict (including the
   exact typed refusal tuples `{:error, :"0xE840"}`, `{:error, :"0xE847"}`,
-  `{:error, :"0xE843"}`, `{:error, :"0xE844"}`, `{:error, :"0xE801"}`) is
+  `{:error, :"0xE843"}`, `{:error, :"0xE844"}`, `{:error, :"0xE801"}`, and the
+  `:pccf_len_*` family `{:error, :pccf_len_not_768}` /
+  `{:error, :pccf_len_vault_spill}` / `{:error, :pccf_len_not_binary}`) is
   minted by the owning refusal module, never re-implemented in the ingress.
   Each refusal class is provable through this surface — a caller that never
   touches a `Genesis.*` module directly still gets the exact tuples.
@@ -41,9 +44,27 @@ defmodule AshA2A.Genesis.Ingress do
           | A2aDelegation.depth_refusal()
           | HeuristicQuarantine.quarantine_refusal()
           | HeuristicQuarantine.malformed_proof_refusal()
+          | pccf_len_refusal()
 
   @typedoc "The quarantine registry threaded by `record/2` and surfaced by `held/1`."
   @type quarantine_registry :: HeuristicQuarantine.registry()
+
+  @pccfv2_bytes 768
+
+  @typedoc """
+  Typed PccfV2 envelope-bound refusal on the cross-compartment proof path
+  (0xE549 semantics — the fixed 768-byte envelope law,
+  `priv/ontology/sovereign/hor_oracle_cards.ttl` "0xE549: Oracle A2A proof
+  boundary must enforce fixed 768-byte PccfV2 envelopes") carried as atoms in
+  the existing `:pccf_len_*` family (the `AshA2A.Cgap.Bridge` idiom, e.g.
+  `:pccf_len_export_not_found`). No raw hex code is minted or emitted: the
+  semantics travel as registry atoms (`AshA2A.ConsequenceKernel.RefusalCodes`).
+  """
+  @typedoc since: "26.12.15"
+  @type pccf_len_refusal ::
+          {:error, :pccf_len_not_768}
+          | {:error, :pccf_len_vault_spill}
+          | {:error, :pccf_len_not_binary}
 
   @doc """
   Slot 5 (MCP) pin immutability law (`0xE840`, RW-MCP-01) through the
@@ -111,6 +132,47 @@ defmodule AshA2A.Genesis.Ingress do
   def check_delegation(edges, opts \\ []), do: A2aDelegation.check(edges, opts)
 
   @doc """
+  The PccfV2 envelope bound on the ingress cross-compartment proof path
+  (0xE549 semantics as `:pccf_len_*` atoms): EXACTLY `#{@pccfv2_bytes}` bytes
+  admits `:ok`. Any envelope shorter than `#{@pccfv2_bytes}` bytes (767 and
+  below) refuses `{:error, :pccf_len_not_768}`; any envelope that spills past
+  the fixed boundary — 769 bytes and up, including vault-shaped overflow (a
+  well-formed `#{@pccfv2_bytes}`-byte envelope prefix followed by vault spill
+  bytes) — refuses `{:error, :pccf_len_vault_spill}`. Non-binary input refuses
+  `{:error, :pccf_len_not_binary}`: fail-closed, never raised on.
+
+  The law is value-exact, not shape-exact: one byte short and one byte over
+  are both refusals, so the bound cannot be relaxed without failing the court.
+
+  ### Examples
+
+      iex> AshA2A.Genesis.Ingress.check_proof_envelope(String.duplicate("x", 768))
+      :ok
+
+      iex> AshA2A.Genesis.Ingress.check_proof_envelope(String.duplicate("x", 767))
+      {:error, :pccf_len_not_768}
+
+      iex> AshA2A.Genesis.Ingress.check_proof_envelope(<<0::size(6152)>>)
+      {:error, :pccf_len_vault_spill}
+
+      iex> AshA2A.Genesis.Ingress.check_proof_envelope(42)
+      {:error, :pccf_len_not_binary}
+
+  Returns `:ok` or a `t:pccf_len_refusal/0`.
+  """
+  @doc since: "26.12.15"
+  @spec check_proof_envelope(term()) :: :ok | pccf_len_refusal()
+  def check_proof_envelope(bytes) when is_binary(bytes) and byte_size(bytes) == @pccfv2_bytes,
+    do: :ok
+
+  def check_proof_envelope(bytes) when is_binary(bytes) and byte_size(bytes) > @pccfv2_bytes,
+    do: {:error, :pccf_len_vault_spill}
+
+  def check_proof_envelope(bytes) when is_binary(bytes), do: {:error, :pccf_len_not_768}
+
+  def check_proof_envelope(_other), do: {:error, :pccf_len_not_binary}
+
+  @doc """
   The quarantine law (`0xE801`, CACP RW-12 / ARD-INV-12) through the ingress:
   certifies one heuristic output by delegating to
   `AshA2A.Genesis.HeuristicQuarantine.admit/1`.
@@ -126,12 +188,34 @@ defmodule AshA2A.Genesis.Ingress do
   Returns `{:admit, output}`, `{:error, :"0xE801"}`, or
   `{:error, {:"0xE801", {:malformed_proof_digest, digest}}}`. A refused
   output is HELD, never silently dropped: thread it through `record/2`.
+
+  This is also the cross-compartment proof path: an output presenting a
+  `:proof_envelope` (the PccfV2 binary proof a cross-compartment peer hands
+  over) is first bound-checked by `check_proof_envelope/1` — exactly 768
+  bytes admits on to the certification law; a 767-byte, 769-byte, or
+  vault-shaped-overflow envelope refuses typed (`:pccf_len_not_768` /
+  `:pccf_len_vault_spill`) BEFORE certification is even attempted. The
+  refusal is exact-typed: a bad envelope can never be laundered into an
+  `0xE801` missing-proof refusal, and an oversized envelope can never reach
+  the digest path.
+
+  Returns `{:admit, output}`, `{:error, :"0xE801"}`,
+  `{:error, {:"0xE801", {:malformed_proof_digest, digest}}}`, or a
+  `t:pccf_len_refusal/0`.
   """
   @doc since: "26.12.13"
   @spec quarantine(map()) ::
           {:admit, map()}
           | HeuristicQuarantine.quarantine_refusal()
           | HeuristicQuarantine.malformed_proof_refusal()
+          | pccf_len_refusal()
+  def quarantine(%{proof_envelope: envelope} = output) do
+    case check_proof_envelope(envelope) do
+      :ok -> HeuristicQuarantine.admit(output)
+      {:error, _reason} = refusal -> refusal
+    end
+  end
+
   def quarantine(output), do: HeuristicQuarantine.admit(output)
 
   @doc """
@@ -144,18 +228,32 @@ defmodule AshA2A.Genesis.Ingress do
       [%{earl_outcome: :untested}]
 
   An output that admits is never held; a refused output stays listed until it
-  is promoted with a valid proof. Pure: returns a new registry.
+  is promoted with a valid proof. Records run through the FULL ingress law
+  (including the PccfV2 envelope bound): an output whose `:proof_envelope`
+  refuses is HELD, never silently dropped. Pure: returns a new registry.
   """
   @doc since: "26.12.13"
   @spec record(quarantine_registry(), map()) :: quarantine_registry()
-  def record(registry, output), do: HeuristicQuarantine.record(registry, output)
+  def record(registry, output) do
+    case quarantine(output) do
+      {:admit, _output} -> registry
+      {:error, _reason} -> MapSet.put(registry, output)
+    end
+  end
 
   @doc """
   The held outputs of a registry threaded through the ingress: everything the
-  quarantine law (`0xE801`) still refuses. Delegates to
-  `AshA2A.Genesis.HeuristicQuarantine.quarantined/1`.
+  ingress law (the quarantine law `0xE801` plus the PccfV2 envelope bound)
+  still refuses. Held outputs are never silently dropped — an output held
+  only by the envelope bound stays listed here until it is promoted with a
+  valid proof, so a bad envelope cannot make a held output vanish from the
+  trace.
   """
   @doc since: "26.12.13"
   @spec held(quarantine_registry()) :: [map()]
-  def held(registry), do: HeuristicQuarantine.quarantined(registry)
+  def held(registry) do
+    registry
+    |> MapSet.to_list()
+    |> Enum.filter(&(elem(quarantine(&1), 0) != :admit))
+  end
 end
