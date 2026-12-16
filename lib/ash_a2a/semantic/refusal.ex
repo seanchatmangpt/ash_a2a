@@ -252,7 +252,6 @@ defmodule AshA2A.Semantic.Refusal do
     truncated_gzip: :refused_structure,
     pccf_len_export_not_found: :refused_structure,
     pccf_wasm_refused: :refused_structure,
-    graphlaw_out_of_corpus: :refused_structure,
     payload_too_large: :refused_bounds,
     # --- claim / session identity ---
     claim_lost: :refused_identity,
@@ -1217,7 +1216,6 @@ defmodule AshA2A.Semantic.Refusal do
     coordinator_mismatch: :refused_identity,
     generation_mismatch: :refused_identity,
     unknown_session: :refused_identity,
-    no_such_session: :refused_identity,
     # REFUSED_STRUCTURE
     bad_gen: :refused_structure,
     invalid_artifact_update: :refused_structure,
