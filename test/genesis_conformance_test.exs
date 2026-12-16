@@ -930,3 +930,111 @@ defmodule AshA2A.GenesisHeuristicQuarantineTest do
     assert HeuristicQuarantine.refusal_code() == :"0xE801"
   end
 end
+
+defmodule AshA2A.WaveR1ConformanceTest do
+  use ExUnit.Case, async: true
+
+  alias AshA2A.ConsequenceKernel.RefusalCodes
+  alias AshA2A.FM.{Lattice, Limiter, Parity, VsmGate}
+  alias AshA2A.Genesis.{DigestCanon, Ingress, McpAffordance, McpPin}
+  alias AshA2A.Semantic.Refusal
+
+  describe "WAVE_R1 Priority 1: X07 FM-RevOps 0xE560-0xE565 ratified bindings" do
+    test "0xE560-0xE565 and symbolic aliases are registered in ConsequenceKernel and Semantic.Refusal" do
+      for code <- [:"0xE560", :"0xE561", :"0xE562", :"0xE563", :"0xE564", :"0xE565", :am_clip, :collation_floor] do
+        assert RefusalCodes.known?(code), "expected #{inspect(code)} in RefusalCodes"
+        refute Refusal.classify(code) == :blocked_unknown
+      end
+
+      for code <- [:"0xE840", :"0xE843", :"0xE844", :"0xE847"] do
+        assert RefusalCodes.known?(code)
+        refute Refusal.classify(code) == :blocked_unknown
+      end
+    end
+
+    test "Limiter.evaluate_ratified/2 binds 0xE561-0xE565 while preserving backwards-readable :code" do
+      {:error, r1} = Limiter.evaluate_ratified("intro call prose", station_count: 4, eta_min_bps: 5_000, ebs_score: 4)
+      assert {r1.code, r1.hex_code, r1.ratified_symbol} == {:fm_clip, :"0xE561", :am_clip}
+
+      {:error, r2} = Limiter.evaluate_ratified(%{custody_balance_minor_units: 0}, station_count: 3, eta_min_bps: 5_000, ebs_score: 4)
+      assert {r2.code, r2.hex_code, r2.ratified_symbol} == {:station_floor, :"0xE562", :collation_floor}
+
+      {:error, r3} = Limiter.evaluate_ratified(%{custody_balance_minor_units: 0, custom__c: 1}, station_count: 4, eta_min_bps: 5_000, ebs_score: 4)
+      assert {r3.code, r3.hex_code, r3.ratified_symbol} == {:zero_custom, :"0xE563", :zero_custom}
+
+      {:error, r4} = Limiter.evaluate_ratified(%{custody_balance_minor_units: 0}, station_count: 4, eta_min_bps: 10_000, ebs_score: 4)
+      assert {r4.code, r4.hex_code, r4.ratified_symbol} == {:horizon_trap, :"0xE564", :horizon_trap}
+
+      {:error, r5} = Limiter.evaluate_ratified(%{custody_balance_minor_units: 1}, station_count: 4, eta_min_bps: 5_000, ebs_score: 4)
+      assert {r5.code, r5.hex_code, r5.ratified_symbol} == {:custody_breach, :"0xE565", :custody_breach}
+    end
+
+    test "Lattice.route_ratified/2, Parity.check_ratified/2, and VsmGate.admit_ratified/2 emit ratified hex codes" do
+      {:error, lat} = Lattice.route_ratified({1, 2, 3, 4, 6})
+      assert {lat.code, lat.hex_code, lat.ratified_symbol} == {:custody_breach, :"0xE565", :custody_breach}
+
+      {:error, :custody_breach, par} = Parity.check_ratified(%{pricing: 500}, %{})
+      assert {par.hex_code, par.ratified_symbol} == {:"0xE565", :custody_breach}
+
+      {:error, hold} = VsmGate.admit_ratified(%{plane: :system5_explore, active_wip: 0}, now: ~U[2026-12-19T18:00:00Z])
+      assert {hold.reason, hold.hex_code, hold.ratified_symbol} == {:fm_clip, :"0xE561", :am_clip}
+    end
+  end
+
+  describe "WAVE_R1 Priority 2: GENESIS Slots 5 & 6 (0xE840, 0xE843, 0xE844, 0xE847)" do
+    test "0xE840 Green + Red Witness: 86-char ni:///sha-512; pin immutability and 1-byte drift refusal" do
+      payload = "mcp-tool:descriptor:v1"
+      {:ok, ni_orig} = DigestCanon.encode_canon(:crypto.hash(:sha512, payload))
+      {:ok, ni_mut} = DigestCanon.encode_canon(:crypto.hash(:sha512, "mcp-tool:descriptor:v2"))
+
+      assert :ok == Ingress.check_mcp_pin(%{d_disc: ni_orig, d_exec: ni_orig})
+      assert :ok == Ingress.check_mcp_pin_ni(%{d_disc: ni_orig, d_exec: ni_orig})
+      # Red Witness: 1-byte descriptor drift refuses 0xE840
+      assert {:error, :"0xE840"} == Ingress.check_mcp_pin_ni(%{d_disc: ni_orig, d_exec: ni_mut})
+      # Red Witness: 85-char, padded, or raw hex rejected on strict ni:///sha-512; gate
+      assert {:error, :"0xE840"} == McpPin.validate_ni(%{d_disc: String.slice(ni_orig, 0, 99), d_exec: String.slice(ni_orig, 0, 99)})
+      hex = Base.encode16(:crypto.hash(:sha512, payload), case: :lower)
+      assert {:error, :"0xE840"} == McpPin.validate_ni(%{d_disc: hex, d_exec: hex})
+    end
+
+    test "0xE843 Red Witness: 3-hop delegation cycle A -> B -> C -> A refuses before lease advance" do
+      assert {:error, :"0xE843"} == Ingress.check_delegation([{"A", "B"}, {"B", "C"}, {"C", "A"}])
+    end
+
+    test "0xE844 Green + Red Witness: maxDepth + 1 refuses and 25-layer diamond DAG runs in O(V+E)" do
+      edges_exceed = [{"a0", "a1"}, {"a1", "a2"}, {"a2", "a3"}, {"a3", "a4"}]
+      assert {:error, :"0xE844"} == Ingress.check_delegation(edges_exceed, max_depth: 3)
+      assert :ok == Ingress.check_delegation(edges_exceed, max_depth: 4)
+
+      # 25-layer diamond DAG (would take 2^25 steps without threaded memoization)
+      diamond =
+        Enum.flat_map(0..24, fn i ->
+          [{"n#{i}", "l#{i}"}, {"n#{i}", "r#{i}"}, {"l#{i}", "n#{i + 1}"}, {"r#{i}", "n#{i + 1}"}]
+        end)
+
+      assert :ok == Ingress.check_delegation(diamond, max_depth: 50)
+      assert {:error, :"0xE844"} == Ingress.check_delegation(diamond, max_depth: 49)
+    end
+
+    test "0xE847 Green + Red Witness: pinned affordance-set and legal A2A task-state alignment" do
+      pinned_affordances = %{
+        "tool.read" => [:submitted, :working],
+        "tool.cancel" => [:working]
+      }
+
+      assert :ok == Ingress.check_affordance(pinned_affordances, %{action: "tool.read", task_state: :working})
+      assert :ok == Ingress.check_affordance(pinned_affordances, %{action: "tool.cancel", task_state: :working})
+
+      # Red Witness: valid affordance on incompatible non-terminal state refuses 0xE847
+      assert {:error, :"0xE847"} == Ingress.check_affordance(pinned_affordances, %{action: "tool.cancel", task_state: :submitted})
+
+      # Red Witness: valid affordance on terminal state refuses 0xE847
+      for terminal <- McpAffordance.terminal_states() do
+        assert {:error, :"0xE847"} == Ingress.check_affordance(pinned_affordances, %{action: "tool.read", task_state: terminal})
+      end
+
+      # Red Witness: undeclared affordance on active state refuses 0xE847
+      assert {:error, :"0xE847"} == Ingress.check_affordance(pinned_affordances, %{action: "tool.unregistered", task_state: :working})
+    end
+  end
+end

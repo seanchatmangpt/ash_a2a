@@ -384,4 +384,42 @@ defmodule AshA2A.FM.VsmGate do
        wip_ceiling: wip_ceiling
      }}
   end
+
+  # ---- X07 ratified FM-RevOps hex binding (0xE561) ----------------------------
+
+  @fm_hex_binding %{
+    fm_clip: {:"0xE561", :am_clip},
+    am_clip: {:"0xE561", :am_clip}
+  }
+
+  @doc "X07 ratified FM-RevOps hex-band binding for VSM amplitude holds (`0xE561`)."
+  @spec hex_binding() :: %{atom() => {atom(), atom()}}
+  def hex_binding, do: @fm_hex_binding
+
+  @doc "Resolves `:fm_clip` / `:am_clip` to `{:ok, {:\"0xE561\", :am_clip}}`."
+  @spec ratified_hex(atom()) :: {:ok, {atom(), atom()}} | :error
+  def ratified_hex(code) when is_atom(code), do: Map.fetch(@fm_hex_binding, code)
+  def ratified_hex(_), do: :error
+
+  @doc """
+  Evaluates `admit/2` and enriches `:fm_clip` refusals with ratified X07
+  `:hex_code` (`:"0xE561"`) and `:ratified_symbol` (`:am_clip`) while preserving
+  backwards-readable `:reason`.
+  """
+  @spec admit_ratified(request(), [opt()]) :: verdict()
+  def admit_ratified(request, opts) do
+    case admit(request, opts) do
+      {:ok, _} = ok ->
+        ok
+
+      {:error, %{reason: reason} = refusal} ->
+        case ratified_hex(reason) do
+          {:ok, {hex, sym}} ->
+            {:error, Map.merge(refusal, %{hex_code: hex, ratified_symbol: sym})}
+
+          :error ->
+            {:error, refusal}
+        end
+    end
+  end
 end

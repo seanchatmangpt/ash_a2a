@@ -182,4 +182,36 @@ defmodule AshA2A.FM.Parity do
   end
 
   defp exact_non_negative_integer?(value), do: is_integer(value) and value >= 0
+
+  # ---- X07 ratified FM-RevOps hex binding (0xE565) ----------------------------
+
+  @fm_hex_binding %{
+    custody_breach: {:"0xE565", :custody_breach}
+  }
+
+  @doc "X07 ratified FM-RevOps hex-band binding for shadow-parity custody breaks (`0xE565`)."
+  @spec hex_binding() :: %{atom() => {atom(), atom()}}
+  def hex_binding, do: @fm_hex_binding
+
+  @doc "Resolves `:custody_breach` to `{:ok, {:\"0xE565\", :custody_breach}}`."
+  @spec ratified_hex(atom()) :: {:ok, {atom(), atom()}} | :error
+  def ratified_hex(code) when is_atom(code), do: Map.fetch(@fm_hex_binding, code)
+  def ratified_hex(_), do: :error
+
+  @doc """
+  Checks shadow parity via `check/2` and enriches `:custody_breach` refusals
+  with ratified X07 `:hex_code` (`:"0xE565"`) and `:ratified_symbol`.
+  """
+  @spec check_ratified(term(), term()) ::
+          {:ok, %{drift_cents: non_neg_integer()}} | {:error, atom(), map()}
+  def check_ratified(legacy_observed, projected) do
+    case check(legacy_observed, projected) do
+      {:error, :custody_breach, detail} ->
+        {:error, :custody_breach,
+         Map.merge(detail, %{hex_code: :"0xE565", ratified_symbol: :custody_breach})}
+
+      other ->
+        other
+    end
+  end
 end

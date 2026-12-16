@@ -169,6 +169,24 @@ defmodule AshA2A.Semantic.Refusal do
   # a time. Codes here are NEVER renamed -- this is a projection of the
   # existing vocabulary, not a replacement for it.
   @mapping %{
+    # --- WAVE_R1 X07 FM-RevOps (0xE560-0xE565) & Genesis Slots 5/6 (0xE840/43/44/47) ---
+    :"0xE560" => :refused_rule,
+    :"0xE561" => :refused_rule,
+    :"0xE562" => :refused_bounds,
+    :"0xE563" => :refused_rule,
+    :"0xE564" => :refused_bounds,
+    :"0xE565" => :refused_consequence,
+    :"0xE840" => :refused_identity,
+    :"0xE843" => :refused_plan,
+    :"0xE844" => :refused_bounds,
+    :"0xE847" => :refused_rule,
+    am_clip: :refused_rule,
+    fm_clip: :refused_rule,
+    collation_floor: :refused_bounds,
+    station_floor: :refused_bounds,
+    zero_custom: :refused_rule,
+    horizon_trap: :refused_bounds,
+    custody_breach: :refused_consequence,
     # --- email / inbound-channel codes ---
     ambiguous: :refused_structure,
     bad_token: :refused_identity,

@@ -264,4 +264,47 @@ defmodule AshA2A.FM.Lattice do
     {:ok, ni} = DigestCanon.encode_canon(:crypto.hash(:sha512, bytes))
     ni
   end
+
+  # ---- X07 ratified FM-RevOps hex binding (0xE560-0xE565) ---------------------
+
+  @fm_hex_binding %{
+    fm_clip: {:"0xE561", :am_clip},
+    am_clip: {:"0xE561", :am_clip},
+    station_floor: {:"0xE562", :collation_floor},
+    collation_floor: {:"0xE562", :collation_floor},
+    zero_custom: {:"0xE563", :zero_custom},
+    horizon_trap: {:"0xE564", :horizon_trap},
+    custody_breach: {:"0xE565", :custody_breach}
+  }
+
+  @doc "X07 ratified FM-RevOps hex-band table (`0xE561`-`0xE565`)."
+  @spec hex_binding() :: %{atom() => {atom(), atom()}}
+  def hex_binding, do: @fm_hex_binding
+
+  @doc "Resolves an FM lattice gate atom to its ratified `{hex_code, ratified_symbol}`."
+  @spec ratified_hex(atom()) :: {:ok, {atom(), atom()}} | :error
+  def ratified_hex(code) when is_atom(code), do: Map.fetch(@fm_hex_binding, code)
+  def ratified_hex(_), do: :error
+
+  @doc """
+  Routes via `route/2` and enriches FM out-of-range refusals with ratified X07
+  `:hex_code` (`:"0xE561"`..`:"0xE565"`) and `:ratified_symbol` while preserving
+  backwards-readable `:code`.
+  """
+  @spec route_ratified(term(), keyword()) :: {:ok, dossier()} | {:error, map()}
+  def route_ratified(coords, opts \\ []) do
+    case route(coords, opts) do
+      {:ok, _} = ok ->
+        ok
+
+      {:error, %{code: code} = refusal} ->
+        case ratified_hex(code) do
+          {:ok, {hex, sym}} ->
+            {:error, Map.merge(refusal, %{hex_code: hex, ratified_symbol: sym})}
+
+          :error ->
+            {:error, refusal}
+        end
+    end
+  end
 end

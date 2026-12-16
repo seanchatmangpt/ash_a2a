@@ -85,10 +85,18 @@ defmodule AshA2A.Genesis.Ingress do
   def check_mcp_pin(descriptor), do: McpPin.validate(descriptor)
 
   @doc """
+  Strict Slot 5 (MCP) RFC 6920 `ni:///sha-512;<86-char-unpadded-base64url>`
+  pin immutability gate (`0xE840`). Delegates to `AshA2A.Genesis.McpPin.validate_ni/1`.
+  """
+  @doc since: "26.12.16"
+  @spec check_mcp_pin_ni(term()) :: :ok | McpPin.pin_refusal()
+  def check_mcp_pin_ni(descriptor), do: McpPin.validate_ni(descriptor)
+
+  @doc """
   Slot 5 (MCP) affordance/task-state law (`0xE847`, RW-MCP-05) through the
   ingress. Delegates to `AshA2A.Genesis.McpAffordance.validate/1`: the first
-  argument is the pinned `td:` form, the second carries `:presented` and
-  `:task_state`.
+  argument is the pinned `td:` form (or pinned affordance-state map), the
+  second carries `:presented` / `:action` and `:task_state`.
 
       iex> form = %{"td" => "form"}
       iex> AshA2A.Genesis.Ingress.check_affordance(form, %{presented: form, task_state: :working})
@@ -106,6 +114,15 @@ defmodule AshA2A.Genesis.Ingress do
   @spec check_affordance(term(), term()) :: :ok | McpAffordance.affordance_refusal()
   def check_affordance(pinned, %{presented: presented, task_state: task_state}) do
     McpAffordance.validate(%{pinned: pinned, presented: presented, task_state: task_state})
+  end
+
+  def check_affordance(pinned_affordances, %{action: action, task_state: task_state})
+      when is_map(pinned_affordances) do
+    McpAffordance.validate(%{
+      pinned_affordances: pinned_affordances,
+      action: action,
+      task_state: task_state
+    })
   end
 
   def check_affordance(_pinned, other), do: McpAffordance.validate(other)

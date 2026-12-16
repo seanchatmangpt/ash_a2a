@@ -10,6 +10,12 @@ defmodule AshA2A.ConsequenceKernel.RefusalCodes do
     # minted by its owning Genesis module -- lib/genesis/mcp_pin.ex,
     # mcp_affordance.ex, a2a_delegation.ex -- never emitted raw anywhere else).
     # (=>-form rows precede keyword rows per Elixir map-literal grammar.)
+    :"0xE560" => :blocked_policy,
+    :"0xE561" => :blocked_policy,
+    :"0xE562" => :blocked_policy,
+    :"0xE563" => :blocked_policy,
+    :"0xE564" => :blocked_policy,
+    :"0xE565" => :blocked_evidence,
     :"0xE840" => :blocked_integrity,
     :"0xE843" => :blocked_integrity,
     :"0xE844" => :blocked_policy,
@@ -43,7 +49,9 @@ defmodule AshA2A.ConsequenceKernel.RefusalCodes do
     bcr_e017: :blocked_integrity,
     bcr_e018: :blocked_invalid,
     fm_clip: :blocked_policy,
+    am_clip: :blocked_policy,
     station_floor: :blocked_policy,
+    collation_floor: :blocked_policy,
     zero_custom: :blocked_policy,
     horizon_trap: :blocked_policy,
     custody_breach: :blocked_evidence,
