@@ -39,7 +39,33 @@ defmodule AshA2A.ConsequenceKernel.RefusalCodes do
     standing_unknown_outcome: :blocked_state,
     standing_evidence_missing: :blocked_evidence,
     effector_contract_violation: :blocked_architecture,
-    pccf_len_not_binary: :blocked_invalid
+    pccf_len_not_binary: :blocked_invalid,
+    # W-C2 RFC-HOR-0001 Human-Oracle Membrane refusal vocabulary (additive, zero B-9 deferred band)
+    hor_e001: :blocked_invalid,
+    hor_e002: :blocked_authority,
+    hor_e003: :blocked_policy,
+    hor_e004: :blocked_state,
+    hor_e005: :blocked_state,
+    # W-C2 RFC-BCR-0001 Core + Amendment A2 EHT Capacity Membrane (A1 V-TAS deferred to W-C3/B-9)
+    bcr_e001: :blocked_invalid,
+    bcr_e002: :blocked_integrity,
+    bcr_e003: :blocked_state,
+    bcr_e004: :blocked_policy,
+    bcr_e005: :blocked_evidence,
+    bcr_e006: :blocked_integrity,
+    bcr_e007: :blocked_policy,
+    bcr_e008: :blocked_policy,
+    bcr_e009: :blocked_policy,
+    bcr_e010: :blocked_policy,
+    bcr_e011: :blocked_architecture,
+    bcr_e012: :blocked_invalid,
+    bcr_e013: :blocked_integrity,
+    bcr_e014: :blocked_policy,
+    bcr_e015: :blocked_evidence,
+    bcr_e022: :blocked_state,
+    bcr_e023: :blocked_evidence,
+    bcr_e024: :blocked_invalid,
+    bcr_e025: :blocked_integrity
   }
   def rows, do: @rows
   def codes, do: Map.keys(@rows)

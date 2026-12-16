@@ -761,4 +761,223 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
     assert {:ok, %Authority{capability_id: "c07:struct"}} =
              InMemory.issue(subject, "c07:struct", name: broker)
   end
+
+  describe "COURT-06: RFC-HOR-0001 Human-Oracle Membrane (W-C2)" do
+    alias AshA2A.Protocol.AgentCard
+    alias AshA2A.Sovereign.{HorMembrane, ReceiptSeal}
+
+    @hor_ttl Path.expand("../../priv/ontology/sovereign/hor_oracle_cards.ttl", __DIR__)
+    @now_c2 1_797_861_660
+
+    defp valid_oracle_card(did, opts \\ []) do
+      %{
+        agent_did: did,
+        name: Keyword.get(opts, :name, "Licensed CPA Oracle"),
+        oracle_role: Keyword.get(opts, :role, :licensed_cpa),
+        platform_fee_split_bps: Keyword.get(opts, :split_bps, 0),
+        fee_structure: Keyword.get(opts, :fee_structure, :flat_direct_retainer),
+        custody_balance_minor_units: Keyword.get(opts, :custody, 0),
+        envelope_byte_length: Keyword.get(opts, :env_len, 768),
+        zero_vault_disclosure: Keyword.get(opts, :zero_vault, true),
+        directs_independent_judgment: Keyword.get(opts, :directs_judgment, false),
+        digest_alg: Keyword.get(opts, :digest_alg, "SHA-512"),
+        sig_alg: Keyword.get(opts, :sig_alg, "ML-DSA-87"),
+        licensure_credential: %{
+          status: Keyword.get(opts, :lic_status, :active_good_standing),
+          registry_verification_ni: ReceiptSeal.ni_sha512("state-board-registry:" <> did),
+          valid_from_utc_sec: Keyword.get(opts, :valid_from, @now_c2 - 86_400),
+          valid_to_utc_sec: Keyword.get(opts, :valid_to, @now_c2 + 86_400 * 30),
+          liability_coverage: %{coverage_minor_units: Keyword.get(opts, :eo_minor, 200_000_000)}
+        }
+      }
+    end
+
+    defp valid_hor_handshake(dossier_ni, opts) do
+      cpa_did = "did:key:z6MkhHorCpaOracle001"
+      esq_did = "did:key:z6MkhHorAttorneyOracle002"
+
+      %{
+        llm_request:
+          Keyword.get(opts, :llm_request, %{
+            entity_lei: "5493001KJTIIGC8Y1R12",
+            statute_oid: "urn:oid:2.999.stat.PL119_21_170f8",
+            amount_minor_units: 25_000_000,
+            direct_firm_fee_cents: 150_000
+          }),
+        policy: %{direct_firm_budget_cap_cents: 500_000},
+        dossier_facts:
+          Keyword.get(opts, :dossier_facts, %{
+            entity_lei: "5493001KJTIIGC8Y1R12",
+            statute_oid: "urn:oid:2.999.stat.PL119_21_170f8",
+            amount_minor_units: 25_000_000,
+            clearance_rank: 1
+          }),
+        proof_envelope: Keyword.get(opts, :proof_envelope),
+        async_lease_ttl_sec: Keyword.get(opts, :ttl, 86_400),
+        dispatched_at_utc_sec: Keyword.get(opts, :dispatched_at, @now_c2 - 60),
+        evaluated_at_utc_sec: Keyword.get(opts, :evaluated_at, @now_c2),
+        quorum_k: Keyword.get(opts, :quorum_k, 2),
+        oracles:
+          Keyword.get(opts, :oracles, [
+            valid_oracle_card(cpa_did),
+            valid_oracle_card(esq_did, name: "Tax Counsel Oracle", role: :licensed_attorney)
+          ]),
+        verdicts:
+          Keyword.get(opts, :verdicts, [
+            %{signer_did: cpa_did, verdict: :attest_approved, earl_outcome: :passed, dossier_ni: dossier_ni},
+            %{signer_did: esq_did, verdict: :attest_approved, earl_outcome: :passed, dossier_ni: dossier_ni}
+          ])
+      }
+    end
+
+    test "loads hor_oracle_cards.ttl, projects AgentCard, and seals k-of-n Phase-0 ORACLE-RECEIPT" do
+      assert {:ok, %{triples: triples, ni: ttl_ni}} = HorMembrane.load_hor_cards_ttl(@hor_ttl)
+      assert triples > 50
+      assert String.starts_with?(ttl_ni, "ni:///sha-512;")
+      assert byte_size(ttl_ni) == 100
+
+      assert {:ok, %{a2a_card: %AgentCard{} = card}} =
+               HorMembrane.register_card(valid_oracle_card("did:key:z6MkhHorCpaOracle001"), @now_c2)
+
+      assert card.name == "Licensed CPA Oracle"
+
+      facts = %{
+        entity_lei: "5493001KJTIIGC8Y1R12",
+        statute_oid: "urn:oid:2.999.stat.PL119_21_170f8",
+        amount_minor_units: 25_000_000,
+        clearance_rank: 1
+      }
+
+      assert {:ok, %{envelope: env, dossier_ni: dossier_ni, byte_length: 768}} =
+               ReceiptSeal.compile_pccfv2_dossier(facts)
+
+      assert byte_size(env) == 768
+
+      handshake = valid_hor_handshake(dossier_ni, dossier_facts: facts, proof_envelope: env)
+
+      assert {:ok, %{outcome: :attest_approved, dossier_ni: ^dossier_ni, receipt: receipt, lease_epoch: 1}} =
+               HorMembrane.dispatch_and_reconcile(handshake, %{epoch_seq: 0, prev_receipt_ni: nil})
+
+      assert receipt["domain_separator"] == "RFC-HOR-0001|ORACLE-RECEIPT|v1|"
+      assert receipt["receipt_profile"] == "SHA-512-CHAIN-PHASE0"
+      assert :ok = ReceiptSeal.verify_receipt(receipt, expected_domain: "RFC-HOR-0001|ORACLE-RECEIPT|v1|")
+
+      for sym <- ["HOR-E001", "HOR-E002", "HOR-E003", "HOR-E004", "HOR-E005", "0xE549"] do
+        assert {:ok, {_atom, _class}} = ReceiptSeal.classify_code(sym)
+      end
+    end
+
+    test "RED WITNESS RW-HOR-01: Wave 1 Pre-Call LLM Firewall refuses incomplete/over-budget intent at 0 pages" do
+      {:ok, %{dossier_ni: dni}} = ReceiptSeal.compile_pccfv2_dossier(%{entity_lei: "5493001KJTIIGC8Y1R12"})
+
+      incomplete = valid_hor_handshake(dni, llm_request: %{entity_lei: "5493001KJTIIGC8Y1R12", direct_firm_fee_cents: 100_000})
+      assert {:error, :hor_e001, %{pages_sent: 0, oracle_spend_cents: 0, lease_epoch: 0}} =
+               HorMembrane.dispatch_and_reconcile(incomplete, %{epoch_seq: 0})
+
+      over_budget =
+        valid_hor_handshake(dni,
+          llm_request: %{
+            entity_lei: "5493001KJTIIGC8Y1R12",
+            statute_oid: "urn:oid:2.999.stat.PL119_21_170f8",
+            amount_minor_units: 25_000_000,
+            direct_firm_fee_cents: 900_000
+          }
+        )
+
+      assert {:error, :hor_e001, %{pages_sent: 0, oracle_spend_cents: 0, lease_epoch: 0}} =
+               HorMembrane.dispatch_and_reconcile(over_budget, %{epoch_seq: 0})
+    end
+
+    test "RED WITNESS RW-HOR-02: expired licensure at signing time refuses HOR-E002 and trips breaker OPEN_TRIPPED" do
+      facts = %{entity_lei: "5493001KJTIIGC8Y1R12", statute_oid: "urn:oid:2.999.stat.PL119_21_170f8", amount_minor_units: 25_000_000, clearance_rank: 1}
+      {:ok, %{dossier_ni: dni}} = ReceiptSeal.compile_pccfv2_dossier(facts)
+
+      expired_oracle = valid_oracle_card("did:key:z6MkhHorExpired", valid_to: @now_c2 - 1)
+      hs = valid_hor_handshake(dni, dossier_facts: facts, oracles: [expired_oracle, valid_oracle_card("did:key:z6MkhHorOk")])
+
+      assert {:error, :hor_e002, %{outcome: :policy_or_license_refused, breaker_state: :open_tripped, receipt: r, lease_epoch: 0}} =
+               HorMembrane.dispatch_and_reconcile(hs, %{epoch_seq: 0})
+
+      assert r["domain_separator"] == "RFC-HOR-0001|NON-ATTESTATION|v1|"
+      assert :ok = ReceiptSeal.verify_receipt(r)
+    end
+
+    test "RED WITNESS RW-HOR-03: ABA Rule 5.4 fee-split or non-zero custody refuses HOR-E003" do
+      assert {:error, :hor_e003, _} =
+               HorMembrane.register_card(valid_oracle_card("did:key:z6MkhSplit", split_bps: 500), @now_c2)
+
+      assert {:error, :hor_e003, _} =
+               HorMembrane.register_card(valid_oracle_card("did:key:z6MkhCustody", custody: 100), @now_c2)
+    end
+
+    test "RED WITNESS RW-HOR-04: split quorum / duplicate DID refuses HOR-E004 and preserves COUNTER_BOUND" do
+      facts = %{entity_lei: "5493001KJTIIGC8Y1R12", statute_oid: "urn:oid:2.999.stat.PL119_21_170f8", amount_minor_units: 25_000_000, clearance_rank: 1}
+      {:ok, %{dossier_ni: dni}} = ReceiptSeal.compile_pccfv2_dossier(facts)
+
+      split_verdicts = [
+        %{signer_did: "did:key:z6MkhHorCpaOracle001", verdict: :attest_approved, earl_outcome: :passed, dossier_ni: dni},
+        %{
+          signer_did: "did:key:z6MkhHorAttorneyOracle002",
+          verdict: :counter_bound,
+          earl_outcome: :failed,
+          dossier_ni: dni,
+          counter_bound: %{missing_form: "IRC_170f8_CWA"}
+        }
+      ]
+
+      hs = valid_hor_handshake(dni, dossier_facts: facts, verdicts: split_verdicts)
+
+      assert {:error, :hor_e004, %{outcome: "QUORUM_CONTRADICTION_HALTED", counter_bounds: [%{missing_form: "IRC_170f8_CWA"}], receipt: r, lease_epoch: 0}} =
+               HorMembrane.dispatch_and_reconcile(hs, %{epoch_seq: 0})
+
+      assert r["domain_separator"] == "RFC-HOR-0001|NON-ATTESTATION|v1|"
+      assert :ok = ReceiptSeal.verify_receipt(r)
+
+      dup_signer_verdicts = [
+        %{signer_did: "did:key:z6MkhHorCpaOracle001", verdict: :attest_approved, earl_outcome: :passed, dossier_ni: dni},
+        %{signer_did: "did:key:z6MkhHorCpaOracle001", verdict: :attest_approved, earl_outcome: :passed, dossier_ni: dni}
+      ]
+
+      assert {:error, :hor_e004, %{outcome: "QUORUM_CONTRADICTION_HALTED", lease_epoch: 0}} =
+               HorMembrane.dispatch_and_reconcile(valid_hor_handshake(dni, dossier_facts: facts, verdicts: dup_signer_verdicts), %{epoch_seq: 0})
+    end
+
+    test "RED WITNESS RW-HOR-05: expired async TTL or out-of-bounds TTL fails closed EXPIRED_DENIED (HOR-E005)" do
+      facts = %{entity_lei: "5493001KJTIIGC8Y1R12", statute_oid: "urn:oid:2.999.stat.PL119_21_170f8", amount_minor_units: 25_000_000, clearance_rank: 1}
+      {:ok, %{dossier_ni: dni}} = ReceiptSeal.compile_pccfv2_dossier(facts)
+
+      expired_hs = valid_hor_handshake(dni, dossier_facts: facts, ttl: 600, dispatched_at: @now_c2 - 601, evaluated_at: @now_c2)
+      assert {:error, :hor_e005, %{outcome: "EXPIRED_DENIED", receipt: r, lease_epoch: 0}} =
+               HorMembrane.dispatch_and_reconcile(expired_hs, %{epoch_seq: 0})
+
+      assert :ok = ReceiptSeal.verify_receipt(r)
+
+      unbounded_hs = valid_hor_handshake(dni, dossier_facts: facts, ttl: 604_801)
+      assert {:error, :hor_e005, %{outcome: "EXPIRED_DENIED", lease_epoch: 0}} =
+               HorMembrane.dispatch_and_reconcile(unbounded_hs, %{epoch_seq: 0})
+    end
+
+    test "RED WITNESS RW-HOR-VAULT: 767B/769B envelopes and private vault attachments fail closed (0xE549)" do
+      facts = %{entity_lei: "5493001KJTIIGC8Y1R12", clearance_rank: 1}
+      {:ok, %{dossier_ni: dni}} = ReceiptSeal.compile_pccfv2_dossier(facts)
+
+      assert {:error, :pccf_len_not_768, %{lease_epoch: 0}} =
+               HorMembrane.dispatch_and_reconcile(
+                 valid_hor_handshake(dni, dossier_facts: facts, proof_envelope: :binary.copy(<<0>>, 767)),
+                 %{epoch_seq: 0}
+               )
+
+      assert {:error, :pccf_len_vault_spill, %{lease_epoch: 0}} =
+               HorMembrane.dispatch_and_reconcile(
+                 valid_hor_handshake(dni, dossier_facts: facts, proof_envelope: :binary.copy(<<0>>, 769)),
+                 %{epoch_seq: 0}
+               )
+
+      assert {:error, :pccf_len_vault_spill, %{lease_epoch: 0}} =
+               HorMembrane.dispatch_and_reconcile(
+                 valid_hor_handshake(dni, dossier_facts: Map.put(facts, :vault_attachment, "private_ledger.csv")),
+                 %{epoch_seq: 0}
+               )
+    end
+  end
 end

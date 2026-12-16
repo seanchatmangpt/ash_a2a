@@ -914,4 +914,193 @@ defmodule AshA2A.SA2ADiataxisClosureTest do
     assert text =~ ~s[sa2a:role "runtime"]
     assert text =~ "engineering-standards/tree/main/semantic/sa2a-diataxis"
   end
+
+  describe "COURT-02: RFC-BCR-0001 Core + Amendment A2 EHT Capacity Membrane (W-C2)" do
+    alias AshA2A.Sovereign.{BcrEhtMembrane, ReceiptSeal}
+
+    defp pinned_bcr_ctx do
+      %{
+        pinned_vocab_ni: ReceiptSeal.ni_sha512("bcr-public-tbox-pin-v1"),
+        current_epoch_seq: 0,
+        prev_receipt_ni: nil
+      }
+    end
+
+    defp valid_bcr_tx(ctx, overrides \\ %{}) do
+      Map.merge(
+        %{
+          predicate_iris: ["http://www.w3.org/ns/prov#wasDerivedFrom", "urn:oid:2.999.bcr.transition"],
+          loaded_vocab_ni: ctx.pinned_vocab_ni,
+          proposed_epoch_seq: ctx.current_epoch_seq + 1,
+          digest_alg: "SHA-512",
+          sig_alg: "ML-DSA-87",
+          earl_outcome: :passed,
+          sovereign_delta_source: "urn:oid:2.999.1.1",
+          live_r2rml_verified: true,
+          legacy_attachment_indicator: false,
+          detachment_attestation_valid: true,
+          outbound_dossier_requested: true,
+          pull_or_warm_intro_verified: true,
+          equal_business_stature_points: 4,
+          declared_license: "urn:oid:2.999.lic.P28SIL_V3",
+          custody_balance_minor_units: 0,
+          pricing_model: :flat_capability_lease,
+          powl_acyclic: true,
+          has_settlement_timeout_rollback: true,
+          metering_denominator: 10_000,
+          shadow_contains_non_public_pii: false,
+          dossier_contains_compartment_internal: false,
+          artifact_tag: "sovereign-capability-lease",
+          settlement_raw_artifact_anchored: true,
+          settled_amount_minor_units: 500_000,
+          agreed_fee_minor_units: 500_000
+        },
+        overrides
+      )
+    end
+
+    defp valid_eht_assay(overrides \\ %{}) do
+      stations = [
+        %{id: :s1, station_oid: "urn:oid:2.999.eht.station.StatutoryRegistry", authority_root: "urn:oid:2.999.auth.DE_SOS"},
+        %{id: :s2, station_oid: "urn:oid:2.999.eht.station.RegulatoryDisclosure", authority_root: "urn:oid:2.999.auth.SEC_EDGAR"},
+        %{id: :s3, station_oid: "urn:oid:2.999.eht.station.JudicialDocket", authority_root: "urn:oid:2.999.auth.PACER"},
+        %{id: :s4, station_oid: "urn:oid:2.999.eht.station.GovernanceNetwork", authority_root: "urn:oid:2.999.auth.GLEIF"}
+      ]
+
+      baselines = %{
+        {:s1, :s2} => %{phi: 120, v: 60},
+        {:s2, :s3} => %{phi: 80, v: 45},
+        {:s3, :s1} => %{phi: -195, v: 55},
+        {:s1, :s4} => %{phi: 50, v: 40},
+        {:s2, :s4} => %{phi: -70, v: 50},
+        {:s3, :s4} => %{phi: -150, v: 50}
+      }
+
+      Map.merge(
+        %{
+          stations: stations,
+          baselines: baselines,
+          triangles: [{:s1, :s2, :s3}, {:s1, :s2, :s4}],
+          quadrangles: [{:s1, :s2, :s3, :s4}],
+          b_total_min_per_week: 3000,
+          u_gap_min_per_week: 120,
+          delta_e_cutover_min_per_week: 360,
+          base_entity_mass_min_per_week: 900
+        },
+        overrides
+      )
+    end
+
+    test "admits valid core BCR transition and seals non-sovereign 4-station EHT escape-velocity assay" do
+      ctx = pinned_bcr_ctx()
+      assert {:ok, bcr_receipt} = BcrEhtMembrane.admit_bcr_transition(valid_bcr_tx(ctx), ctx)
+      assert bcr_receipt["domain_separator"] == "RFC-BCR-0001|RECEIPT|v1|"
+      assert bcr_receipt["receipt_profile"] == "SHA-512-CHAIN-PHASE0"
+      assert :ok = ReceiptSeal.verify_receipt(bcr_receipt, sovereign_only: true)
+
+      assert {:ok, assay_res} = BcrEhtMembrane.evaluate_eht_capacity(valid_eht_assay())
+      assert assay_res.classification == :escape_velocity_eligible
+      assert assay_res.sovereign_authority == false
+      assert assay_res.receipt["domain_separator"] == "RFC-BCR-0001-A2|SHADOW-CAPACITY|v1|"
+      assert :ok = ReceiptSeal.verify_receipt(assay_res.receipt)
+
+      # Verify zero B-9 / A1 V-TAS codes registered in W-C2
+      for sym <- ["BCR-E006", "BCR-E007", "BCR-E008", "BCR-E010", "BCR-E012", "BCR-E022", "BCR-E023", "BCR-E024", "BCR-E025"] do
+        assert {:ok, {_atom, _class}} = ReceiptSeal.classify_code(sym)
+      end
+
+      for deferred <- ["BCR-E016", "BCR-E017", "BCR-E018", "BCR-E019", "BCR-E020", "BCR-E021"] do
+        assert {:error, :unknown_symbolic_code} = ReceiptSeal.classify_code(deferred)
+      end
+    end
+
+    test "EHT closure invariants are strictly 0-delta under 10x station amplitude gain and +1777 phase shift" do
+      base = valid_eht_assay()
+      {:ok, res_base} = BcrEhtMembrane.evaluate_eht_capacity(base)
+
+      # Perturb station :s2 amplitude by 10x and phase by +1777 ticks on every incident baseline
+      perturbed_baselines =
+        Map.new(base.baselines, fn {{a, b}, %{phi: phi, v: v}} ->
+          v2 = if a == :s2 or b == :s2, do: v * 10, else: v
+
+          phi2 =
+            cond do
+              a == :s2 -> phi + 1777
+              b == :s2 -> phi - 1777
+              true -> phi
+            end
+
+          {{a, b}, %{phi: phi2, v: v2}}
+        end)
+
+      {:ok, res_pert} = BcrEhtMembrane.evaluate_eht_capacity(%{base | baselines: perturbed_baselines})
+
+      assert res_pert.closure_phases == res_base.closure_phases
+      assert res_pert.closure_amplitudes == res_base.closure_amplitudes
+      assert Enum.at(res_pert.closure_amplitudes, 0) == Enum.at(res_base.closure_amplitudes, 0)
+      assert res_pert.eta_min_bps == res_base.eta_min_bps
+      assert res_pert.eta_max_bps == res_base.eta_max_bps
+    end
+
+    test "RED WITNESS RW-BCR-06/07/08/10/12: core BCR bulkheads reject shadow write, 3/4 stature, cold outbound, custody, and floats" do
+      ctx = pinned_bcr_ctx()
+
+      # RW-BCR-06: G_shadow -> O*_E contamination
+      assert {:error, :bcr_e006} =
+               BcrEhtMembrane.admit_bcr_transition(valid_bcr_tx(ctx, %{sovereign_delta_source: "urn:oid:2.999.2.1"}), ctx)
+
+      # RW-BCR-07: 3/4 Equal Business Stature parks as ATTACHED_PARKED
+      assert {:error, :bcr_e007, %{disposition: :attached_parked, stature_points: 3}} =
+               BcrEhtMembrane.admit_bcr_transition(
+                 valid_bcr_tx(ctx, %{outbound_dossier_requested: false, equal_business_stature_points: 3}),
+                 ctx
+               )
+
+      # RW-BCR-08: cold outbound without verified pull/warm-intro
+      assert {:error, :bcr_e008} =
+               BcrEhtMembrane.admit_bcr_transition(valid_bcr_tx(ctx, %{pull_or_warm_intro_verified: false}), ctx)
+
+      # RW-BCR-10: non-zero custody or non-flat lease
+      assert {:error, :bcr_e010} =
+               BcrEhtMembrane.admit_bcr_transition(valid_bcr_tx(ctx, %{custody_balance_minor_units: 1}), ctx)
+
+      # RW-BCR-12: IEEE-754 float rejected
+      assert {:error, :bcr_e012} =
+               BcrEhtMembrane.admit_bcr_transition(valid_bcr_tx(ctx, %{agreed_fee_minor_units: 5000.0}), ctx)
+    end
+
+    test "RED WITNESS RW-BCR-22/23/24/25: EHT rejects HORIZON_TRAPPED, <4/shared authority, gap dishonesty/B_total>3600, and shadow promotion" do
+      # RW-BCR-22: HORIZON_TRAPPED when free bandwidth < delta_e without independent turnaround
+      assert {:error, :bcr_e022, %{classification: :horizon_trapped}} =
+               BcrEhtMembrane.evaluate_eht_capacity(valid_eht_assay(%{override_l_obs_min: 2800, b_total_min_per_week: 3000}))
+
+      # RW-BCR-23: duplicate authority_root across stations (insufficient independent authorities)
+      dup_stations = [
+        %{id: :s1, station_oid: "urn:oid:2.999.eht.station.StatutoryRegistry", authority_root: "urn:oid:2.999.auth.SAME"},
+        %{id: :s2, station_oid: "urn:oid:2.999.eht.station.RegulatoryDisclosure", authority_root: "urn:oid:2.999.auth.SAME"},
+        %{id: :s3, station_oid: "urn:oid:2.999.eht.station.JudicialDocket", authority_root: "urn:oid:2.999.auth.PACER"},
+        %{id: :s4, station_oid: "urn:oid:2.999.eht.station.GovernanceNetwork", authority_root: "urn:oid:2.999.auth.GLEIF"}
+      ]
+
+      assert {:error, :bcr_e023, _} = BcrEhtMembrane.evaluate_eht_capacity(valid_eht_assay(%{stations: dup_stations}))
+
+      # RW-BCR-24: B_total > 3600 or U_gap == 0 when baselines are missing
+      assert {:error, :bcr_e024, _} = BcrEhtMembrane.evaluate_eht_capacity(valid_eht_assay(%{b_total_min_per_week: 3601}))
+
+      missing_bl = Map.delete(valid_eht_assay().baselines, {:s3, :s4})
+      assert {:error, :bcr_e024, _} =
+               BcrEhtMembrane.evaluate_eht_capacity(valid_eht_assay(%{baselines: missing_bl, u_gap_min_per_week: 0}))
+
+      # RW-BCR-25: SHADOW-CAPACITY receipt refused from sovereign admission & sovereign_only verify
+      {:ok, %{receipt: shadow_receipt}} = BcrEhtMembrane.evaluate_eht_capacity(valid_eht_assay())
+      assert {:error, :bcr_e025} =
+               BcrEhtMembrane.admit_sovereign_from_shadow(shadow_receipt, %{
+                 equal_business_stature_points: 4,
+                 pull_or_warm_intro_verified: true
+               })
+
+      assert {:error, :non_sovereign_domain_separator} =
+               ReceiptSeal.verify_receipt(shadow_receipt, sovereign_only: true)
+    end
+  end
 end
