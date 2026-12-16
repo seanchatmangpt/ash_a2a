@@ -582,12 +582,23 @@ defmodule AshA2A.Telemetry.OcelForwarder do
     account(cfg, outcome, endpoint, duration)
   end
 
-  # Events carrying referenced "objects" post them alongside; legacy events
-  # (no "objects" key) keep the exact `%{"events" => [event]}` body.
-  defp http_payload(%{"objects" => [_ | _] = objects} = event),
+  @doc """
+  The exact JSON body `post_event/3` POSTs for one OCEL event: the beam4pm
+  `POST /ocel/events` batch shape `%{"events" => [event]}` -- one event per
+  body, so the 10 000-event batch cap is never reachable -- plus a top-level
+  `"objects"` list when the event carries referenced `"objects"`.
+
+  Events carrying referenced "objects" post them alongside; legacy events
+  (no "objects" key) keep the exact `%{"events" => [event]}` body.
+  """
+  @spec http_payload(map()) :: %{
+          required(binary()) => term(),
+          optional(binary()) => term()
+        }
+  def http_payload(%{"objects" => [_ | _] = objects} = event),
     do: %{"events" => [Map.delete(event, "objects")], "objects" => objects}
 
-  defp http_payload(event), do: %{"events" => [Map.delete(event, "objects")]}
+  def http_payload(event), do: %{"events" => [Map.delete(event, "objects")]}
 
   defp account(cfg, {:refused, code}, endpoint, duration) do
     failed(cfg, endpoint, duration, nil, code, fn ->
