@@ -6,7 +6,8 @@ defmodule AshA2A.Gall.ProcessFinding do
   @moduledoc """
   GALL-029 process-finding admission.
 
-  This module admits an evidence-bound process finding as a CANDIDATE only.
+  This module admits an evidence-bound process finding with disposition
+  `CANDIDATE` and canonical standing `UNKNOWN` (no consequence observed).
   It does not manufacture authority, mutate normative process law, or perform
   a consequence. The producer repository/SHA, producer receipt, evidence,
   semantic subject and process subject remain distinct identities.
@@ -70,7 +71,8 @@ defmodule AshA2A.Gall.ProcessFinding do
              finding["requested_candidate_class"],
              @candidate_classes
            ),
-         :ok <- member(:evidence_class, finding["evidence_class"], evidence_classes(opts)),
+         {:ok, allowed_evidence} <- evidence_classes(opts),
+         :ok <- member(:evidence_class, finding["evidence_class"], allowed_evidence),
          :ok <- expected(:repository, producer["repository"], opts[:expected_repository]),
          :ok <- expected(:producer_sha, producer["sha"], opts[:expected_producer_sha]),
          :ok <-
@@ -97,7 +99,8 @@ defmodule AshA2A.Gall.ProcessFinding do
         "evidence_class" => finding["evidence_class"],
         "semantic_subject" => finding["semantic_subject"],
         "process_subject" => finding["process_subject"],
-        "standing" => "CANDIDATE",
+        "disposition" => "CANDIDATE",
+        "standing" => "UNKNOWN",
         "authority" => "NONE"
       }
 
@@ -118,19 +121,36 @@ defmodule AshA2A.Gall.ProcessFinding do
 
   defp evidence_classes(opts) do
     case Keyword.get(opts, :allowed_evidence_classes) do
-      nil -> @evidence_classes
-      classes when is_list(classes) -> Enum.map(classes, &to_string/1)
+      nil ->
+        {:ok, @evidence_classes}
+
+      classes when is_list(classes) ->
+        if Enum.all?(classes, &(is_binary(&1) or is_atom(&1))) do
+          {:ok, Enum.map(classes, &to_string/1)}
+        else
+          refuse(:invalid_field, %{field: :allowed_evidence_classes, value: classes})
+        end
+
+      other ->
+        refuse(:invalid_field, %{field: :allowed_evidence_classes, value: other})
     end
   end
 
-  defp public_ontology(%{"ontology_scope" => scope}) when scope in ["private", "secret"],
+  defp public_ontology(%{"ontology_scope" => "public"}), do: :ok
+
+  defp public_ontology(%{"ontology_scope" => scope}),
     do:
       refuse(
         :private_ontology,
-        "private/secret ontology input is outside the public finding boundary"
+        "ontology_scope must be explicitly \"public\" (got #{inspect(scope)})"
       )
 
-  defp public_ontology(_), do: :ok
+  defp public_ontology(_),
+    do:
+      refuse(
+        :private_ontology,
+        "explicit ontology_scope \"public\" is required at the public finding boundary"
+      )
 
   defp repository(value) when is_binary(value) do
     case String.split(value, "/", parts: 3) do
@@ -171,8 +191,10 @@ defmodule AshA2A.Gall.ProcessFinding do
   defp equal(field, actual, expected),
     do: refuse(:identity_mismatch, %{field: field, expected: expected, actual: actual})
 
-  defp expected(_field, _actual, nil), do: :ok
-  defp expected(_field, expected, expected), do: :ok
+  defp expected(field, _actual, nil),
+    do: refuse(:stale_or_mismatched_subject, %{field: field, expected: :required, actual: nil})
+
+  defp expected(_field, expected, expected) when is_binary(expected) and expected != "", do: :ok
 
   defp expected(field, actual, expected),
     do: refuse(:stale_or_mismatched_subject, %{field: field, expected: expected, actual: actual})
@@ -240,9 +262,11 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
   The finding can CONSTRUCT a command candidate but grants no DO authority.
   Actual consequence routes exactly once through AshA2A.CommandBus after an
   independently supplied Authority matches capability, target, scope and
-  budget. A verified independent postcondition is mandatory for COMPLETED
-  standing; otherwise the observed consequence is returned as a
-  ROLLBACK_CANDIDATE rather than promoted.
+  budget. A verified independent postcondition is mandatory for
+  `postcondition_standing: "VERIFIED"` / `standing: "PARTIAL_ALIVE"` (never
+  `"ALIVE"` without observed green exact-head CI); otherwise the observed
+  consequence is returned with `disposition: "ROLLBACK_CANDIDATE"` and
+  canonical `standing: "BLOCKED"` rather than promoted.
   """
 
   alias AshA2A.{Authority, Command, CommandBus, Postcondition, Receipt}
@@ -279,27 +303,27 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
           {:ok, map()} | {:error, term()}
   def construct(%{finding: finding, admission_receipt: admission}, attrs)
       when is_map(attrs) or is_list(attrs) do
-    attrs = if is_map(attrs), do: attrs, else: Map.new(Enum.filter(attrs, &match?({_, _}, &1)))
-
-    with "CANDIDATE" <- admission["standing"] || {:error, :finding_not_candidate},
-         "NONE" <- admission["authority"] || {:error, :finding_has_authority},
-         "construct_command" <-
-           finding["requested_candidate_class"] || {:error, :candidate_class_mismatch},
-         {:ok, capability_id} <- required_string(attrs, :capability_id),
+    with {:ok, attrs} <- normalize_attrs(attrs),
+         :ok <- ensure_equal(admission["disposition"], "CANDIDATE", :finding_not_candidate),
+         :ok <- ensure_equal(admission["standing"], "UNKNOWN", :finding_not_candidate),
+         :ok <- ensure_equal(admission["authority"], "NONE", :finding_has_authority),
+         :ok <-
+           ensure_equal(
+             finding["requested_candidate_class"],
+             "construct_command",
+             :candidate_class_mismatch
+           ),
+         {:ok, capability_id} <- derive_capability(finding, attrs),
          {:ok, target} <- required_string(attrs, :target),
          {:ok, principal_id} <- required(attrs, :principal_id),
          {:ok, agent_id} <- required(attrs, :agent_id),
          {:ok, command_id} <- required(attrs, :command_id),
          {:ok, scope} <- required(attrs, :scope),
-         {:ok, budget} <- required(attrs, :budget) do
+         {:ok, budget} <- required(attrs, :budget),
+         {:ok, base_metadata} <- normalize_metadata(attrs) do
       metadata =
-        attrs
-        |> Map.get(:metadata, Map.get(attrs, "metadata", %{}))
-        |> then(fn
-          %{} = m -> m
-          list when is_list(list) -> if Keyword.keyword?(list), do: Map.new(list), else: %{}
-          _ -> %{}
-        end)
+        base_metadata
+        |> Map.put(:candidate_digest, admission["finding_digest"])
         |> Map.put(:gall_finding_digest, admission["finding_digest"])
         |> Map.put(:idempotency_key, "gall:" <> admission["finding_digest"])
 
@@ -322,11 +346,11 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
          scope: scope,
          budget: budget,
          authority: "NONE",
-         standing: "CANDIDATE"
+         disposition: "CANDIDATE",
+         standing: "UNKNOWN"
        }}
     else
       {:error, reason} -> refusal(reason)
-      other -> refusal(other)
     end
   end
 
@@ -346,9 +370,7 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
     with :ok <- candidate_ready(candidate),
          :ok <- target_matches(candidate.target, resource_or_domain),
          :ok <- authority_matches(candidate, authority),
-         %Postcondition{} = postcondition <-
-           Keyword.get(opts, :postcondition) ||
-             {:error, :postcondition_required} do
+         {:ok, postcondition} <- require_postcondition(opts) do
       command = authorize(candidate.command, authority)
 
       bus_opts =
@@ -369,11 +391,12 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
 
       case CommandBus.run(command, message, resource_or_domain, bus_opts) do
         {:ok, %Receipt{} = receipt} ->
-          case get_in(receipt.metadata, [:postcondition, :status]) do
-            :verified ->
+          case get_in(receipt.metadata, [:postcondition]) do
+            %{status: :verified, independent: true} ->
               {:ok,
                %{
-                 standing: "COMPLETED",
+                 standing: "PARTIAL_ALIVE",
+                 postcondition_standing: "VERIFIED",
                  finding_digest: candidate.finding_digest,
                  receipt: receipt
                }}
@@ -382,7 +405,8 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
               {:error,
                %{
                  code: :independent_postcondition_unverified,
-                 standing: "ROLLBACK_CANDIDATE",
+                 disposition: "ROLLBACK_CANDIDATE",
+                 standing: "BLOCKED",
                  finding_digest: candidate.finding_digest,
                  postcondition_status: status,
                  receipt: receipt
@@ -392,7 +416,8 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
         {:error, %{receipt: %Receipt{} = receipt} = error} ->
           {:error,
            error
-           |> Map.put(:standing, "ROLLBACK_CANDIDATE")
+           |> Map.put(:disposition, "ROLLBACK_CANDIDATE")
+           |> Map.put(:standing, "BLOCKED")
            |> Map.put(:finding_digest, candidate.finding_digest)
            |> Map.put(:receipt, receipt)}
 
@@ -413,7 +438,6 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
       end
     else
       {:error, reason} -> refusal_map(reason)
-      other -> refusal_map(other)
     end
   end
 
@@ -423,12 +447,76 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
   defp candidate_ready(%{
          schema: @schema,
          authority: "NONE",
-         standing: "CANDIDATE",
+         disposition: "CANDIDATE",
+         standing: "UNKNOWN",
          command: %Command{}
        }),
        do: :ok
 
   defp candidate_ready(_), do: {:error, :candidate_not_admitted}
+
+  defp normalize_attrs(%{} = attrs), do: {:ok, attrs}
+
+  defp normalize_attrs(attrs) when is_list(attrs) do
+    if Enum.all?(attrs, &match?({_, _}, &1)),
+      do: {:ok, Map.new(attrs)},
+      else: {:error, :invalid_intervention_request}
+  end
+
+  defp normalize_metadata(attrs) do
+    raw =
+      case Map.fetch(attrs, :metadata) do
+        {:ok, value} -> value
+        :error -> Map.get(attrs, "metadata", %{})
+      end
+
+    case raw do
+      %{} = m ->
+        {:ok, m}
+
+      list when is_list(list) ->
+        if Keyword.keyword?(list),
+          do: {:ok, Map.new(list)},
+          else: {:error, {:invalid_field, :metadata}}
+
+      _ ->
+        {:error, {:invalid_field, :metadata}}
+    end
+  end
+
+  defp ensure_equal(actual, expected, _reason) when actual == expected, do: :ok
+  defp ensure_equal(_actual, _expected, reason), do: {:error, reason}
+
+  defp require_postcondition(opts) when is_list(opts) do
+    case Keyword.get(opts, :postcondition) do
+      %Postcondition{} = postcondition -> {:ok, postcondition}
+      _ -> {:error, :postcondition_required}
+    end
+  end
+
+  defp require_postcondition(_), do: {:error, :postcondition_required}
+
+  defp derive_capability(finding, attrs) do
+    rules = Map.get(attrs, :admission_rules, Map.get(attrs, "admission_rules"))
+    requested = Map.get(attrs, :capability_id, Map.get(attrs, "capability_id"))
+
+    key =
+      case finding["vocabulary"] do
+        nil -> {finding["finding_type"], finding["requested_candidate_class"]}
+        vocab -> {vocab, finding["finding_type"], finding["requested_candidate_class"]}
+      end
+
+    with true <- is_map(rules) || {:error, {:missing_field, :admission_rules}},
+         value when is_binary(value) and value != "" <-
+           Map.get(rules, key) || {:error, {:invalid_field, :admission_rules}},
+         true <-
+           (is_nil(requested) or requested == value) || {:error, :capability_mismatch} do
+      {:ok, value}
+    else
+      {:error, _} = error -> error
+      _ -> {:error, {:invalid_field, :admission_rules}}
+    end
+  end
 
   defp target_matches(target, resource_or_domain) do
     actual = inspect(resource_or_domain)
