@@ -259,7 +259,7 @@ defmodule Muzak.Runner do
     Mix.Project.manifest_path()
     |> Path.join("compile.elixir")
     |> File.read!()
-    |> :erlang.binary_to_term()
+    |> :erlang.binary_to_term([:safe])
   end
 
   defp compile_dependencies(mutation_info) do
