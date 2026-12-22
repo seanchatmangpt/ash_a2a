@@ -31,7 +31,13 @@ defmodule AshA2A.Genesis.Ingress do
 
   @moduledoc since: "26.12.13"
 
-  alias AshA2A.Genesis.{A2aDelegation, HeuristicQuarantine, McpAffordance, McpPin}
+  alias AshA2A.Genesis.{
+    A2aDelegation,
+    HeuristicQuarantine,
+    McpAffordance,
+    McpPin,
+    ProtocolGuards
+  }
 
   @typedoc """
   The closed Genesis refusal vocabulary surfaced through the ingress: the
@@ -42,6 +48,10 @@ defmodule AshA2A.Genesis.Ingress do
           | McpAffordance.affordance_refusal()
           | A2aDelegation.cycle_refusal()
           | A2aDelegation.depth_refusal()
+          | ProtocolGuards.mcp_stateless_refusal()
+          | ProtocolGuards.task_fsm_refusal()
+          | ProtocolGuards.quarantine_obs_refusal()
+          | ProtocolGuards.a2a_guard_refusal()
           | HeuristicQuarantine.quarantine_refusal()
           | HeuristicQuarantine.malformed_proof_refusal()
           | pccf_len_refusal()
@@ -82,7 +92,14 @@ defmodule AshA2A.Genesis.Ingress do
   """
   @doc since: "26.12.13"
   @spec check_mcp_pin(term()) :: :ok | McpPin.pin_refusal()
-  def check_mcp_pin(descriptor), do: McpPin.validate(descriptor)
+  def check_mcp_pin(descriptor) do
+    if is_map(descriptor) and is_binary(Map.get(descriptor, :d_disc)) and
+         is_binary(Map.get(descriptor, :d_exec)) do
+      McpPin.validate(descriptor)
+    else
+      {:error, :"0xE840"}
+    end
+  end
 
   @doc """
   Strict Slot 5 (MCP) RFC 6920 `ni:///sha-512;<86-char-unpadded-base64url>`
@@ -90,7 +107,14 @@ defmodule AshA2A.Genesis.Ingress do
   """
   @doc since: "26.12.16"
   @spec check_mcp_pin_ni(term()) :: :ok | McpPin.pin_refusal()
-  def check_mcp_pin_ni(descriptor), do: McpPin.validate_ni(descriptor)
+  def check_mcp_pin_ni(descriptor) do
+    if is_map(descriptor) and is_binary(Map.get(descriptor, :d_disc)) and
+         is_binary(Map.get(descriptor, :d_exec)) do
+      McpPin.validate_ni(descriptor)
+    else
+      {:error, :"0xE840"}
+    end
+  end
 
   @doc """
   Slot 5 (MCP) affordance/task-state law (`0xE847`, RW-MCP-05) through the
@@ -146,7 +170,75 @@ defmodule AshA2A.Genesis.Ingress do
   @doc since: "26.12.13"
   @spec check_delegation([A2aDelegation.edge()], keyword()) ::
           :ok | A2aDelegation.cycle_refusal() | A2aDelegation.depth_refusal()
-  def check_delegation(edges, opts \\ []), do: A2aDelegation.check(edges, opts)
+  def check_delegation(edges, opts \\ []) do
+    if is_list(edges) and is_list(opts) do
+      A2aDelegation.check(edges, opts)
+    else
+      {:error, :"0xE843"}
+    end
+  end
+
+  @doc """
+  Slot 5 (MCP) stateless request guard (`0xE841`, `CAP-MCP-STATELESS`) through
+  the ingress. Delegates to `AshA2A.Genesis.ProtocolGuards.check_mcp_stateless/1`.
+  """
+  @doc since: "26.12.22"
+  @spec check_mcp_stateless(term()) :: :ok | ProtocolGuards.mcp_stateless_refusal()
+  def check_mcp_stateless(envelope) do
+    if is_map(envelope) and Map.get(envelope, :stateless) == true do
+      ProtocolGuards.check_mcp_stateless(envelope)
+    else
+      {:error, :"0xE841"}
+    end
+  end
+
+  @doc """
+  Slot 6 (A2A) task FSM transition guard (`0xE842`, `CAP-A2A-TASK-FSM`) through
+  the ingress. Delegates to `AshA2A.Genesis.ProtocolGuards.check_task_transition/2`.
+  """
+  @doc since: "26.12.22"
+  @spec check_task_transition(term(), term()) :: :ok | ProtocolGuards.task_fsm_refusal()
+  def check_task_transition(from, to) do
+    if (is_atom(from) or is_nil(from)) and is_atom(to) do
+      ProtocolGuards.check_task_transition(from, to)
+    else
+      {:error, :"0xE842"}
+    end
+  end
+
+  @doc """
+  Slot 6 (A2A) quarantine observation guard (`0xE845`, `CAP-QUARANTINE-OBS`)
+  through the ingress. Delegates to `AshA2A.Genesis.ProtocolGuards.check_quarantine_obs/1`.
+  """
+  @doc since: "26.12.22"
+  @spec check_quarantine_obs(term()) :: :ok | ProtocolGuards.quarantine_obs_refusal()
+  def check_quarantine_obs(obs) do
+    if is_map(obs) and Map.get(obs, :verified) == true and
+         Map.get(obs, :quarantine_status) == :admitted and
+         is_binary(Map.get(obs, :digest)) do
+      ProtocolGuards.check_quarantine_obs(obs)
+    else
+      {:error, :"0xE845"}
+    end
+  end
+
+  @doc """
+  Slot 6 (A2A) peer attestation and protocol version guard (`0xE846`) through
+  the ingress. Delegates to `AshA2A.Genesis.ProtocolGuards.check_a2a_guard/2`.
+  """
+  @doc since: "26.12.22"
+  @spec check_a2a_guard(term(), String.t()) :: :ok | ProtocolGuards.a2a_guard_refusal()
+  def check_a2a_guard(attestation, min_version \\ "1.0.0") do
+    if is_map(attestation) and is_binary(min_version) and
+         Map.get(attestation, :attested) == true and
+         is_binary(Map.get(attestation, :peer_id)) and
+         is_binary(Map.get(attestation, :attestation_digest)) and
+         is_binary(Map.get(attestation, :protocol_version)) do
+      ProtocolGuards.check_a2a_guard(attestation, min_version)
+    else
+      {:error, :"0xE846"}
+    end
+  end
 
   @doc """
   The PccfV2 envelope bound on the ingress cross-compartment proof path

@@ -1036,6 +1036,120 @@ defmodule AshA2A.WaveR1ConformanceTest do
       # Red Witness: undeclared affordance on active state refuses 0xE847
       assert {:error, :"0xE847"} == Ingress.check_affordance(pinned_affordances, %{action: "tool.unregistered", task_state: :working})
     end
+
+    test "0xE847 Red Witness: terminal states stay refused even if listed as allowed in pinned_affordances" do
+      permissive = %{"tool.post_terminal" => McpAffordance.terminal_states() ++ [:working]}
+
+      # Anti-vacuity: the active state admits, so refusal is not an always-deny stub.
+      assert :ok == Ingress.check_affordance(permissive, %{action: "tool.post_terminal", task_state: :working})
+
+      # Mutant kill: deleting the `task_state in @terminal` guard in
+      # McpAffordance.validate/1 would let these admit.
+      for terminal <- McpAffordance.terminal_states() do
+        assert {:error, :"0xE847"} ==
+                 Ingress.check_affordance(permissive, %{action: "tool.post_terminal", task_state: terminal})
+      end
+
+      # Malformed action-map inputs fail closed with the same typed code.
+      assert {:error, :"0xE847"} == Ingress.check_affordance([{"tool.post_terminal", [:working]}], %{action: "tool.post_terminal", task_state: :working})
+      assert {:error, :"0xE847"} == Ingress.check_affordance(permissive, %{action: "tool.post_terminal", task_state: "working"})
+      assert {:error, :"0xE847"} == Ingress.check_affordance(%{"tool.bad" => :working}, %{action: "tool.bad", task_state: :working})
+    end
+  end
+
+  describe "P1 guard alignment: 0xE841, 0xE842, 0xE845, 0xE846 via Genesis.Ingress" do
+    test "0xE841 (CAP-MCP-STATELESS): stateless envelope admits; ambient session or missing flag refuses" do
+      assert :ok == Ingress.check_mcp_stateless(%{stateless: true, tool: "ping"})
+
+      # Red Witnesses: ambient server session state or missing stateless flag
+      assert {:error, :"0xE841"} == Ingress.check_mcp_stateless(%{tool: "ping"})
+      assert {:error, :"0xE841"} == Ingress.check_mcp_stateless(%{stateless: false})
+      assert {:error, :"0xE841"} == Ingress.check_mcp_stateless(%{stateless: true, session_id: "sess-1"})
+      assert {:error, :"0xE841"} == Ingress.check_mcp_stateless(%{stateless: true, session_state: %{count: 1}})
+      assert {:error, :"0xE841"} == Ingress.check_mcp_stateless(%{stateless: true, ambient_session: true})
+    end
+
+    test "0xE842 (CAP-A2A-TASK-FSM): legal transitions admit; terminal exit, illegal rollback, or unknown state refuses" do
+      assert :ok == Ingress.check_task_transition(:submitted, :working)
+      assert :ok == Ingress.check_task_transition(:working, :completed)
+      assert :ok == Ingress.check_task_transition(:completed, :completed)
+
+      # Red Witnesses: terminal-state exit, illegal rollback, unknown states
+      for terminal <- [:completed, :failed, :canceled, :rejected] do
+        assert {:error, :"0xE842"} == Ingress.check_task_transition(terminal, :working)
+      end
+
+      assert {:error, :"0xE842"} == Ingress.check_task_transition(:working, :submitted)
+      assert {:error, :"0xE842"} == Ingress.check_task_transition(:input_required, :submitted)
+      assert {:error, :"0xE842"} == Ingress.check_task_transition(:bogus, :working)
+      assert {:error, :"0xE842"} == Ingress.check_task_transition(:working, :bogus)
+    end
+
+    test "0xE845 (CAP-QUARANTINE-OBS): verified SHA-512 admitted observation passes; unhashed/unverified/tampered refuses" do
+      payload = "raw-peer-observation-v1"
+      {:ok, digest_ni} = DigestCanon.encode_canon(:crypto.hash(:sha512, payload))
+
+      assert :ok ==
+               Ingress.check_quarantine_obs(%{
+                 verified: true,
+                 quarantine_status: :admitted,
+                 digest: digest_ni,
+                 payload: payload
+               })
+
+      # Red Witnesses: unverified, un-admitted, missing/malformed digest, tampered payload
+      assert {:error, :"0xE845"} ==
+               Ingress.check_quarantine_obs(%{
+                 verified: false,
+                 quarantine_status: :admitted,
+                 digest: digest_ni,
+                 payload: payload
+               })
+
+      assert {:error, :"0xE845"} ==
+               Ingress.check_quarantine_obs(%{
+                 verified: true,
+                 quarantine_status: :quarantined,
+                 digest: digest_ni,
+                 payload: payload
+               })
+
+      assert {:error, :"0xE845"} ==
+               Ingress.check_quarantine_obs(%{
+                 verified: true,
+                 quarantine_status: :admitted,
+                 payload: payload
+               })
+
+      assert {:error, :"0xE845"} ==
+               Ingress.check_quarantine_obs(%{
+                 verified: true,
+                 quarantine_status: :admitted,
+                 digest: digest_ni,
+                 payload: "tampered-peer-observation-v1"
+               })
+    end
+
+    test "0xE846 (A2A guard gap): valid peer attestation and protocol version pass; missing/invalid/downgrade refuses" do
+      {:ok, att_digest} = DigestCanon.encode_canon(:crypto.hash(:sha512, "peer-attestation:v1"))
+
+      valid = %{
+        peer_id: "peer-alpha",
+        attested: true,
+        attestation_digest: att_digest,
+        protocol_version: "1.0.0"
+      }
+
+      assert :ok == Ingress.check_a2a_guard(valid)
+      assert :ok == Ingress.check_a2a_guard(Map.put(valid, :protocol_version, "1.2.0"))
+
+      # Red Witnesses: missing attestation, false flag, invalid digest, version downgrade
+      assert {:error, :"0xE846"} == Ingress.check_a2a_guard(Map.delete(valid, :attestation_digest))
+      assert {:error, :"0xE846"} == Ingress.check_a2a_guard(Map.put(valid, :attested, false))
+      assert {:error, :"0xE846"} == Ingress.check_a2a_guard(Map.put(valid, :attestation_digest, "bad"))
+      assert {:error, :"0xE846"} == Ingress.check_a2a_guard(Map.put(valid, :protocol_version, "0.9.9"))
+      assert {:error, :"0xE846"} == Ingress.check_a2a_guard(Map.put(valid, :protocol_version, "invalid"))
+    end
   end
 
   describe "WAVE_R2 R2-C2: RFC-CONFIGSEC-0001 MerkleLoader (RW-8, RW-9, RW-10)" do
@@ -1243,7 +1357,14 @@ defmodule AshA2A.WaveR1ConformanceTest do
                  gleif_elf: "INVALID"
                })
 
-      assert {:ok, %{rung: :c0, rw_killed: true}} = AshPPlan.Chronon.GallLadder.run_c0_art14_seed()
+      if Code.ensure_loaded?(AshPPlan.Chronon.GallLadder) do
+        assert {:ok, %{rung: :c0, rw_killed: true}} =
+                 AshPPlan.Chronon.GallLadder.run_c0_art14_seed()
+      else
+        IO.puts(
+          "[SKIP] GW-GALL-C0 / RW-GALL-C0: AshPPlan.Chronon.GallLadder not loadable in Hex-pin mode (run with ASH_A2A_LOCAL_DEPS=1)"
+        )
+      end
     end
   end
 end
