@@ -11,15 +11,29 @@ defmodule AshA2A.Vtas.Grammar do
   token per grammar unit. A verb arrives as one token in any of three lawful
   forms — the pinned phrase (`"SET MARGIN FLOOR"`, case-insensitive), the
   pinned verb atom (`:set_margin_floor_bps`), or the pinned opcode byte
-  (`0x01`) — followed by at most one operand token. The grammar accepts at
-  most 4 tokens per command; more than 4 tokens refuses (`BCR-E016`), so an
-  utterance can never smuggle a second command past the gate.
+  (`0x01`) — followed by its operand tokens (one for every verb except
+  `SET_BILLING_RATE_CENTS` (0x09), which takes two; see the compound-operand
+  law below). The grammar accepts at most 4 tokens per command; more than 4
+  tokens refuses (`BCR-E016`), so an utterance can never smuggle a second
+  command past the gate.
 
   Laws pinned here (Amendment A1 §13.8 / §13.13):
 
-  - **Pinned verb table**: exactly the 15 field-service verbs below, each a
+  - **Pinned verb table**: exactly the 16 field-service verbs below, each a
     bitmask atom with an opcode byte, a session mode-mask requirement, and a
     per-verb operand bound. Nothing outside the table parses.
+  - **SET_BILLING_RATE_CENTS (0x09) compound operand (this verb only)**: the
+    16th verb carries the table's only two-token operand — a ROLE_ENUM token
+    in `{:tech_l1, :tech_l2, :master}` plus an exact-integer cents token
+    bounded `5000..95000`. Its canonical acoustic utterance is five words
+    ("SET BILLING RATE" + role + exact-integer cents); presented one token
+    per grammar unit it is three typed tokens `[verb, role, cents]`, inside
+    the 4-token bound, so the bound law itself is unchanged. The unit travels
+    in the verb atom (`:set_billing_rate_cents`), never as a separate UNIT
+    token: a trailing unit token refuses `:unexpected_operand_token` and a
+    lone role token refuses `:missing_operand`. Pinned by the named constants
+    `@billing_rate_roles`, `@billing_rate_cents_lo` and
+    `@billing_rate_cents_hi`.
   - **0xF0-0xFF masking**: opcodes `0xF0`-`0xFF` are hardcoded `0x0000` in
     the ROM — presenting one refuses `BCR-E016` under any mode mask,
     fail-closed, before any table lookup can rescue it.
@@ -55,9 +69,16 @@ defmodule AshA2A.Vtas.Grammar do
 
   @max_tokens 4
 
-  # Pinned sub-Turing verb table (RFC-BCR-0001 A1 §13.8; the SET BILLING RATE
-  # row is out of this lane's pinned table scope). `:mask` is the session
-  # mode-mask requirement; a verb parses only when every required bit is set.
+  # SET_BILLING_RATE_CENTS (0x09) operand law, pinned as named constants (this
+  # verb only): ROLE_ENUM membership + exact-integer cents bounds 5000..95000.
+  @billing_rate_roles [:tech_l1, :tech_l2, :master]
+  @billing_rate_cents_lo 5000
+  @billing_rate_cents_hi 95000
+
+  # Pinned sub-Turing verb table (RFC-BCR-0001 A1 §13.8, opcodes 0x00-0x0F;
+  # the 16th verb SET_BILLING_RATE_CENTS pins the previously-reserved 0x09
+  # slot). `:mask` is the session mode-mask requirement; a verb parses only
+  # when every required bit is set.
   @verbs %{
     arm_sandbox_edit: %{phrase: "arm sandbox edit", opcode: 0x00, mask: 0x0001, operand: :none},
     set_margin_floor_bps: %{
@@ -108,6 +129,12 @@ defmodule AshA2A.Vtas.Grammar do
       mask: 0x0002,
       operand: {:enum, [:parts_check, :photo_proof]}
     },
+    set_billing_rate_cents: %{
+      phrase: "set billing rate",
+      opcode: 0x09,
+      mask: 0x0002,
+      operand: {:billing_rate, @billing_rate_roles, @billing_rate_cents_lo, @billing_rate_cents_hi}
+    },
     run_parity_check: %{phrase: "run parity check", opcode: 0x0A, mask: 0x0006, operand: :none},
     simulate_dispatch: %{
       phrase: "simulate dispatch",
@@ -137,7 +164,18 @@ defmodule AshA2A.Vtas.Grammar do
 
   # Permanently masked human-escalation lexicon: structurally absent from the
   # admissible verb table; containment (case-insensitive) refuses BCR-E016.
-  @escalation_phrases ["call founder", "schedule human", "escalate operator"]
+  @escalation_phrases [
+    "call founder",
+    "schedule human",
+    "escalate operator",
+    "call human",
+    "escalate founder",
+    "phone team",
+    "page oncall"
+  ]
+
+  @zero_width_re ~r/[\x{200B}-\x{200D}\x{2060}\x{FEFF}\x{00AD}]/u
+  @separator_re ~r/[\s_-]+/u
 
   @typedoc "Pinned V-TAS verb atom."
   @type verb :: atom()
@@ -167,10 +205,16 @@ defmodule AshA2A.Vtas.Grammar do
       iex> AshA2A.Vtas.Grammar.parse(0x0002, [:set_margin_floor_bps, 1500])
       {:ok, %{verb: :set_margin_floor_bps, opcode: 0x01, operand: 1500}}
 
+      iex> AshA2A.Vtas.Grammar.parse(0x0002, [:set_billing_rate_cents, :tech_l2, 7500])
+      {:ok, %{verb: :set_billing_rate_cents, opcode: 0x09, operand: %{role: :tech_l2, rate_cents: 7500}}}
+
       iex> AshA2A.Vtas.Grammar.parse(0x0002, ["CALL FOUNDER"])
       {:error, %{refusal: :bcr_e016, detail: :human_escalation_unrepresentable}}
 
-  A verb parses only when every required mode bit is set (`SET_*` requires
+  The 16th verb `SET_BILLING_RATE_CENTS` (0x09) carries the table's only
+  compound operand: `ROLE_ENUM` in `{:tech_l1, :tech_l2, :master}` plus an
+  exact-integer cents token bounded `5000..95000`, presented as two operand
+  tokens (`[verb, role, cents]`). A verb parses only when every required mode bit is set (`SET_*` requires
   the edit-armed `0x0002` bit); a pruned verb refuses `BCR-E016` exactly as
   an out-of-table verb does. Any float in `mode_mask`, the verb position, or
   the operand position is a typed `BCR-E012` refusal. Refusal details, in
@@ -219,21 +263,41 @@ defmodule AshA2A.Vtas.Grammar do
   end
 
   defp no_escalation(tokens) do
-    escalated =
-      Enum.any?(tokens, fn
-        t when is_binary(t) ->
-          down = String.downcase(t)
-          Enum.any?(@escalation_phrases, &String.contains?(down, &1))
+    normalized = Enum.map(tokens, &normalize_escalation_token(&1, ""))
+    spaced = Enum.map(tokens, &normalize_escalation_token(&1, " "))
+    joined = normalized |> Enum.reject(&(&1 == "")) |> Enum.join(" ")
+    joined_spaced = spaced |> Enum.reject(&(&1 == "")) |> Enum.join(" ")
 
-        _other ->
-          false
-      end)
+    escalated =
+      Enum.any?(normalized, &contains_escalation?/1) or
+        Enum.any?(spaced, &contains_escalation?/1) or
+        contains_escalation?(joined) or
+        contains_escalation?(joined_spaced)
 
     if escalated do
       {:error, %{refusal: :bcr_e016, detail: :human_escalation_unrepresentable}}
     else
       :ok
     end
+  end
+
+  defp normalize_escalation_token(t, zw_replacement) when is_atom(t),
+    do: t |> Atom.to_string() |> normalize_escalation_token(zw_replacement)
+
+  defp normalize_escalation_token(t, zw_replacement) when is_binary(t) do
+    t
+    |> String.downcase()
+    |> String.replace(@zero_width_re, zw_replacement)
+    |> String.replace(@separator_re, " ")
+    |> String.trim()
+  end
+
+  defp normalize_escalation_token(_other, _zw_replacement), do: ""
+
+  defp contains_escalation?(""), do: false
+
+  defp contains_escalation?(text) do
+    Enum.any?(@escalation_phrases, &String.contains?(text, &1))
   end
 
   defp non_empty([]), do: {:error, %{refusal: :bcr_e016, detail: :empty_command}}
@@ -267,6 +331,32 @@ defmodule AshA2A.Vtas.Grammar do
       {:error, %{refusal: :bcr_e016, detail: :unexpected_operand_token}}
     end
   end
+
+  # SET_BILLING_RATE_CENTS (0x09): the table's only compound operand — a
+  # ROLE_ENUM token plus an exact-integer cents token, this verb only. The
+  # cents token re-enters the pinned exact-integer law through operand_value/3
+  # (`:integer` spec rebind), so integer and all-digit-binary forms share one
+  # bounds law with every other integer operand in the table.
+  defp operand(%{operand: {:billing_rate, roles, lo, hi}} = spec, verb, [role_token, cents]) do
+    case billing_role(role_token, roles) do
+      {:ok, role} ->
+        case operand_value(%{spec | operand: {:integer, lo, hi}}, verb, cents) do
+          {:ok, %{operand: rate}} ->
+            {:ok, %{verb: verb, opcode: spec.opcode, operand: %{role: role, rate_cents: rate}}}
+
+          error ->
+            error
+        end
+
+      {:error, detail} ->
+        {:error, %{refusal: :bcr_e016, detail: detail}}
+    end
+  end
+
+  # A lone role token is an incomplete compound operand: the exact-integer
+  # cents word is required (typed :missing_operand, never a defaulted rate).
+  defp operand(%{operand: {:billing_rate, _, _, _}}, _verb, [_one]),
+    do: {:error, %{refusal: :bcr_e016, detail: :missing_operand}}
 
   defp operand(_spec, _verb, []), do: {:error, %{refusal: :bcr_e016, detail: :missing_operand}}
   defp operand(spec, verb, [raw_operand]), do: operand_value(spec, verb, raw_operand)
@@ -319,6 +409,32 @@ defmodule AshA2A.Vtas.Grammar do
   defp operand_value(%{operand: {:enum, _values}}, _verb, _other) do
     {:error, %{refusal: :bcr_e016, detail: :operand_not_in_enum}}
   end
+
+  # -- SET_BILLING_RATE_CENTS (0x09) role token -----------------------------------------
+  #
+  # Same enum law as every `{:enum, _}` verb: pinned atoms only, binary forms
+  # matched case-insensitively against Atom.to_string/1, everything else a
+  # typed :operand_not_in_enum refusal (floats already refused BCR-E012
+  # upstream, so a float role never reaches this clause).
+
+  defp billing_role(token, roles) when is_atom(token) do
+    if token in roles do
+      {:ok, token}
+    else
+      {:error, :operand_not_in_enum}
+    end
+  end
+
+  defp billing_role(token, roles) when is_binary(token) do
+    down = String.downcase(token)
+
+    case Enum.find(roles, fn role -> Atom.to_string(role) == down end) do
+      nil -> {:error, :operand_not_in_enum}
+      role -> {:ok, role}
+    end
+  end
+
+  defp billing_role(_other, _roles), do: {:error, :operand_not_in_enum}
 
   # -- verb token resolution --------------------------------------------------------------
 
@@ -377,16 +493,25 @@ defmodule AshA2A.Vtas.Grammar do
   @spec acoustic_rom_check(term(), term()) ::
           {:ok, :acoustic_rom_verified} | rom_refusal()
   def acoustic_rom_check(pinned, presented) do
-    with {:ok, pinned_raw} <- pinned_digest(pinned),
-         {:ok, presented_raw} <- DigestCanon.decode(presented) do
-      if pinned_raw == presented_raw do
-        {:ok, :acoustic_rom_verified}
-      else
-        {:error, %{refusal: :bcr_e017, detail: :rom_digest_mismatch}}
-      end
-    else
-      {:error, %{refusal: :bcr_e017}} = refusal -> refusal
-      _other -> {:error, %{refusal: :bcr_e017, detail: :rom_digest_malformed}}
+    case pinned_digest(pinned) do
+      {:ok, pinned_raw} ->
+        case DigestCanon.decode(presented) do
+          {:ok, presented_raw} ->
+            if pinned_raw == presented_raw do
+              {:ok, :acoustic_rom_verified}
+            else
+              {:error, %{refusal: :bcr_e017, detail: :rom_digest_mismatch}}
+            end
+
+          {:error, reason} ->
+            {:error, %{refusal: :bcr_e017, detail: :rom_digest_malformed, cause: reason}}
+        end
+
+      {:error, %{refusal: :bcr_e017}} = refusal ->
+        refusal
+
+      {:error, reason} ->
+        {:error, %{refusal: :bcr_e017, detail: :rom_pin_not_canonical, cause: reason}}
     end
   end
 

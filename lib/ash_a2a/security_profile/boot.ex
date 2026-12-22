@@ -249,8 +249,9 @@ defmodule AshA2A.SecurityProfile.Boot do
   MUST be `[]` for the boot to proceed; otherwise the boot raises the typed
   `AshA2A.Authority.SecurityPreflight.Error`. The only lawful relaxation is
   the compiled `:dev_bypass` build flag (prod-impossible; see the moduledoc's
-  "Mandatory strict-boot keys" section), and even that can be hard-disabled
-  at boot with `config :ash_a2a, :security_profile_dev_bypass_enabled, false`.
+  "Mandatory strict-boot keys" section), AND explicit opt-in at boot with
+  `config :ash_a2a, :security_profile_dev_bypass_enabled, true` (defaults to
+  `false`).
   """
   @spec run!() :: :ok
   def run! do
@@ -266,12 +267,15 @@ defmodule AshA2A.SecurityProfile.Boot do
 
   # The test-only escape hatch: the build explicitly opted into `:dev_bypass`
   # in build config before boot (a prod build cannot carry that profile), and
-  # the runtime has not hard-disabled it with
-  # `config :ash_a2a, :security_profile_dev_bypass_enabled, false` (read at
-  # boot time, so an application env set before boot governs the gate).
+  # the runtime explicitly opted in with
+  # `config :ash_a2a, :security_profile_dev_bypass_enabled, true` (read at
+  # boot time; defaults to false so `:dev_bypass` fails closed unless opted in).
+  defp dev_bypass_enabled? do
+    Application.get_env(:ash_a2a, :security_profile_dev_bypass_enabled, false) == true
+  end
+
   defp dev_bypass_hatch_lawful? do
-    SecurityProfile.current() == :dev_bypass and
-      Application.get_env(:ash_a2a, :security_profile_dev_bypass_enabled, true) != false
+    SecurityProfile.current() == :dev_bypass and dev_bypass_enabled?()
   end
 
   @doc """
@@ -309,12 +313,16 @@ defmodule AshA2A.SecurityProfile.Boot do
     end
   end
 
-  def enforce!(:dev_bypass, _snapshot) do
-    # Compiled only when Mix.env() != :prod; reached only when the compiled
-    # profile is :dev_bypass, so the function exists.
-    apply(SecurityProfile, :announce_dev_bypass, [])
-    SecurityPreflight.check!()
-    boot_check!(false)
+  def enforce!(:dev_bypass, snapshot) do
+    if not dev_bypass_enabled?() do
+      enforce!(:strict, snapshot)
+    else
+      # Compiled only when Mix.env() != :prod; reached only when the compiled
+      # profile is :dev_bypass, so the function exists.
+      apply(SecurityProfile, :announce_dev_bypass, [])
+      SecurityPreflight.check!()
+      boot_check!(false)
+    end
   end
 
   defp boot_check!(strict?) do

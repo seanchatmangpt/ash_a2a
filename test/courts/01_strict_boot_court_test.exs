@@ -282,11 +282,14 @@ defmodule AshA2A.Courts.StrictBootCourt do
         assert code in got, "expected #{inspect(code)} in #{inspect(got)}"
       end
 
-      # Twin: with the env key deleted (hatch lawful under the compiled
-      # :dev_bypass build flag), the same `run!/0` entry passes and the loud
-      # banner still announces the relaxation. Proves the app env is actually
-      # read at boot time, not decorative.
+      # Twin: with the env key deleted, the fail-closed default enforces :strict
+      # even under the compiled :dev_bypass build flag; only explicit `true`
+      # activates the hatch with the loud banner.
       env!(:delete, :security_profile_dev_bypass_enabled)
+
+      assert_raise(AshA2A.Authority.SecurityPreflight.Error, fn -> Boot.run!() end)
+
+      Application.put_env(:ash_a2a, :security_profile_dev_bypass_enabled, true)
 
       banner =
         capture_io(:stderr, fn ->

@@ -72,3 +72,7 @@ config :ash_a2a, :chicago_topology_root, File.cwd!()
 
 # Reply-token MAC key for AshA2A.Email.Brief (test only; production sets its own, >= 32 bytes).
 config :ash_a2a, :email_token_key, "test-only-email-token-key-0123456789abcdef"
+
+# Boot security profile defaults to fail-closed (:strict) in production;
+# MIX_ENV=test opts in explicitly to :dev_bypass so fixture apps can boot.
+config :ash_a2a, :security_profile_dev_bypass_enabled, true
