@@ -68,7 +68,7 @@ defmodule AshA2A.V27Membrane do
     step = Map.get(req, :powl2_step)
     frontier = Map.get(req, :enabled_frontier, [])
     idem_key = Map.get(req, :idempotency_key)
-    payload_hash = hash_ni_sha512(:erlang.term_to_binary(Map.get(req, :payload, %{})))
+    payload_hash = hash_ni_sha512(:erlang.term_to_binary(Map.get(req, :payload, %{}), [:deterministic]))
     gleif_elf = Map.get(req, :gleif_elf, "8888")
     vault_leak? = Map.get(req, :contains_g_vault_triples, false)
 
@@ -121,5 +121,79 @@ defmodule AshA2A.V27Membrane do
 
   defp hash_ni_sha512(bytes) do
     "ni:///sha-512;" <> Base.url_encode64(:crypto.hash(:sha512, bytes), padding: false)
+  end
+
+  @sensitive_elicitation_kinds [
+    :credential,
+    :secret,
+    :signing_key,
+    :banking_token,
+    :hsm_ceremony,
+    :legal_deed,
+    :tax_id
+  ]
+
+  @allowed_fiduciary_schemes ["did:", "urn:oid:", "urn:uuid:", "ni:///sha-512;"]
+
+  @doc """
+  Enforce MCP `2026-07-28` elicitation mode separation (`CHG-RFC-A2A-HAM-0001` §6, §9, RW-12).
+
+  - `:form` is allowed only for non-sensitive structured inputs (`sensitive?: false`).
+  - `:url` is required for sensitive credentials/legal/HSM acts and MUST NOT enable `auto_prefetch?: true`.
+  """
+  @spec check_elicitation(map()) :: {:ok, :form | :url} | {:error, :OUT_OF_BAND_CREDENTIAL_LEAK}
+  def check_elicitation(req) when is_map(req) do
+    mode = Map.get(req, :mode)
+    sensitive? = Map.get(req, :sensitive?, false)
+    kind = Map.get(req, :kind)
+    auto_prefetch? = Map.get(req, :auto_prefetch?, false)
+    url = Map.get(req, :url)
+
+    is_sensitive? = sensitive? == true or kind in @sensitive_elicitation_kinds
+
+    cond do
+      mode == :form and is_sensitive? ->
+        {:error, :OUT_OF_BAND_CREDENTIAL_LEAK}
+
+      mode == :form ->
+        {:ok, :form}
+
+      mode == :url and auto_prefetch? == true ->
+        {:error, :OUT_OF_BAND_CREDENTIAL_LEAK}
+
+      mode == :url and is_binary(url) and String.starts_with?(url, "https://") ->
+        {:ok, :url}
+
+      true ->
+        {:error, :OUT_OF_BAND_CREDENTIAL_LEAK}
+    end
+  end
+
+  @doc """
+  Enforce bonded fiduciary enrollment (`CHG-RFC-A2A-HAM-0001` §6, §9, RW-11).
+
+  An irreducible fiduciary task (`irreducible?: true`) MUST target a pre-enrolled,
+  bonded actor URI pinned in `g_charter_roster` using an allowed URI scheme
+  (`did:`, `urn:oid:`, `urn:uuid:`, or `ni:///sha-512;`).
+  """
+  @spec check_fiduciary_actuator(map(), MapSet.t(String.t()) | [String.t()]) ::
+          {:ok, String.t()} | {:error, :UNVERIFIED_CROWD_ACTUATOR}
+  def check_fiduciary_actuator(req, g_charter_roster) when is_map(req) do
+    actor_uri = Map.get(req, :actor_uri)
+    irreducible? = Map.get(req, :irreducible?, true)
+    bonded? = Map.get(req, :bonded?, false)
+    enrolled? = is_binary(actor_uri) and Enum.member?(g_charter_roster, actor_uri)
+    allowed_scheme? = is_binary(actor_uri) and Enum.any?(@allowed_fiduciary_schemes, &String.starts_with?(actor_uri, &1))
+
+    cond do
+      not allowed_scheme? ->
+        {:error, :UNVERIFIED_CROWD_ACTUATOR}
+
+      irreducible? and (not enrolled? or bonded? != true) ->
+        {:error, :UNVERIFIED_CROWD_ACTUATOR}
+
+      true ->
+        {:ok, actor_uri}
+    end
   end
 end
