@@ -232,6 +232,7 @@ defmodule AshA2A.Cluster.Handover do
     end
   end
 
+  @stale_epoch_refusal :"0xE201"
   @claim_key "a2a.cluster.claim"
   @default_claim_ttl_ms 60_000
   # Defined before first use: a module attribute read ahead of its definition is nil.
@@ -291,7 +292,9 @@ defmodule AshA2A.Cluster.Handover do
   land LATE and overwrite a newer claim. Callers must treat the claim ref as a
   fence: every later write (effect marker, completion, release) re-checks it
   under the lock, and callers must not assume exclusive ownership from a claim
-  that followed a store timeout.
+  that followed a store timeout. For pure monotonic-epoch CAS admission checks,
+  use `put_if_match/3` or `cas_epoch_put/4` (refuses stale/replayed epochs with
+  `{:error, :"0xE201"}`).
 
   Both raise `ArgumentError` when invalid, before the task is claimed.
   """
@@ -496,7 +499,8 @@ defmodule AshA2A.Cluster.Handover do
     outcome =
       locked_until(claimed.id, deadline_ms, fn ->
         with {:ok, current} <- store_get(store_mod, store_ref, claimed.id),
-             true <- claim_ref(current) == claim_ref(claimed) do
+             true <- claim_ref(current) == claim_ref(claimed),
+             false <- Task.terminal?(current) do
           marked =
             current.metadata
             |> Map.get(@claim_key, %{})
@@ -509,6 +513,7 @@ defmodule AshA2A.Cluster.Handover do
           )
         else
           false -> {:error, {:handover, :claim_lost}}
+          true -> {:error, :terminal_immutable}
           {:error, _} = error -> error
         end
       end)
@@ -670,6 +675,11 @@ defmodule AshA2A.Cluster.Handover do
     :ok
   end
 
+  defp next_renew_step(ctx, _counters, {:error, :terminal_immutable}) do
+    Logger.error("ash_a2a handover task #{inspect(ctx.task_id)} is terminal; renewer ending")
+    :ok
+  end
+
   defp next_renew_step(ctx, {failures, misses}, {:error, :lock_unavailable}) do
     consecutive = misses + 1
 
@@ -732,7 +742,8 @@ defmodule AshA2A.Cluster.Handover do
   defp renew_fun(store_mod, store_ref, task_id, ref, ttl) do
     fn ->
       with {:ok, current} <- store_get(store_mod, store_ref, task_id),
-           true <- claim_ref(current) == ref do
+           true <- claim_ref(current) == ref,
+           false <- Task.terminal?(current) do
         updated_claim =
           current.metadata
           |> Map.get(@claim_key, %{})
@@ -742,6 +753,7 @@ defmodule AshA2A.Cluster.Handover do
         store_put(store_mod, store_ref, updated)
       else
         false -> {:error, :claim_lost}
+        true -> {:error, :terminal_immutable}
         {:error, :not_found} -> {:error, :claim_lost}
         {:error, _} = error -> error
       end
@@ -771,7 +783,8 @@ defmodule AshA2A.Cluster.Handover do
     result =
       locked_until(task_id, deadline_ms, fn ->
         with {:ok, current} <- store_get(store_mod, store_ref, task_id),
-             true <- claim_ref(current) == ref do
+             true <- claim_ref(current) == ref,
+             false <- Task.terminal?(current) do
           store_put(
             store_mod,
             store_ref,
@@ -779,6 +792,7 @@ defmodule AshA2A.Cluster.Handover do
           )
         else
           false -> :ok
+          true -> :ok
           {:error, :not_found} -> :ok
           {:error, _} = error -> error
         end
@@ -817,6 +831,7 @@ defmodule AshA2A.Cluster.Handover do
   defp fence(%Task{} = current, %Task{} = claimed) do
     cond do
       claim_ref(current) != claim_ref(claimed) -> {:error, {:handover, :claim_lost}}
+      Task.terminal?(current) -> {:error, :terminal_immutable}
       generation_regressed?(current, claimed) -> {:error, {:handover, :generation_regressed}}
       true -> :ok
     end
@@ -825,6 +840,10 @@ defmodule AshA2A.Cluster.Handover do
   defp generation_regressed?(%Task{generation: now}, %Task{generation: claimed})
        when is_integer(now) and is_integer(claimed),
        do: now < claimed
+
+  defp generation_regressed?(%Task{generation: now}, %Task{generation: claimed})
+       when is_integer(claimed) and not is_integer(now),
+       do: true
 
   defp generation_regressed?(_current, _claimed), do: false
 
@@ -896,6 +915,52 @@ defmodule AshA2A.Cluster.Handover do
       other -> {:error, {:store_put_failed, other}}
     end
   end
+
+  @doc """
+  Pure, fail-closed monotonic epoch compare-and-swap (CAS) check.
+
+  Admits `{expected_epoch, new_epoch, task_store_entry}` against `current_epoch`
+  only when all epochs are integers, `current_epoch == expected_epoch`, and
+  `new_epoch > expected_epoch`. Returns `{:ok, {new_epoch, task_store_entry}}`
+  on admission or `{:error, :"0xE201"}` on stale, replayed, non-monotonic, or
+  non-integer epochs without mutating state.
+  """
+  @spec cas_epoch_put(integer(), integer(), integer(), term()) ::
+          {:ok, {integer(), term()}} | {:error, :"0xE201"}
+  def cas_epoch_put(current_epoch, expected_epoch, new_epoch, task_store_entry)
+      when is_integer(current_epoch) and is_integer(expected_epoch) and is_integer(new_epoch) and
+             current_epoch == expected_epoch and new_epoch > expected_epoch do
+    {:ok, {new_epoch, task_store_entry}}
+  end
+
+  def cas_epoch_put(_current_epoch, _expected_epoch, _new_epoch, _task_store_entry) do
+    {:error, @stale_epoch_refusal}
+  end
+
+  @doc """
+  Pure, fail-closed monotonic epoch compare-and-swap (CAS) write guard for a
+  state map `%{task_id => {current_epoch, current_entry}}`.
+
+  Accepts the current `state`, `task_id`, and transition tuple
+  `{expected_epoch, new_epoch, task_store_entry}`. Delegates epoch admission to
+  `cas_epoch_put/4`: returns `{:ok, updated_state}` only when `task_id` exists,
+  `current_epoch == expected_epoch`, and `new_epoch > expected_epoch`; otherwise
+  returns `{:error, :"0xE201"}` without mutating `state`.
+  """
+  @spec put_if_match(map(), term(), {integer(), integer(), term()}) ::
+          {:ok, map()} | {:error, :"0xE201"}
+  def put_if_match(state, task_id, {expected_epoch, new_epoch, task_store_entry})
+      when is_map(state) do
+    with {:ok, {current_epoch, _current_entry}} <- Map.fetch(state, task_id),
+         {:ok, next_entry} <-
+           cas_epoch_put(current_epoch, expected_epoch, new_epoch, task_store_entry) do
+      {:ok, Map.put(state, task_id, next_entry)}
+    else
+      _ -> {:error, @stale_epoch_refusal}
+    end
+  end
+
+  def put_if_match(_state, _task_id, _transition), do: {:error, @stale_epoch_refusal}
 
   @doc "`{:ok, result}` when `task` was rehydrated to completion, else `:error`."
   @spec result(Task.t()) :: {:ok, term()} | :error
