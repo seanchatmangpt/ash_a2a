@@ -20,10 +20,10 @@ defmodule AshA2A.Semantic.Vocabulary do
     "saref" => "https://saref.etsi.org/core/",
     "qudt" => "http://qudt.org/schema/qudt/",
     "a2a" => "https://a2a-protocol.org/ontology#",
-    "sa2a-fnd" => "https://spec.seanchatmangpt.dev/sa2a/ontology/FND/",
-    "sa2a-cap" => "https://spec.seanchatmangpt.dev/sa2a/ontology/CAP/",
-    "sa2a-bp" => "https://spec.seanchatmangpt.dev/sa2a/ontology/BP/",
-    "sa2a-evi" => "https://spec.seanchatmangpt.dev/sa2a/ontology/EVI/"
+    "sa2a-fnd" => "urn:oid:1.3.6.1.4.1.0.20.99:ontology/FND/",
+    "sa2a-cap" => "urn:oid:1.3.6.1.4.1.0.20.99:ontology/CAP/",
+    "sa2a-bp" => "urn:oid:1.3.6.1.4.1.0.20.99:ontology/BP/",
+    "sa2a-evi" => "urn:oid:1.3.6.1.4.1.0.20.99:ontology/EVI/"
   }
 
   # Single canonical `sa:` falsifier/admission namespace. Deliberately NOT in `@prefixes`

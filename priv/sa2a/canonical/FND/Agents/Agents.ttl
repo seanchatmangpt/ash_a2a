@@ -4,14 +4,14 @@
 @prefix rdfs:         <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix skos:         <http://www.w3.org/2004/02/skos/core#> .
 @prefix xsd:          <http://www.w3.org/2001/XMLSchema#> .
-@prefix sa2a-fnd-agt: <https://spec.seanchatmangpt.dev/sa2a/ontology/FND/Agents/Agents/> .
+@prefix sa2a-fnd-agt: <urn:oid:1.3.6.1.4.1.0.20.99:ontology/FND/Agents/Agents/> .
 
-<https://spec.seanchatmangpt.dev/sa2a/ontology/FND/Agents/Agents/>
+<urn:oid:1.3.6.1.4.1.0.20.99:ontology/FND/Agents/Agents/>
     a owl:Ontology ;
     rdfs:label "Agents and Autonomous Actors Ontology" ;
     dct:abstract "Foundational ontology modeling autonomous software systems, agent archetypes, and verifier roles, aligned with OMG Commons and FIBO Foundations." ;
     dct:license "MIT" ;
-    owl:versionIRI <https://spec.seanchatmangpt.dev/sa2a/ontology/20261004/FND/Agents/Agents/> .
+    owl:versionIRI <urn:oid:1.3.6.1.4.1.0.20.99:ontology/20261004/FND/Agents/Agents/> .
 
 sa2a-fnd-agt:AutonomousAgent
     a owl:Class ;

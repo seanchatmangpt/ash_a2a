@@ -87,7 +87,7 @@ defmodule AshA2A.Courts.SA2AOntologyCourtTest do
   # -- public-namespace scanner (hygiene) -------------------------------------
 
   @public_hosts ~w(www.w3.org purl.org a2a-protocol.org)
-  @known_private_hosts ["seanchatman.github.io", "spec.seanchatmangpt.dev"]
+  @known_private_hosts ["seanchatman.github.io"]
   @decl ~r{^\s*(?:@prefix|@base|PREFIX|BASE)\b[^<\n]*<https?://([^/>#:]+)}im
 
   defp declared_hosts(text) do

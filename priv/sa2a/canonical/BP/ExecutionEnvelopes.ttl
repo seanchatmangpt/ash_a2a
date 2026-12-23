@@ -4,14 +4,14 @@
 @prefix rdfs:    <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix skos:    <http://www.w3.org/2004/02/skos/core#> .
 @prefix xsd:     <http://www.w3.org/2001/XMLSchema#> .
-@prefix sa2a-bp: <https://spec.seanchatmangpt.dev/sa2a/ontology/BP/ExecutionEnvelopes/> .
+@prefix sa2a-bp: <urn:oid:1.3.6.1.4.1.0.20.99:ontology/BP/ExecutionEnvelopes/> .
 
-<https://spec.seanchatmangpt.dev/sa2a/ontology/BP/ExecutionEnvelopes/>
+<urn:oid:1.3.6.1.4.1.0.20.99:ontology/BP/ExecutionEnvelopes/>
     a owl:Ontology ;
     rdfs:label "Business Process and Execution Envelopes Ontology" ;
     dct:abstract "Formalizes command envelopes, idempotency tokens, and execution boundaries for agent actuations." ;
     dct:license "MIT" ;
-    owl:versionIRI <https://spec.seanchatmangpt.dev/sa2a/ontology/20261004/BP/ExecutionEnvelopes/> .
+    owl:versionIRI <urn:oid:1.3.6.1.4.1.0.20.99:ontology/20261004/BP/ExecutionEnvelopes/> .
 
 sa2a-bp:CommandEnvelope
     a owl:Class ;

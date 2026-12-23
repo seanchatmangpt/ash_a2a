@@ -83,13 +83,13 @@ defmodule AshA2A.V27MembraneTest do
     end
 
     test "refuses sensitive form elicitation and auto-prefetched url elicitation" do
-      assert {:error, :OUT_OF_BAND_CREDENTIAL_LEAK} =
+      assert {:error, {:"0xE84B", :OUT_OF_BAND_CREDENTIAL_LEAK}} =
                V27Membrane.check_elicitation(%{mode: :form, kind: :banking_token})
 
-      assert {:error, :OUT_OF_BAND_CREDENTIAL_LEAK} =
+      assert {:error, {:"0xE84B", :OUT_OF_BAND_CREDENTIAL_LEAK}} =
                V27Membrane.check_elicitation(%{mode: :form, sensitive?: true})
 
-      assert {:error, :OUT_OF_BAND_CREDENTIAL_LEAK} =
+      assert {:error, {:"0xE84B", :OUT_OF_BAND_CREDENTIAL_LEAK}} =
                V27Membrane.check_elicitation(%{
                  mode: :url,
                  kind: :signing_key,
@@ -113,19 +113,19 @@ defmodule AshA2A.V27MembraneTest do
     test "refuses unenrolled crowd worker, unbonded actor, or disallowed HTTP URI scheme" do
       roster = MapSet.new(["did:key:z6MkBondedTrustee"])
 
-      assert {:error, :UNVERIFIED_CROWD_ACTUATOR} =
+      assert {:error, {:"0xE84A", :UNVERIFIED_CROWD_ACTUATOR}} =
                V27Membrane.check_fiduciary_actuator(
                  %{actor_uri: "did:key:z6MkPublicCrowd", irreducible?: true, bonded?: true},
                  roster
                )
 
-      assert {:error, :UNVERIFIED_CROWD_ACTUATOR} =
+      assert {:error, {:"0xE84A", :UNVERIFIED_CROWD_ACTUATOR}} =
                V27Membrane.check_fiduciary_actuator(
                  %{actor_uri: "did:key:z6MkBondedTrustee", irreducible?: true, bonded?: false},
                  roster
                )
 
-      assert {:error, :UNVERIFIED_CROWD_ACTUATOR} =
+      assert {:error, {:"0xE84A", :UNVERIFIED_CROWD_ACTUATOR}} =
                V27Membrane.check_fiduciary_actuator(
                  %{actor_uri: "https://crowd.example.com/worker/1", irreducible?: true, bonded?: true},
                  roster

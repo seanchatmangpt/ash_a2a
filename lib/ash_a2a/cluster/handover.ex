@@ -67,22 +67,38 @@ defmodule AshA2A.Cluster.Handover do
     target = pubsub()
 
     # A missing/stopped PubSub must never fail the checkpoint path.
-    try do
-      case target do
-        {pubsub_name, topic} when is_atom(pubsub_name) and pubsub_name != nil ->
-          Phoenix.PubSub.broadcast(pubsub_name, topic, {:ash_a2a_cluster_handover, event})
-
-        _ ->
-          :ok
-      end
-    rescue
-      _ -> :ok
-    catch
-      _kind, _value -> :ok
+    case broadcast_handover(target, event) do
+      :ok -> :ok
+      {:error, _reason} -> :ok
     end
-
-    :ok
   end
+
+  defp broadcast_handover({pubsub_name, topic}, event)
+       when is_atom(pubsub_name) and pubsub_name != nil do
+    try do
+      Phoenix.PubSub.broadcast(pubsub_name, topic, {:ash_a2a_cluster_handover, event})
+    rescue
+      error ->
+        reason = Exception.message(error)
+
+        Logger.warning(
+          "ash_a2a handover broadcast to #{inspect(pubsub_name)}/#{inspect(topic)} failed: #{reason}"
+        )
+
+        {:error, {:broadcast_failed, reason}}
+    catch
+      kind, value ->
+        reason = {kind, value}
+
+        Logger.warning(
+          "ash_a2a handover broadcast to #{inspect(pubsub_name)}/#{inspect(topic)} #{kind}: #{inspect(value)}"
+        )
+
+        {:error, {:broadcast_failed, reason}}
+    end
+  end
+
+  defp broadcast_handover(_target, _event), do: :ok
 
   @doc """
   Every durably checkpointed (suspended, adoptable) task in `store`.
@@ -951,12 +967,18 @@ defmodule AshA2A.Cluster.Handover do
           {:ok, map()} | {:error, :"0xE201"}
   def put_if_match(state, task_id, {expected_epoch, new_epoch, task_store_entry})
       when is_map(state) do
-    with {:ok, {current_epoch, _current_entry}} <- Map.fetch(state, task_id),
-         {:ok, next_entry} <-
-           cas_epoch_put(current_epoch, expected_epoch, new_epoch, task_store_entry) do
-      {:ok, Map.put(state, task_id, next_entry)}
-    else
-      _ -> {:error, @stale_epoch_refusal}
+    case Map.fetch(state, task_id) do
+      {:ok, {current_epoch, _current_entry}} ->
+        case cas_epoch_put(current_epoch, expected_epoch, new_epoch, task_store_entry) do
+          {:ok, next_entry} -> {:ok, Map.put(state, task_id, next_entry)}
+          {:error, @stale_epoch_refusal} -> {:error, @stale_epoch_refusal}
+        end
+
+      {:ok, _malformed_entry} ->
+        {:error, @stale_epoch_refusal}
+
+      :error ->
+        {:error, @stale_epoch_refusal}
     end
   end
 

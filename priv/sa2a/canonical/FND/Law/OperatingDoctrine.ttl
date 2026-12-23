@@ -3,14 +3,14 @@
 @prefix rdf:          <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix rdfs:         <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix skos:         <http://www.w3.org/2004/02/skos/core#> .
-@prefix sa2a-fnd-law: <https://spec.seanchatmangpt.dev/sa2a/ontology/FND/Law/OperatingDoctrine/> .
+@prefix sa2a-fnd-law: <urn:oid:1.3.6.1.4.1.0.20.99:ontology/FND/Law/OperatingDoctrine/> .
 
-<https://spec.seanchatmangpt.dev/sa2a/ontology/FND/Law/OperatingDoctrine/>
+<urn:oid:1.3.6.1.4.1.0.20.99:ontology/FND/Law/OperatingDoctrine/>
     a owl:Ontology ;
     rdfs:label "Operating Doctrine & Fundamental Explanation Laws" ;
     dct:abstract "Formalizes the operational axioms of the Sean Chatman Operating Doctrine, establishing structural barriers against unearned execution authority." ;
     dct:license "MIT" ;
-    owl:versionIRI <https://spec.seanchatmangpt.dev/sa2a/ontology/20261004/FND/Law/OperatingDoctrine/> .
+    owl:versionIRI <urn:oid:1.3.6.1.4.1.0.20.99:ontology/20261004/FND/Law/OperatingDoctrine/> .
 
 sa2a-fnd-law:DoctrineLaw
     a owl:Class ;

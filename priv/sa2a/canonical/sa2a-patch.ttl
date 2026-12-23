@@ -3,12 +3,12 @@
 @prefix owl:          <http://www.w3.org/2002/07/owl#> .
 @prefix xsd:          <http://www.w3.org/2001/XMLSchema#> .
 @prefix sh:           <http://www.w3.org/ns/shacl#> .
-@prefix sa2a-fnd-agr: <https://spec.seanchatmangpt.dev/sa2a/ontology/FND/Agreements/Leases/> .
-@prefix sa2a-fnd-law: <https://spec.seanchatmangpt.dev/sa2a/ontology/FND/Law/OperatingDoctrine/> .
-@prefix sa2a-cap:     <https://spec.seanchatmangpt.dev/sa2a/ontology/CAP/CoreCapabilities/> .
-@prefix sa2a-bp:      <https://spec.seanchatmangpt.dev/sa2a/ontology/BP/ExecutionEnvelopes/> .
-@prefix sa2a-evi:     <https://spec.seanchatmangpt.dev/sa2a/ontology/EVI/Receipts/> .
-@prefix ex-shacl:     <https://spec.seanchatmangpt.dev/sa2a/shapes/core#> .
+@prefix sa2a-fnd-agr: <urn:oid:1.3.6.1.4.1.0.20.99:ontology/FND/Agreements/Leases/> .
+@prefix sa2a-fnd-law: <urn:oid:1.3.6.1.4.1.0.20.99:ontology/FND/Law/OperatingDoctrine/> .
+@prefix sa2a-cap:     <urn:oid:1.3.6.1.4.1.0.20.99:ontology/CAP/CoreCapabilities/> .
+@prefix sa2a-bp:      <urn:oid:1.3.6.1.4.1.0.20.99:ontology/BP/ExecutionEnvelopes/> .
+@prefix sa2a-evi:     <urn:oid:1.3.6.1.4.1.0.20.99:ontology/EVI/Receipts/> .
+@prefix ex-shacl:     <urn:oid:1.3.6.1.4.1.0.20.99:shapes/core#> .
 
 #################################################################
 # 1. DOCTRINE LAW DISJOINTNESS AXIOMS (OWL-DL INVARIANTS)

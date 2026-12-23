@@ -3,14 +3,14 @@
 @prefix rdf:      <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix rdfs:     <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix skos:     <http://www.w3.org/2004/02/skos/core#> .
-@prefix sa2a-cap: <https://spec.seanchatmangpt.dev/sa2a/ontology/CAP/CoreCapabilities/> .
+@prefix sa2a-cap: <urn:oid:1.3.6.1.4.1.0.20.99:ontology/CAP/CoreCapabilities/> .
 
-<https://spec.seanchatmangpt.dev/sa2a/ontology/CAP/CoreCapabilities/>
+<urn:oid:1.3.6.1.4.1.0.20.99:ontology/CAP/CoreCapabilities/>
     a owl:Ontology ;
     rdfs:label "Core Capabilities and Affordances Ontology" ;
     dct:abstract "Standard ontology of discrete agent capabilities and operational stages." ;
     dct:license "MIT" ;
-    owl:versionIRI <https://spec.seanchatmangpt.dev/sa2a/ontology/20261004/CAP/CoreCapabilities/> .
+    owl:versionIRI <urn:oid:1.3.6.1.4.1.0.20.99:ontology/20261004/CAP/CoreCapabilities/> .
 
 sa2a-cap:Capability
     a owl:Class ;

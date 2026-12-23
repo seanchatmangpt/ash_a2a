@@ -141,7 +141,8 @@ defmodule AshA2A.V27Membrane do
   - `:form` is allowed only for non-sensitive structured inputs (`sensitive?: false`).
   - `:url` is required for sensitive credentials/legal/HSM acts and MUST NOT enable `auto_prefetch?: true`.
   """
-  @spec check_elicitation(map()) :: {:ok, :form | :url} | {:error, :OUT_OF_BAND_CREDENTIAL_LEAK}
+  @spec check_elicitation(map()) ::
+          {:ok, :form | :url} | {:error, {:"0xE84B", :OUT_OF_BAND_CREDENTIAL_LEAK}}
   def check_elicitation(req) when is_map(req) do
     mode = Map.get(req, :mode)
     sensitive? = Map.get(req, :sensitive?, false)
@@ -153,19 +154,19 @@ defmodule AshA2A.V27Membrane do
 
     cond do
       mode == :form and is_sensitive? ->
-        {:error, :OUT_OF_BAND_CREDENTIAL_LEAK}
+        {:error, {:"0xE84B", :OUT_OF_BAND_CREDENTIAL_LEAK}}
 
       mode == :form ->
         {:ok, :form}
 
       mode == :url and auto_prefetch? == true ->
-        {:error, :OUT_OF_BAND_CREDENTIAL_LEAK}
+        {:error, {:"0xE84B", :OUT_OF_BAND_CREDENTIAL_LEAK}}
 
       mode == :url and is_binary(url) and String.starts_with?(url, "https://") ->
         {:ok, :url}
 
       true ->
-        {:error, :OUT_OF_BAND_CREDENTIAL_LEAK}
+        {:error, {:"0xE84B", :OUT_OF_BAND_CREDENTIAL_LEAK}}
     end
   end
 
@@ -177,7 +178,7 @@ defmodule AshA2A.V27Membrane do
   (`did:`, `urn:oid:`, `urn:uuid:`, or `ni:///sha-512;`).
   """
   @spec check_fiduciary_actuator(map(), MapSet.t(String.t()) | [String.t()]) ::
-          {:ok, String.t()} | {:error, :UNVERIFIED_CROWD_ACTUATOR}
+          {:ok, String.t()} | {:error, {:"0xE84A", :UNVERIFIED_CROWD_ACTUATOR}}
   def check_fiduciary_actuator(req, g_charter_roster) when is_map(req) do
     actor_uri = Map.get(req, :actor_uri)
     irreducible? = Map.get(req, :irreducible?, true)
@@ -187,10 +188,10 @@ defmodule AshA2A.V27Membrane do
 
     cond do
       not allowed_scheme? ->
-        {:error, :UNVERIFIED_CROWD_ACTUATOR}
+        {:error, {:"0xE84A", :UNVERIFIED_CROWD_ACTUATOR}}
 
       irreducible? and (not enrolled? or bonded? != true) ->
-        {:error, :UNVERIFIED_CROWD_ACTUATOR}
+        {:error, {:"0xE84A", :UNVERIFIED_CROWD_ACTUATOR}}
 
       true ->
         {:ok, actor_uri}
