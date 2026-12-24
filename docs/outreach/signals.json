@@ -1,0 +1,96 @@
+{
+  "repo": "ash_a2a",
+  "path": "/Users/sac/ash_a2a",
+  "head": "161154992527c8ac7831e78fe1fb198751c077fc",
+  "standing": "PARTIAL_ALIVE",
+  "stack": [
+    "Elixir ~> 1.20",
+    "Ash Framework >= 3.38.0",
+    "Spark.Dsl.Extension / Spark.Dsl.Verifier",
+    "A2A v1.0.x (JSON-RPC, HTTP+JSON, gRPC) + opt-in 1.1 draft extension",
+    "MCP 2026-07-28 bijective task projection (SEP-2663)",
+    "OTP / Plug / Bandit (optional)",
+    "ETS / EKV / Ash TaskStore backends"
+  ],
+  "signals": [
+    {
+      "id": "SIG-001",
+      "kind": "guard_refusal_band",
+      "title": "Genesis MCP/A2A Ingress Refusals (0xE840 / 0xE843 / 0xE844 / 0xE847)",
+      "evidence_path": "lib/genesis/ingress.ex",
+      "buyer_segment": "CISO",
+      "buyer_context": "AI platform security leads and Elixir/Ash teams exposing MCP tools or delegating across A2A agents",
+      "trigger": "A tool publisher mutates a descriptor after discovery, an agent delegation graph introduces a cycle or deep chain, or a caller presents an altered affordance on a live or terminal task.",
+      "claim_defensible": "Pure Elixir ingress modules enforce declared-vs-executed SHA-512 pin equality (0xE840, with strict RFC 6920 ni:///sha-512; form in McpPin.validate_ni/1), delegation DAG acyclicity (0xE843), delegation depth ceiling defaulting to 8 edges (0xE844), and affordance/post-terminal immutability (0xE847), returning exact typed {:error, :\"0xE8xx\"} tuples tested in test/genesis_conformance_test.exs.",
+      "cta": "Walk through lib/genesis/ingress.ex and test/genesis_conformance_test.exs to map your tool-pinning and delegation limits onto typed refusals."
+    },
+    {
+      "id": "SIG-002",
+      "kind": "compile_time_verifier",
+      "title": "Compile-Time POWL 2.0 Action Binding & Clean-Room Membrane (0xE898 / 0xE864)",
+      "evidence_path": "lib/ash_a2a/verifiers/verify_powl2_action_binding.ex",
+      "buyer_segment": "Compliance",
+      "buyer_context": "Regulated engineering orgs building multi-step agentic workflows on Ash who want misconfigured mutating skills caught at build time",
+      "trigger": "An engineer adds an exposed mutating A2A skill without a bound workflow step, enables legacy_compat, or selects deprecated wire profiles (a2a_v0_3_0, mcp_2025_11_25) or unbounded ash_ai_prompt_loop?.",
+      "claim_defensible": "When a resource sets enforce_powl2_binding?: true under saga_membrane, Spark.Dsl.Verifier returns a compile-time DslError citing 0xE864 for :legacy_compat? or 0xE898 for legacy wire profiles, ash_ai_prompt_loop?, or exposed non-:observe skills missing powl2_step; runtime admission in lib/ash_a2a/v27_membrane.ex enforces the bijective 8-state A2A v1.0 <-> 5-state MCP 2026-07-28 projection and rejects conflicting ni:///sha-512; idempotency keys (0xE896).",
+      "cta": "Review VerifyPowl2ActionBinding and AshA2A.V27Membrane with your Ash resource owners to decide which mutating skills require build-time step bindings."
+    },
+    {
+      "id": "SIG-003",
+      "kind": "strict_boot_profile",
+      "title": "Fail-Closed Security Profile Boot Gate & Legacy-Compat Quarantine",
+      "evidence_path": "lib/ash_a2a/security_profile/boot.ex",
+      "buyer_segment": "CISO",
+      "buyer_context": "Staff SREs and AppSec engineers operating Elixir agent services who need config drift to halt startup rather than warn",
+      "trigger": "A deployment omits or weakens the >=32-byte outbox HMAC key, leaves the receipt store in memory, points claim/outbox dirs at tmp, drops the authority broker or kill switch class, or sets :transport_verified_grants_capability.",
+      "claim_defensible": "AshA2A.SecurityProfile reads :security_profile via Application.compile_env/3 (runtime env cannot override it), and Boot.run!/0 raises AshA2A.Authority.SecurityPreflight.Error on any strict violation across both :strict and :legacy_compat profiles (with :dev_bypass compiled out of :prod). AshA2A.SA2A.Conformance.Profiles marks :legacy_compat and :dev_bypass as NOT CONFORMANT.",
+      "cta": "Compare your production config against lib/ash_a2a/security_profile/boot.ex and test/courts/01_strict_boot_court_test.exs to eliminate silent fallback flags."
+    },
+    {
+      "id": "SIG-004",
+      "kind": "conformance_runner",
+      "title": "Fail-Closed Court Runner Preventing Vacuous Green CI",
+      "evidence_path": "lib/mix/tasks/ash_a2a.v1_conformance_report.ex",
+      "buyer_segment": "Compliance",
+      "buyer_context": "Engineering leaders and auditors tired of green test badges that silently skip files or execute zero assertions",
+      "trigger": "A refactor deletes test files, a filter matches zero courts, or an ExUnit summary reports 0 executed tests while exiting 0.",
+      "claim_defensible": "mix ash_a2a.v1_conformance_report discovers all 18 files under test/courts/*_test.exs (empty exclusion list), executes each as an OS subprocess (mix test <file> --include serial), emits JSON verdicts with per-court exit codes and test counts, and raises REFUSED[v1_conformance_vacuous] when 0 files or 0 tests run or REFUSED[v1_conformance_failed] on any failure. It does not execute or certify the official A2A TCK.",
+      "cta": "Run mix ash_a2a.v1_conformance_report locally on your fork to get an un-skipped JSON baseline before scoping integration work."
+    },
+    {
+      "id": "SIG-005",
+      "kind": "task_store_seam",
+      "title": "Single TaskStore Persistence Seam with Terminal Immutability & Strict Generations",
+      "evidence_path": "lib/ash_a2a/protocol/task_store.ex",
+      "buyer_segment": "Platform",
+      "buyer_context": "Distributed-systems engineers building long-running async agents who hit out-of-order updates or zombie task rewrites",
+      "trigger": "A late worker retry attempts to move a completed/failed/canceled/rejected task back to working, or writes a stale generation over a newer snapshot.",
+      "claim_defensible": "AshA2A.Protocol.TaskStore defines the shared behaviour contract across ETS, EKV, and Ash backends with terminal_immutable?/2 and strict increasing integer generations, returning {:error, :terminal_immutable} or {:error, :stale_generation} while leaving stored state untouched. Court 06 (test/courts/06_task_store_statemachine_court_test.exs) exercises the ETS and EKV backends against this sequence.",
+      "cta": "Check your current agent state store against AshA2A.Protocol.TaskStore and Court 06 to verify stale and post-terminal writes are refused cleanly."
+    },
+    {
+      "id": "SIG-006",
+      "kind": "zero_disk_config_integrity",
+      "title": "Zero-Disk SHA-512 Merkle Config Loader (RFC-CONFIGSEC-0001)",
+      "evidence_path": "lib/ash_a2a/config_sec/merkle_loader.ex",
+      "buyer_segment": "CISO",
+      "buyer_context": "Platform security architects eliminating mutable .env overrides and unverified runtime TOML files for agent limiters",
+      "trigger": "An environment attempts to inject ambient .env variables, load unsealed sidecar files, or boot from a manifest whose bytes drifted from its seal.",
+      "claim_defensible": "AshA2A.ConfigSec.MerkleLoader.load_verified/2 refuses non-empty ambient_env maps or sidecar_paths with {:error, :configsec_ambient_bypass_refused}, runs ggen check seal --manifest <path> for each manifest ({:error, :\"0xE811\"} on drift), computes canonical RFC 6920 ni:///sha-512; leaf digests and a pairwise SHA-512 Merkle root (SHA-512-CHAIN-PHASE0 software mode), and returns disk_octets_written: 0.",
+      "cta": "Inspect MerkleLoader.load_verified/2 to evaluate whether sealing policy manifests into a SHA-512 Merkle root fits your release pipeline."
+    }
+  ],
+  "known_limits": [
+    "HEAD 161154992527c8ac7831e78fe1fb198751c077fc has an uncommitted dirty working tree (lib/ash_a2a/vtas/grammar.ex, mix.lock, test/courts/03_langsec_wire_quarantine_court_test.exs, test/genesis_conformance_test.exs, plus untracked files); compile and test suites were not re-executed when authoring this outreach pack.",
+    "Standing is PARTIAL_ALIVE based on repo evidence: ASH_A2A_20_AGENT_VERIFICATION_RECEIPT.toml recorded 18 courts / 517 tests passing at parent bc852d8d (wall-clock 6.4-6.7s, exceeding the 5000ms target), while docs/ALIVE.md criteria 1-7 remain unverified at HEAD.",
+    "Official A2A TCK certification is NOT claimed. docs/reference/conformance-claim.md records a historical point-in-time run of 7 FAIL / 92 PASS (26 not_tested, 4 skipped) at stale TCK pin 263b9cfa (2026-10-06); mix ash_a2a.v1_conformance_report does not run the official TCK.",
+    "The A2A 1.1 surface (SendLiveMessage, generations/timeline, ifGenerationMatch, userArtifacts) is an opt-in draft extension over vendored protos with no recorded upstream commit SHA and unverified upstream byte equality (README.md, docs/reference/a2a-v1-1-conformance.md).",
+    "docs/divergences.md (DIV-A2A-06) flags AshA2A.Authority as an unsigned in-process bearer struct in Authority.Broker.verify/2; the former forgery court was deleted in commit bc852d8d and no live court re-pins that gap.",
+    "legacy_compat references still span 13 files in lib/ (15 across lib/ and test/), and docs/divergences.md (DIV-A2A-05) notes the Loupe embedder runs with :legacy_compat.",
+    "SECURITY.md states token validation (verify/3) is delegated to the host app (no built-in JWKS, introspection, or signature checking; mTLS is declared-but-unsupported at the plug layer), Boot checks config presence/shape rather than credential validity, and no court yet asserts Application.start/2 itself refuses to boot under a violating strict config.",
+    "docs/reference/conformance-claim.md records a historical sobelow --exit high failure (11 high-confidence findings at subject 059ff0e3, 2026-10-05) requiring re-scan/disposition.",
+    "AshA2A.ConfigSec.MerkleLoader uses SHA-512-CHAIN-PHASE0 software roots until hardware HSM custody lands and defaults to a host-specific ggen path (/Users/sac/.local/bin/ggen).",
+    "test/courts/06_task_store_statemachine_court_test.exs exercises ETS and EKV backends only; the Ash backend is not started in that court. The receipt also flags cluster/handover.ex and agent/state.ex put_task stale-error handling as open items from an earlier checkpoint."
+  ],
+  "outbound_brief": "AshA2A is an Elixir/Ash extension (standing: PARTIAL_ALIVE) for exposing Ash actions over A2A v1.0.x (plus an opt-in 1.1 draft extension) with explicit fail-closed refusal boundaries instead of silent fallbacks. Concrete engineering surfaces available for review right now: Genesis MCP/A2A ingress refusals (0xE840 pin drift, 0xE843/0xE844 delegation cycles/depth, 0xE847 affordance divergence), compile-time Spark verifier checks for POWL 2.0 step binding (0xE898) and legacy_compat excision (0xE864), a compile-env-locked SecurityProfile boot gate, a fail-closed 18-court JSON conformance runner, a TaskStore contract enforcing terminal immutability and strict generations, and a zero-disk SHA-512 Merkle config loader (software root). Lead outbound conversations with specific refusal codes and live Elixir files—not compliance buzzwords—and proactively disclose open limits (dirty HEAD not re-run in this pass, no official TCK certification, unsigned Authority bearer struct gap DIV-A2A-06, delegated verify/3 auth, and draft 1.1 proto provenance)."
+}

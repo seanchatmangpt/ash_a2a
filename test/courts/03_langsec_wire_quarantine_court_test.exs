@@ -1093,6 +1093,120 @@ defmodule AshA2A.Courts.LangsecWireQuarantineCourtTest do
       assert {:error, %{refusal: :bcr_e017, detail: :rom_pin_not_canonical}} =
                Grammar.acoustic_rom_check(1.5, pin)
     end
+
+    # -- 16th verb: SET_BILLING_RATE_CENTS (RFC opcode 0x09) ---------------------
+    #
+    # The table's only compound operand (ROLE_ENUM + exact-integer cents),
+    # pinned for this verb only. The canonical acoustic utterance is five
+    # words ("SET BILLING RATE" + role + exact-integer cents), presented to
+    # the grammar as three typed tokens [verb, role, cents] — one token per
+    # grammar unit — inside the unchanged 4-token bound. The unit travels in
+    # the verb atom, never as a separate UNIT token. Every refusal law below
+    # is witnessed through the same public Grammar.parse/2 as the positives.
+
+    defp billing_delta(role, cents) do
+      %{verb: :set_billing_rate_cents, opcode: 0x09, operand: %{role: role, rate_cents: cents}}
+    end
+
+    test "billing rate: all three roles admit at both bound edges in every verb form" do
+      vectors = [
+        {"phrase form, tech_l1 at the lo bound", ["SET BILLING RATE", "Tech_L1", 5000],
+         billing_delta(:tech_l1, 5000)},
+        {"atom form, tech_l1 at the hi bound", [:set_billing_rate_cents, :tech_l1, 95000],
+         billing_delta(:tech_l1, 95000)},
+        {"opcode form, tech_l2 at the lo bound", [0x09, :tech_l2, 5000],
+         billing_delta(:tech_l2, 5000)},
+        {"phrase form, tech_l2 at the hi bound", ["set billing rate", "TECH_L2", 95000],
+         billing_delta(:tech_l2, 95000)},
+        {"opcode form, master at the lo bound", [0x09, :master, 5000],
+         billing_delta(:master, 5000)},
+        {"atom form, master at the hi bound", [:set_billing_rate_cents, :master, 95000],
+         billing_delta(:master, 95000)}
+      ]
+
+      for {name, tokens, expected} <- vectors do
+        assert Grammar.parse(@edit_armed, tokens) == {:ok, expected}, name
+      end
+    end
+
+    test "red witness: all-digit text cents re-enter the exact-integer law at both bounds" do
+      assert Grammar.parse(@edit_armed, ["set billing rate", :tech_l1, "5000"]) ==
+               {:ok, billing_delta(:tech_l1, 5000)}
+
+      assert Grammar.parse(@edit_armed, [0x09, "MASTER", "95000"]) ==
+               {:ok, billing_delta(:master, 95000)}
+    end
+
+    test "red witness: out-of-bounds cents refuse at both edges, integer and text forms" do
+      vectors = [
+        {"below the lo bound", [:set_billing_rate_cents, :tech_l2, 4999]},
+        {"above the hi bound", [:set_billing_rate_cents, :tech_l2, 95_001]},
+        {"text below the lo bound", ["set billing rate", :master, "4999"]},
+        {"text above the hi bound", ["set billing rate", :master, "95001"]},
+        {"negative via text", ["set billing rate", :tech_l1, "-1"]}
+      ]
+
+      for {name, tokens} <- vectors do
+        assert {:error, %{refusal: :bcr_e016, detail: :operand_out_of_bounds}} =
+                 Grammar.parse(@edit_armed, tokens), name
+      end
+    end
+
+    test "red witness: unknown roles refuse operand_not_in_enum" do
+      vectors = [
+        {"unknown atom role", [:set_billing_rate_cents, :intern, 5000]},
+        {"unknown binary role", ["set billing rate", "TECH_L3", 5000]},
+        {"boolean role", [:set_billing_rate_cents, true, 5000]},
+        {"integer role", ["set billing rate", 5, 5000]}
+      ]
+
+      for {name, tokens} <- vectors do
+        assert {:error, %{refusal: :bcr_e016, detail: :operand_not_in_enum}} =
+                 Grammar.parse(@edit_armed, tokens), name
+      end
+    end
+
+    test "red witness: float cents refuse BCR-E012; non-integer cents refuse BCR-E016" do
+      assert {:error, %{refusal: :bcr_e012, detail: :float_forbidden}} =
+               Grammar.parse(@edit_armed, [:set_billing_rate_cents, :tech_l1, 7500.5])
+
+      assert {:error, %{refusal: :bcr_e016, detail: :non_integer_operand}} =
+               Grammar.parse(@edit_armed, ["set billing rate", :tech_l2, "7500.50"])
+
+      assert {:error, %{refusal: :bcr_e016, detail: :non_integer_operand}} =
+               Grammar.parse(@edit_armed, [:set_billing_rate_cents, :tech_l2, :master])
+    end
+
+    test "red witness: the escalation lexicon still refuses through the billing verb" do
+      vectors = [
+        {"escalation in role position", ["set billing rate", "please CALL FOUNDER first", 5000]},
+        {"escalation in cents position", [0x09, :tech_l1, "escalate operator"]}
+      ]
+
+      for {name, tokens} <- vectors do
+        assert {:error, %{refusal: :bcr_e016, detail: :human_escalation_unrepresentable}} =
+                 Grammar.parse(@edit_armed, tokens), name
+      end
+    end
+
+    test "red witness: compound-operand shape law — five-word utterance, three typed tokens" do
+      # a lone role token is an incomplete compound operand: the exact-integer
+      # cents word is required, never defaulted
+      assert {:error, %{refusal: :bcr_e016, detail: :missing_operand}} =
+               Grammar.parse(@edit_armed, [:set_billing_rate_cents, :tech_l1])
+
+      # the unit travels in the verb atom: a trailing UNIT token is out of shape
+      assert {:error, %{refusal: :bcr_e016, detail: :unexpected_operand_token}} =
+               Grammar.parse(@edit_armed, [:set_billing_rate_cents, :tech_l1, 5000, "cents"])
+
+      # mode pruning precedes any operand scoring, exactly as for the other verbs
+      assert {:error, %{refusal: :bcr_e016, detail: :mode_mask_pruned}} =
+               Grammar.parse(0x0001, [:set_billing_rate_cents, :tech_l1, 5000])
+
+      # five typed tokens exceed the unchanged 4-token bound
+      assert {:error, %{refusal: :bcr_e016, detail: :token_bound_exceeded}} =
+               Grammar.parse(@edit_armed, [:set_billing_rate_cents, :tech_l1, 5000, "x", "y"])
+    end
   end
 
   # -- FM Hard Amplitude Limiter: seven AM-band noise filters clip at W=0 --------

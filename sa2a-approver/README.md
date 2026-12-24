@@ -30,6 +30,8 @@ Interop with the real listener, from the repo root (needs python3 + `pip install
 `cd authority_service && MIX_ENV=test mix compile`):
 
 ```bash
+# NOTE: scripts/reference/approver_wire_reference.py was removed in 6f417377.
+# Historical command (no longer runnable):
 python3 scripts/reference/approver_wire_reference.py selftest --swift sa2a-approver/.build/debug/sa2a-approver
 # 24 passed, 0 failed
 ```

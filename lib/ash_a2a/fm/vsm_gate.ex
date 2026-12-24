@@ -26,6 +26,19 @@ defmodule AshA2A.FM.VsmGate do
   @breaker_states [:closed, :open, :open_tripped]
   @open_breaker_states [:open, :open_tripped]
 
+  # RFC-SA2A-001 S42 provider hook: registers VsmGate codes absent from
+  # `AshA2A.Semantic.Refusal.@mapping` (other codes such as `:fm_clip`,
+  # `:canonical_float_forbidden`, and `:canonical_type_forbidden` are already
+  # mapped there).
+  @refusal_codes %{
+    bcr_e018: :refused_bounds,
+    breaker_open_tripped: :blocked_resource,
+    breaker_probe_in_flight: :blocked_resource
+  }
+
+  @doc false
+  def __sa2a_refusal_codes__, do: @refusal_codes
+
   @moduledoc """
   FM capability 5 / DoD gate 6 -- the VSM operator admission gate.
 
@@ -268,44 +281,80 @@ defmodule AshA2A.FM.VsmGate do
   defp clock_law(%DateTime{}), do: :ok
 
   defp clock_law(value) when is_float(value),
-    do: {:error, %{reason: :canonical_float_forbidden, field: :now, value: value}}
+    do:
+      {:error,
+       %{
+         code: :canonical_float_forbidden,
+         reason: :canonical_float_forbidden,
+         field: :now,
+         value: value
+       }}
 
   defp clock_law(value),
-    do: {:error, %{reason: :canonical_type_forbidden, field: :now, value: value}}
+    do:
+      {:error,
+       %{
+         code: :canonical_type_forbidden,
+         reason: :canonical_type_forbidden,
+         field: :now,
+         value: value
+       }}
 
   # Exact-integer field law: exact integer >= minimum only; float refused as
   # canonical_float_forbidden, any other type as canonical_type_forbidden.
   defp int_field_law(_field, value, minimum) when is_integer(value) and value >= minimum, do: :ok
 
   defp int_field_law(field, value, _minimum) when is_float(value),
-    do: {:error, %{reason: :canonical_float_forbidden, field: field, value: value}}
+    do:
+      {:error,
+       %{
+         code: :canonical_float_forbidden,
+         reason: :canonical_float_forbidden,
+         field: field,
+         value: value
+       }}
 
   defp int_field_law(field, value, _minimum),
-    do: {:error, %{reason: :canonical_type_forbidden, field: field, value: value}}
+    do:
+      {:error,
+       %{
+         code: :canonical_type_forbidden,
+         reason: :canonical_type_forbidden,
+         field: field,
+         value: value
+       }}
 
   # Closed-vocabulary atom field law: anything outside the known atoms is a
   # typed refusal, never a raise. (:lists.member/2 -- not Kernel.in/2 --
   # because the vocabulary list arrives as a variable, and Kernel.in/2 with
   # a variable right side is not a lawful guard.)
   defp atom_field_law(_field, nil, _values),
-    do: {:error, %{reason: :fm_clip, law: :missing_atom_field}}
+    do: {:error, %{code: :fm_clip, reason: :fm_clip, law: :missing_atom_field}}
 
   # A non-atom value (e.g. the breaker passed as "open") is a precision/type
   # violation, distinct from a well-typed but unknown atom.
   defp atom_field_law(field, value, _values) when not is_atom(value),
-    do: {:error, %{reason: :canonical_type_forbidden, field: field, value: value}}
+    do:
+      {:error,
+       %{
+         code: :canonical_type_forbidden,
+         reason: :canonical_type_forbidden,
+         field: field,
+         value: value
+       }}
 
   defp atom_field_law(_field, value, values) do
     if value in values,
       do: :ok,
-      else: {:error, %{reason: :fm_clip, law: :unknown_atom_field, value: value}}
+      else:
+        {:error, %{code: :fm_clip, reason: :fm_clip, law: :unknown_atom_field, value: value}}
   end
 
   # Law 1 -- circuit-breaker precheck: a tripped breaker refuses everything.
   defp breaker_precheck(:closed), do: :ok
 
   defp breaker_precheck(state) when state in @open_breaker_states do
-    {:error, %{reason: :breaker_open_tripped, breaker: state}}
+    {:error, %{code: :breaker_open_tripped, reason: :breaker_open_tripped, breaker: state}}
   end
 
   # Type law for both breaker opts, evaluated before any process is
@@ -314,7 +363,7 @@ defmodule AshA2A.FM.VsmGate do
   # fail-closed; a live source must be a pid (nil = the atom form); an atom
   # source must be in the pinned @breaker_states vocabulary.
   defp breaker_source_law(_breaker, _breaker_pid, true),
-    do: {:error, %{reason: :fm_clip, law: :ambiguous_breaker_source}}
+    do: {:error, %{code: :fm_clip, reason: :fm_clip, law: :ambiguous_breaker_source}}
 
   defp breaker_source_law(breaker, nil, false),
     do: atom_field_law(:breaker, breaker, @breaker_states)
@@ -322,7 +371,14 @@ defmodule AshA2A.FM.VsmGate do
   defp breaker_source_law(_breaker, breaker_pid, false) when is_pid(breaker_pid), do: :ok
 
   defp breaker_source_law(_breaker, breaker_pid, false),
-    do: {:error, %{reason: :canonical_type_forbidden, field: :breaker_pid, value: breaker_pid}}
+    do:
+      {:error,
+       %{
+         code: :canonical_type_forbidden,
+         reason: :canonical_type_forbidden,
+         field: :breaker_pid,
+         value: breaker_pid
+       }}
 
   # Law 1 -- circuit-breaker precheck, dispatched on the source form. Atom
   # form: the pinned precheck vocabulary above, unchanged. Live form:
@@ -340,14 +396,30 @@ defmodule AshA2A.FM.VsmGate do
 
       %{state: :open_tripped} ->
         {:error,
-         %{reason: :breaker_open_tripped, breaker: :open_tripped, breaker_pid: breaker_pid}}
+         %{
+           code: :breaker_open_tripped,
+           reason: :breaker_open_tripped,
+           breaker: :open_tripped,
+           breaker_pid: breaker_pid
+         }}
 
       %{state: :half_open_probe} ->
         {:error,
-         %{reason: :breaker_probe_in_flight, breaker: :half_open_probe, breaker_pid: breaker_pid}}
+         %{
+           code: :breaker_probe_in_flight,
+           reason: :breaker_probe_in_flight,
+           breaker: :half_open_probe,
+           breaker_pid: breaker_pid
+         }}
 
       status ->
-        {:error, %{reason: :canonical_type_forbidden, field: :breaker_pid, value: status}}
+        {:error,
+         %{
+           code: :canonical_type_forbidden,
+           reason: :canonical_type_forbidden,
+           field: :breaker_pid,
+           value: status
+         }}
     end
   end
 
@@ -378,6 +450,7 @@ defmodule AshA2A.FM.VsmGate do
   defp wip_ceiling_law(active_wip, wip_ceiling) do
     {:error,
      %{
+       code: :bcr_e018,
        reason: :bcr_e018,
        law: :operator_wip_ceiling,
        active_wip: active_wip,
@@ -405,6 +478,10 @@ defmodule AshA2A.FM.VsmGate do
   Evaluates `admit/2` and enriches `:fm_clip` refusals with ratified X07
   `:hex_code` (`:"0xE561"`) and `:ratified_symbol` (`:am_clip`) while preserving
   backwards-readable `:reason`.
+
+  For `:s5_explore_hold` refusals, the existing integer `:code` (`58_704` =
+  `0xE550`, mirrored from `Tai.Planes`) is retained for backwards compatibility
+  alongside `:hex_code` (`:"0xE561"`) and `:ratified_symbol` (`:am_clip`).
   """
   @spec admit_ratified(request(), [opt()]) :: verdict()
   def admit_ratified(request, opts) do

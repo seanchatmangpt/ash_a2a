@@ -361,7 +361,12 @@ defmodule AshA2A.Dsl do
         type: {:one_of, [:v27_clean_room, :a2a_v0_3_0, :mcp_2025_11_25]},
         default: :v27_clean_room
       ],
-      legacy_compat?: [type: :boolean, default: false],
+      legacy_compat?: [
+        type: :boolean,
+        default: false,
+        doc:
+          "QUARANTINED (DIV-LOUPE-04, 0xE864): setting legacy_compat?: true is quarantined and rejected by VerifyPowl2ActionBinding."
+      ],
       ash_ai_prompt_loop?: [type: :boolean, default: false]
     ]
   }

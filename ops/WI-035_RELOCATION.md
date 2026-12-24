@@ -6,7 +6,7 @@ Standing: PARTIAL
 
 | Old path (to archive-move) | New path |
 |---|---|
-| `/Users/sac/ash_a2a/scripts/approver_wire_reference.py` | `/Users/sac/ash_a2a/scripts/reference/approver_wire_reference.py` |
+| `/Users/sac/ash_a2a/scripts/approver_wire_reference.py` | `/Users/sac/ash_a2a/scripts/reference/approver_wire_reference.py` (later removed in `6f417377`) |
 
 The lane copied the file (no deletion allowed). The only code change is `ROOT`, which climbs
 three levels from the new location so `authority_service/` and `sa2a-approver/scripts/` still
@@ -24,7 +24,7 @@ resolve.
 1. `grep -rn "scripts/approver_wire_reference" /Users/sac/ash_a2a --exclude-dir=_build
    --exclude-dir=deps --exclude-dir=.git` must return nothing.
 2. Archive-move the old file, then run
-   `mix test test/ash_a2a/c2/approve_wire_crosscheck_test.exs --include serial`.
+   `mix test test/ash_a2a/c2/approve_wire_crosscheck_test.exs --include serial` (note: `scripts/reference/approver_wire_reference.py` was later removed in `6f417377`).
 
 ## Diagnosis of the 4 baseline failures
 

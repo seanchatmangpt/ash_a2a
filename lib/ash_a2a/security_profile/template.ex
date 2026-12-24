@@ -19,7 +19,10 @@ defmodule AshA2A.SecurityProfile.Template do
     * `announce_dev_bypass/0`, `dev_bypass_banner/0` and every reference to
       the `:dev_bypass` atom are defined only when `env != :prod`; in a prod
       build they are absent from the BEAM (proved by the BEAM-scan court in
-      `test/ash_a2a/security_profile/security_profile_test.exs`).
+      `test/courts/01_strict_boot_court_test.exs`).
+
+  `:legacy_compat` is quarantined (`DIV-LOUPE-04`, `0xE864`) and remains
+  compilable only so strict-boot courts can verify runtime refusal.
 
   The profile is a constant of the build. There is no runtime, per-call or
   request-data input.

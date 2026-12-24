@@ -287,9 +287,18 @@ defmodule AshA2A.Protocol.Agent.State do
   end
 
   def put_task_checked(state, task) do
-    journal = AshA2A.Protocol.EventJournal.configured()
-    journal_task(journal, journal && previous_task(state, task.id), task)
-    {:ok, %{state | tasks: Map.put(state.tasks, task.id, task)}}
+    if AshA2A.Protocol.TaskStore.terminal_immutable?(Map.get(state.tasks, task.id), task) do
+      :telemetry.execute([:a2a, :task_store, :put_failed], %{count: 1}, %{
+        task_id: task.id,
+        reason: :terminal_immutable
+      })
+
+      {:error, {:store_write_failed, :terminal_immutable}}
+    else
+      journal = AshA2A.Protocol.EventJournal.configured()
+      journal_task(journal, journal && previous_task(state, task.id), task)
+      {:ok, %{state | tasks: Map.put(state.tasks, task.id, task)}}
+    end
   end
 
   # Every task write passes through `put_task_checked/2`, so this is the one
@@ -445,8 +454,14 @@ defmodule AshA2A.Protocol.Agent.State do
   def put_task_if_current(state, expected, task) do
     fresh =
       case state.task_store do
-        {mod, ref} -> guarded_store(fn -> mod.get(ref, expected.id) end)
-        _ -> Map.fetch(state.tasks, expected.id) |> then(&if(&1 == :error, do: nil, else: &1))
+        {mod, ref} ->
+          guarded_store(fn -> mod.get(ref, expected.id) end)
+
+        _ ->
+          case Map.fetch(state.tasks, expected.id) do
+            {:ok, _} = ok -> ok
+            :error -> {:error, :not_found}
+          end
       end
 
     case fresh do
@@ -465,8 +480,11 @@ defmodule AshA2A.Protocol.Agent.State do
       {:error, :not_found} ->
         {:error, :stale}
 
-      _ ->
-        put_task_checked(state, task)
+      {:error, reason} ->
+        {:error, store_error({:get_failed, reason})}
+
+      other ->
+        {:error, store_error({:unexpected_get_return, other})}
     end
   end
 
