@@ -189,7 +189,11 @@ defmodule AshA2A.AutonomicLoop do
   @spec validate_loop_transition(term(), term(), term(), term(), term()) ::
           :ok | {:error, refusal_code()}
   def validate_loop_transition(from_stage, to_stage, from_epoch, to_epoch, kappa) do
-    validate_transition(from_stage, to_stage, from_epoch, to_epoch, kappa)
+    if valid_stage?(from_stage) and valid_stage?(to_stage) do
+      validate_transition(from_stage, to_stage, from_epoch, to_epoch, kappa)
+    else
+      {:error, @e547_broken_causal_link}
+    end
   end
 
   @doc """
@@ -221,22 +225,31 @@ defmodule AshA2A.AutonomicLoop do
   @doc """
   Full `3 -> 4` (`Admit -> Actuate`) transition and A2A/blackboard admission guard.
 
-  Enforces `validate_transition(3, 4, from_epoch, to_epoch, kappa)` followed by
-  outer TLS termination (`0xEB0A`) and `AOSL` header validation (`0xEB10`).
+  Enforces outer TLS termination (`0xEB0A`) before
+  `validate_transition(3, 4, from_epoch, to_epoch, kappa)` and `AOSL` header
+  validation (`0xEB10`), matching `guard_a2a_actuation/3` precedence.
   """
   @spec guard_a2a_actuation(term(), term(), term(), term(), term()) ::
           :ok | {:error, refusal_code()}
   def guard_a2a_actuation(from_epoch, to_epoch, kappa, outer_tls_terminated?, aosl_header) do
-    with :ok <-
-           validate_transition(@stage_admit, @stage_actuate, from_epoch, to_epoch, kappa) do
-      guard_a2a_actuation(outer_tls_terminated?, kappa, aosl_header)
+    if outer_tls_terminated? === true do
+      with :ok <-
+             validate_transition(@stage_admit, @stage_actuate, from_epoch, to_epoch, kappa) do
+        guard_a2a_actuation(outer_tls_terminated?, kappa, aosl_header)
+      end
+    else
+      {:error, @eb0a_edge_transport_violation}
     end
   end
 
   @doc "Parity alias of `guard_a2a_actuation/3`."
   @spec verify_actuate_stage_allowed(term(), term(), term()) :: :ok | {:error, refusal_code()}
   def verify_actuate_stage_allowed(outer_tls_terminated?, kappa, aosl_header) do
-    guard_a2a_actuation(outer_tls_terminated?, kappa, aosl_header)
+    if outer_tls_terminated? === true do
+      guard_a2a_actuation(outer_tls_terminated?, kappa, aosl_header)
+    else
+      {:error, @eb0a_edge_transport_violation}
+    end
   end
 
   defp valid_stage?(stage), do: is_integer(stage) and stage in @stage_sense..@stage_receipt
