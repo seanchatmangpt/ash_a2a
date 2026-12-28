@@ -625,7 +625,7 @@ defmodule AshA2A.Courts.OcelProvenanceCourtTest do
                batch: 1,
                attempts: 1,
                flushed_batches: 0,
-               unflushed_events: 1,
+               unflushed_events: 3,
                reason: {:http_status, 403}
              }}} = SIEM.deliver(:splunk_hec, siem_events(3), config)
 
@@ -639,7 +639,7 @@ defmodule AshA2A.Courts.OcelProvenanceCourtTest do
 
     assert {:error,
             {:siem_delivery_failed, :splunk_hec,
-             %{attempts: 3, reason: {:http_status, 500}, unflushed_events: 0}}} =
+             %{attempts: 3, reason: {:http_status, 500}, unflushed_events: 1}}} =
              SIEM.deliver(:splunk_hec, siem_events(1), config)
 
     for _ <- 1..3, do: assert_received({:siem_req, _, "Splunk flaky", _})
@@ -703,10 +703,10 @@ defmodule AshA2A.Courts.OcelProvenanceCourtTest do
   # ===========================================================================
 
   defp start_broadcaster!(opts) do
-    name = :"c08_broadcaster_#{System.unique_integer([:positive])}"
+    name = :c08_broadcaster
 
     start_supervised!(%{
-      id: name,
+      id: {:c08_broadcaster, System.unique_integer([:positive])},
       start: {OcelBroadcaster, :start_link, [Keyword.merge([name: name, flush_interval_ms: false], opts)]}
     })
 
@@ -722,7 +722,7 @@ defmodule AshA2A.Courts.OcelProvenanceCourtTest do
   defp emit_dispatch(n) do
     :telemetry.execute([:ash_a2a, :dispatch, :stop], %{duration: n}, %{
       resource_or_domain: :c08_resource,
-      skill_name: :"c08_skill_#{n}"
+      skill_name: "c08_skill_#{n}"
     })
   end
 

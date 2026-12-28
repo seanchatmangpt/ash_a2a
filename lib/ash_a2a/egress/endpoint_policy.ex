@@ -19,7 +19,7 @@ defmodule AshA2A.Egress.EndpointPolicy do
 
   alias AshA2A.A2ATransport.WebhookPolicy
 
-  @policy_keys [:allow_http, :allow_cidrs, :resolver]
+  @policy_keys [:allow_http, :allow_cidrs, :allow_ports, :resolver]
 
   @type admitted :: %{uri: URI.t(), ip: :inet.ip_address(), userinfo: String.t() | nil}
 

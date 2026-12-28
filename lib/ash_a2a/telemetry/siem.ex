@@ -58,7 +58,7 @@ defmodule AshA2A.Telemetry.SIEM do
   """
 
   alias AshA2A.Egress.EndpointPolicy
-  alias AshA2A.Telemetry.Redact
+  alias AshA2A.Telemetry.{OcelConsumer, Redact}
   alias AshA2A.Telemetry.SIEM.{Chronicle, DatadogLogs, SplunkHEC}
 
   @type platform :: :splunk_hec | :chronicle | :datadog_logs
@@ -144,11 +144,17 @@ defmodule AshA2A.Telemetry.SIEM do
   def deliver(platform_or_module, events, config) when is_list(events) and is_list(config) do
     with {:ok, adapter} <- adapter(platform_or_module),
          platform = adapter.platform() do
+      caller = self()
+      ref = make_ref()
+
       {pid, mon} =
-        spawn_monitor(fn -> exit({:siem_result, guarded(adapter, platform, events, config)}) end)
+        spawn_monitor(fn ->
+          send(caller, {:siem_result, ref, guarded(adapter, platform, events, config)})
+        end)
 
       receive do
-        {:DOWN, ^mon, :process, ^pid, {:siem_result, result}} ->
+        {:siem_result, ^ref, result} ->
+          Process.demonitor(mon, [:flush])
           result
 
         {:DOWN, ^mon, :process, ^pid, reason} ->
@@ -163,29 +169,33 @@ defmodule AshA2A.Telemetry.SIEM do
   the worker finishes. Retries and backoff run entirely in the worker.
   """
   @spec deliver_async(platform() | module(), [map()], keyword(), pid()) ::
-          {:ok, reference()} | {:error, :unknown_platform}
+          {:ok, reference()} | {:error, :unknown_platform | term()}
   def deliver_async(platform_or_module, events, config, reply_to \\ self())
       when is_list(events) and is_list(config) and is_pid(reply_to) do
     with {:ok, adapter} <- adapter(platform_or_module) do
       ref = make_ref()
       platform = adapter.platform()
 
-      spawn(fn ->
-        send(reply_to, {:siem_delivery, ref, guarded(adapter, platform, events, config)})
-      end)
-
-      {:ok, ref}
+      case Task.Supervisor.start_child(AshA2A.Telemetry.TaskSupervisor, fn ->
+             send(reply_to, {:siem_delivery, ref, guarded(adapter, platform, events, config)})
+           end) do
+        {:ok, _pid} -> {:ok, ref}
+        {:error, reason} -> {:error, reason}
+      end
     end
   end
 
   defp guarded(adapter, platform, events, config) do
-    do_deliver(adapter, platform, events, config)
-  rescue
-    error ->
-      {:error, {:siem_delivery_failed, platform, {:raised, Redact.error_summary(error)}}}
-  catch
-    kind, reason ->
-      {:error, {:siem_delivery_failed, platform, {:raised, {kind, Redact.error_summary(reason)}}}}
+    case OcelConsumer.protect(fn -> do_deliver(adapter, platform, events, config) end) do
+      {:ok, result} ->
+        result
+
+      {:raised, error} ->
+        {:error, {:siem_delivery_failed, platform, {:raised, Redact.error_summary(error)}}}
+
+      {:caught, kind, reason} ->
+        {:error, {:siem_delivery_failed, platform, {:raised, {kind, Redact.error_summary(reason)}}}}
+    end
   end
 
   defp do_deliver(adapter, platform, events, config) do
@@ -335,16 +345,15 @@ defmodule AshA2A.Telemetry.SIEM do
   defp event_shape_errors(_other), do: ["not_a_map"]
 
   defp missing_shape(event) when is_map(event) do
-    [] =
-      []
-      |> maybe_prepend(
-        is_map_key(event, "attributes") and not is_map(event["attributes"]),
-        "attributes_not_a_map"
-      )
-      |> maybe_prepend(
-        is_map_key(event, "relationships") and not is_list(event["relationships"]),
-        "relationships_not_a_list"
-      )
+    []
+    |> maybe_prepend(
+      is_map_key(event, "attributes") and not is_map(event["attributes"]),
+      "attributes_not_a_map"
+    )
+    |> maybe_prepend(
+      is_map_key(event, "relationships") and not is_list(event["relationships"]),
+      "relationships_not_a_list"
+    )
   end
 
   defp missing_shape(_other), do: ["not_a_map"]
@@ -371,7 +380,7 @@ defmodule AshA2A.Telemetry.SIEM do
             }}}
 
         {:error, %{attempts: attempts, reason: reason}} ->
-          remaining = batches |> Enum.drop(index) |> List.flatten() |> length()
+          remaining = batches |> Enum.drop(index - 1) |> List.flatten() |> length()
 
           {:halt,
            {:error,
@@ -444,14 +453,23 @@ defmodule AshA2A.Telemetry.SIEM do
   defp maybe_put(opts, _key, nil), do: opts
   defp maybe_put(opts, key, value), do: Keyword.put(opts, key, value)
 
+  defp merge_connect_options(nil, []), do: []
   defp merge_connect_options(nil, tls), do: [transport_opts: tls]
-  defp merge_connect_options(base, tls), do: Keyword.merge(base, transport_opts: tls)
+  defp merge_connect_options(base, []), do: base
+
+  defp merge_connect_options(base, tls) do
+    Keyword.put(base, :transport_opts, Keyword.merge(Keyword.get(base, :transport_opts, []), tls))
+  end
 
   # SSRF policy for SIEM endpoints (CWE-918); same shape as :ocel_egress_policy.
   # Under Mix env :test the default admits loopback http so the suite's local
   # receivers work; prod default is strict (https, public only).
   @default_egress_policy if Mix.env() == :test,
-                           do: [allow_http: true, allow_cidrs: ["127.0.0.0/8", "::1/128"]],
+                           do: [
+                             allow_http: true,
+                             allow_cidrs: ["127.0.0.0/8", "::1/128"],
+                             allow_ports: [80, 443 | Enum.to_list(1024..65535)]
+                           ],
                            else: []
 
   defp egress_policy do
@@ -464,16 +482,33 @@ defmodule AshA2A.Telemetry.SIEM do
   # -- config validation helpers ------------------------------------------------
 
   defp validate_endpoint(endpoint) do
-    with value when is_binary(value) and value != "" <- endpoint || {:error, :endpoint_missing},
+    with {:ok, value} <- require_endpoint_string(endpoint),
          {:ok, %URI{scheme: scheme, host: host}}
          when scheme in ~w(http https) and is_binary(host) and host != "" <- URI.new(value) do
       :ok
     else
-      {:error, :endpoint_missing} -> {:error, :endpoint_missing}
-      {:error, %URI.Error{}} -> {:error, {:invalid_endpoint, :unparseable}}
-      _ -> {:error, {:invalid_endpoint, :scheme_or_host}}
+      {:error, :endpoint_missing} ->
+        {:error, :endpoint_missing}
+
+      {:error, {:invalid_endpoint, :scheme_or_host}} ->
+        {:error, {:invalid_endpoint, :scheme_or_host}}
+
+      {:error, %URI.Error{}} ->
+        {:error, {:invalid_endpoint, :unparseable}}
+
+      {:ok, %URI{}} ->
+        {:error, {:invalid_endpoint, :scheme_or_host}}
     end
   end
+
+  defp require_endpoint_string(endpoint) when endpoint in [nil, false],
+    do: {:error, :endpoint_missing}
+
+  defp require_endpoint_string(endpoint) when is_binary(endpoint) and endpoint != "",
+    do: {:ok, endpoint}
+
+  defp require_endpoint_string(_other),
+    do: {:error, {:invalid_endpoint, :scheme_or_host}}
 
   defp validate_non_neg(config, key) do
     case config[key] do
@@ -522,10 +557,15 @@ defmodule AshA2A.Telemetry.SIEM do
           {:cont, :ok}
 
         path when is_binary(path) ->
-          if File.exists?(path) do
-            {:cont, :ok}
-          else
-            {:halt, {:error, {:transport_opts_file_missing, key, path}}}
+          case File.stat(path) do
+            {:ok, %File.Stat{type: :regular}} ->
+              {:cont, :ok}
+
+            {:ok, %File.Stat{}} ->
+              {:halt, {:error, {:transport_opts_file_not_regular, key, path}}}
+
+            {:error, _reason} ->
+              {:halt, {:error, {:transport_opts_file_missing, key, path}}}
           end
 
         _other ->
@@ -560,10 +600,22 @@ defmodule AshA2A.Telemetry.SIEM do
       %{
         platform: platform,
         endpoint: Redact.endpoint(config[:endpoint]),
-        reason: failure
+        reason: redact_failure(failure)
       }
     )
 
     failure
   end
+
+  defp redact_failure({:error, {:siem_delivery_failed, platform, %{reason: reason} = detail}}) do
+    {:error, {:siem_delivery_failed, platform, %{detail | reason: Redact.telemetry_error(reason)}}}
+  end
+
+  defp redact_failure({:error, {tag, platform, detail}})
+       when is_atom(tag) and is_atom(platform) do
+    {:error, {tag, platform, Redact.telemetry_error(detail)}}
+  end
+
+  defp redact_failure({:error, reason}), do: {:error, Redact.telemetry_error(reason)}
+  defp redact_failure(other), do: Redact.telemetry_error(other)
 end
