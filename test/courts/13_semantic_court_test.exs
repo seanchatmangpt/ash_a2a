@@ -494,7 +494,8 @@ defmodule AshA2A.Courts.SemanticCourt13Test do
       graph = C13.graph_ttl()
 
       assert {:ok, base} = AdmissionHash.admission_hash(graph, ["v1", "v2"], ["r1"], "profile-a")
-      assert byte_size(base.admission_hash) == 64
+      assert byte_size(base.admission_hash) == 135
+      assert String.starts_with?(base.admission_hash, "sha512:")
 
       assert {:ok, same} =
                AdmissionHash.admission_hash(graph, ["v2", "v1", "v1"], ["r1"], "profile-a")
