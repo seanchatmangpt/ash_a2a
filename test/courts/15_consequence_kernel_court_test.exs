@@ -74,7 +74,7 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
   alias AshA2A.ConsequenceKernel.IdentityBundle
   alias AshA2A.ConsequenceKernel.IdentityGuard
   alias AshA2A.ConsequenceKernel.IdentityVersion
-  alias AshA2A.ConsequenceKernel.KeyCustody.HmacSha256
+  alias AshA2A.ConsequenceKernel.KeyCustody.HmacSha512
   alias AshA2A.ConsequenceKernel.Ocel
   alias AshA2A.ConsequenceKernel.PreparedEffectStore
   alias AshA2A.ConsequenceKernel.PreparedEffectStore.Journal
@@ -100,7 +100,7 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
   alias AshA2A.Genesis.HeuristicQuarantine
   alias AshA2A.Genesis.Ingress
 
-  @key16 "0123456789abcdef"
+  @claim_key32 "0123456789abcdef0123456789abcdef"
   @key32 String.duplicate("k", 32)
   @other32 String.duplicate("z", 32)
 
@@ -204,18 +204,36 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
     # Claims.Subject
     {ClaimSubject, :bind,
      [
-       %{prepared_digest: "p", instance: %{subject_digest: "s"}},
-       %{prepared_digest: "p", subject_digest: "s"}
+       %{
+         prepared_digest: "sha512:" <> String.duplicate("a", 128),
+         instance: %{subject_digest: "sha512:" <> String.duplicate("b", 128)}
+       },
+       %{
+         prepared_digest: "sha512:" <> String.duplicate("a", 128),
+         subject_digest: "sha512:" <> String.duplicate("b", 128)
+       }
      ], :ok},
     {ClaimSubject, :bind,
      [
-       %{prepared_digest: "p", instance: %{subject_digest: "s"}},
-       %{prepared_digest: "p", subject_digest: "other"}
+       %{
+         prepared_digest: "sha512:" <> String.duplicate("a", 128),
+         instance: %{subject_digest: "sha512:" <> String.duplicate("b", 128)}
+       },
+       %{
+         prepared_digest: "sha512:" <> String.duplicate("a", 128),
+         subject_digest: "sha512:" <> String.duplicate("c", 128)
+       }
      ], {:error, :effect_claim_exact_subject_mismatch}},
     {ClaimSubject, :bind,
      [
-       %{prepared_digest: "p", instance: %{subject_digest: "s"}},
-       %{prepared_digest: "q", subject_digest: "s"}
+       %{
+         prepared_digest: "sha512:" <> String.duplicate("a", 128),
+         instance: %{subject_digest: "sha512:" <> String.duplicate("b", 128)}
+       },
+       %{
+         prepared_digest: "sha512:" <> String.duplicate("d", 128),
+         subject_digest: "sha512:" <> String.duplicate("b", 128)
+       }
      ], {:error, :effect_claim_exact_subject_mismatch}},
     {ClaimSubject, :bind, [%{}, %{}], {:error, :effect_claim_subject_invalid}},
     # Claims.Independent / Fence
@@ -223,11 +241,23 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
     {ClaimIndependent, :admit, ["same", "same"], {:error, :independent_effect_claim_required}},
     {ClaimIndependent, :admit, [1, "claim"], {:error, :independent_effect_claim_required}},
     {ClaimFence, :admit,
-     [%{request_claim: "r", effect_claim: "e", prepared_digest: "p", claimed_prepared_digest: "p"}],
-     :ok},
+     [
+       %{
+         request_claim: "r",
+         effect_claim: "e",
+         prepared_digest: "sha512:" <> String.duplicate("a", 128),
+         claimed_prepared_digest: "sha512:" <> String.duplicate("a", 128)
+       }
+     ], :ok},
     {ClaimFence, :admit,
-     [%{request_claim: "r", effect_claim: "e", prepared_digest: "p", claimed_prepared_digest: "q"}],
-     {:error, :prepared_digest_mismatch}},
+     [
+       %{
+         request_claim: "r",
+         effect_claim: "e",
+         prepared_digest: "sha512:" <> String.duplicate("a", 128),
+         claimed_prepared_digest: "sha512:" <> String.duplicate("d", 128)
+       }
+     ], {:error, :prepared_digest_mismatch}},
     {ClaimFence, :admit, [%{request_claim: "r"}], {:error, :claim_fence_refused}},
     {ClaimFence, :admit, [:junk], {:error, :claim_fence_refused}},
     # Claims.CrashWindow / Runtime.CrashWindow
@@ -247,7 +277,7 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
     {ClaimIdentity, :bind, ["r", nil, "p", "s"], {:error, :invalid_claim_identity}},
     # Claims.ReceiptChain
     {ClaimReceiptChain, :append, [:root, %{}], {:error, :invalid_receipt_chain}},
-    {ClaimReceiptChain, :append, ["sha256:root", :not_a_map], {:error, :invalid_receipt_chain}},
+    {ClaimReceiptChain, :append, ["sha512:root", :not_a_map], {:error, :invalid_receipt_chain}},
     {ClaimReceipt, :verify_chain, [:not_a_list], {:error, :receipt_chain_invalid}},
     # ReplayEvidence
     {ReplayEvidence, :derive, [%{claim_id: "c"}], {:error, :insufficient_replay_evidence}},
@@ -265,9 +295,9 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
     {IdentityGuard, :admit,
      [
        %{
-         request_id: "sha256:" <> String.duplicate("a", 64),
-         effect_id: "sha256:" <> String.duplicate("b", 64),
-         subject_digest: "sha256:" <> String.duplicate("c", 64)
+         request_id: "sha512:" <> String.duplicate("a", 128),
+         effect_id: "sha512:" <> String.duplicate("b", 128),
+         subject_digest: "sha512:" <> String.duplicate("c", 128)
        }
      ], :ok},
     {IdentityGuard, :admit,
@@ -281,7 +311,7 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
     {IdentityGuard, :admit, [%{}], {:error, :prepared_record_identity_mismatch}},
     {ExactSubject, :bind, ["subject", "subject"], :ok},
     {ExactSubject, :bind, ["subject", "projected"], {:error, :prepared_record_identity_mismatch}},
-    {ExactSubject, :admit, [%{"a" => 1}, "sha256:wrong"], {:error, :canonical_digest_mismatch}},
+    {ExactSubject, :admit, [%{"a" => 1}, "sha512:" <> String.duplicate("0", 128)], {:error, :canonical_digest_mismatch}},
     # Canonical + Migration (refusal tokens)
     {Canonical, :digest, [%{"a" => 1.5}], {:error, :canonical_float_forbidden}},
     {Canonical, :digest, [%{"a" => :an_atom}], {:error, :canonical_type_forbidden}},
@@ -291,7 +321,7 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
      {:error, :canonical_integer_out_of_range}},
     {Canonical, :digest, [%{"a" => <<255>>}], {:error, :canonical_invalid_utf8}},
     {Migration, :tagged_digest, [:not_binary, %{}], {:error, :canonical_schema_tag_required}},
-    {EffectIdentity, :derive, ["sha256:r", %{"x" => 1.5}], {:error, :canonical_float_forbidden}},
+    {EffectIdentity, :derive, ["sha512:" <> String.duplicate("0", 128), %{"x" => 1.5}], {:error, :canonical_float_forbidden}},
     {RequestIdentity, :derive, [%{"x" => 1.5}], {:error, :canonical_float_forbidden}},
     # Closure scalar policies
     {DispatcherPolicy, :classify, [:dispatch], :consequence},
@@ -345,7 +375,8 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
     {RefusalCodes, :known?, [:kernel_bypass], true},
     {RefusalCodes, :known?, [:not_a_registered_code], false},
     # Runtime identity/digest accessors
-    {PreparedDigest, :fetch, [%{prepared_digest: "sha256:abc"}], {:ok, "sha256:abc"}},
+    {PreparedDigest, :fetch, [%{prepared_digest: "sha512:" <> String.duplicate("a", 128)}],
+     {:ok, "sha512:" <> String.duplicate("a", 128)}},
     {PreparedDigest, :fetch, [%{prepared_digest: ""}], {:error, :prepared_digest_missing}},
     {PreparedDigest, :fetch, [%{}], {:error, :prepared_digest_missing}}
   ]
@@ -394,33 +425,36 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
     dir
   end
 
+  defp sha512_fixture(label),
+    do: "sha512:" <> Base.encode16(:crypto.hash(:sha512, label), case: :lower)
+
   defp claim_prepared(n, request \\ nil) do
     %{
-      prepared_digest: "sha256:prep-#{n}",
+      prepared_digest: sha512_fixture("prep-#{n}"),
       instance: %{
         request_id: request || "req-#{n}",
         effect_id: "eff-#{n}",
-        subject_digest: "sha256:subj-#{n}"
+        subject_digest: sha512_fixture("subj-#{n}")
       }
     }
   end
 
-  defp claim_opts(store), do: [claim_store: ClaimMemory, claim_store_handle: store, claim_key: @key16]
+  defp claim_opts(store), do: [claim_store: ClaimMemory, claim_store_handle: store, claim_key: @claim_key32]
 
   defp sealed_prepared(n) do
     %{
-      prepared_digest: "sha256:seal-#{n}",
+      prepared_digest: sha512_fixture("seal-#{n}"),
       instance: %{
-        request_id: "sha256:req-#{n}",
-        effect_id: "sha256:eff-#{n}",
-        subject_digest: "sha256:subj-#{n}"
+        request_id: sha512_fixture("req-#{n}"),
+        effect_id: sha512_fixture("eff-#{n}"),
+        subject_digest: sha512_fixture("subj-#{n}")
       },
       authority_epoch: 3,
       consequence_class: :change
     }
   end
 
-  defp seal_opts(key), do: [key_provider: HmacSha256, key_opts: [key: key]]
+  defp seal_opts(key), do: [key_provider: HmacSha512, key_opts: [key: key]]
 
   defp put_state(pstore, digest, state),
     do: assert(:ok = PreparedMemory.put(pstore, %{digest: digest, state: state}))
@@ -493,7 +527,7 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
     d1 = ReceiptDigest.digest([@raw])
     assert d1 == ReceiptDigest.digest([@raw])
     assert d1 != ReceiptDigest.digest([@kernel_edge])
-    assert d1 =~ ~r/\A[0-9a-f]{64}\z/
+    assert d1 =~ ~r/\Asha512:[0-9a-f]{128}\z/
   end
 
   test "closure exceptions are exact, unique and name their proving court; entry points pinned" do
@@ -526,7 +560,9 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
     assert d =~ ~r/\Asha256:[0-9a-f]{64}\z/
     assert {:ok, ^d} = Canonical.digest(%{"b" => [true, nil, "x"], "a" => 1})
 
-    assert {:ok, ^d} = Wire.digest(%{"a" => 1, "b" => [true, nil, "x"]})
+    assert {:ok, wd} = Wire.digest(%{"a" => 1, "b" => [true, nil, "x"]})
+    assert wd =~ ~r/\Asha512:[0-9a-f]{128}\z/
+    assert {:ok, ^wd} = Wire.digest(%{"b" => [true, nil, "x"], "a" => 1})
     assert {:ok, "{\"a\":1}"} = Wire.encode(%{"a" => 1})
 
     assert {:ok, tagged_a} = Migration.tagged_digest("tag.a", %{"v" => 1})
@@ -590,27 +626,35 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
     assert %MediationReceipt{admitted: false, refusal: :raw_effect_path} =
              MediationReceipt.refused(:change, :agent, :raw_effect_path)
 
-    assert %DispatchToken{exact_subject: "s", prepared_digest: "d"} = DispatchToken.mint("s", "d")
-    assert_raise FunctionClauseError, fn -> apply(DispatchToken, :mint, [:s, "d"]) end
+    digest = "sha512:" <> String.duplicate("d", 128)
 
-    prepared = %{prepared_digest: "sha256:d", instance: %{request_id: "r", effect_id: "e", subject_digest: "s"}}
+    assert %DispatchToken{exact_subject: "s", prepared_digest: ^digest} =
+             DispatchToken.mint("s", digest)
 
-    assert %RuntimeToken{request_id: "r", effect_id: "e", prepared_digest: "sha256:d", owner: :me} =
+    assert_raise FunctionClauseError, fn -> apply(DispatchToken, :mint, [:s, digest]) end
+
+    prepared = %{
+      prepared_digest: digest,
+      instance: %{request_id: "r", effect_id: "e", subject_digest: "s"}
+    }
+
+    assert %RuntimeToken{request_id: "r", effect_id: "e", prepared_digest: ^digest, owner: :me} =
              RuntimeToken.issue(prepared, :me)
 
     assert %{
              "ocel:type" => "SA2A.Consequence",
              "effect_id" => "e",
-             "prepared_digest" => "sha256:d",
+             "prepared_digest" => digest,
              "outcome" => "unknown_outcome",
              "subject_digest" => "s"
            } == Ocel.project(prepared, :unknown_outcome)
   end
 
   test "kernel receipt chain links to its predecessor" do
-    assert {:ok, a} = KernelReceiptChain.next("sha256:root", %{"n" => 1})
+    assert {:ok, a} = KernelReceiptChain.next("sha512:root", %{"n" => 1})
+    assert a =~ ~r/\Asha512:[0-9a-f]{128}\z/
     assert {:ok, b} = KernelReceiptChain.next(a, %{"n" => 1})
-    assert {:ok, ^a} = KernelReceiptChain.next("sha256:root", %{"n" => 1})
+    assert {:ok, ^a} = KernelReceiptChain.next("sha512:root", %{"n" => 1})
     assert a != b
   end
 
@@ -621,54 +665,58 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
       %{
         request_id: "req-#{n}",
         effect_id: "eff-#{n}",
-        prepared_digest: "sha256:prep-#{n}",
-        subject_digest: "sha256:subj-#{n}",
-        owner: self()
+        prepared_digest: sha512_fixture("prep-#{n}"),
+        subject_digest: sha512_fixture("subj-#{n}"),
+        owner: "worker-#{n}"
       },
-      @key16
+      @claim_key32
     )
   end
 
   test "claim authenticator: issue verifies; key, attrs and field tamper are refused" do
     assert {:ok, c} = issue_claim(1)
     assert c.state == :claimed
-    assert :ok = Authenticator.verify(c, @key16)
+    assert :ok = Authenticator.verify(c, @claim_key32)
 
-    assert {:ok, c_again} = ClaimIdentity.bind("req-1", "eff-1", "sha256:prep-1", "sha256:subj-1")
+    assert {:ok, c_again} =
+             ClaimIdentity.bind("req-1", "eff-1", sha512_fixture("prep-1"), sha512_fixture("subj-1"))
+
     assert c.claim_id == c_again
 
-    assert {:error, :effect_claim_authentication_failed} = Authenticator.verify(c, "fedcba9876543210")
-    assert {:error, :effect_claim_authentication_failed} = Authenticator.verify(%{c | effect_id: "other"}, @key16)
-    assert {:error, :effect_claim_authentication_failed} = Authenticator.verify(%{c | mac: "00"}, @key16)
-    assert {:error, :effect_claim_authentication_failed} = Authenticator.verify(:not_a_claim, @key16)
+    assert {:error, :effect_claim_authentication_failed} =
+             Authenticator.verify(c, "fedcba9876543210fedcba9876543210")
+    assert {:error, :effect_claim_authentication_failed} = Authenticator.verify(%{c | effect_id: "other"}, @claim_key32)
+    assert {:error, :effect_claim_authentication_failed} = Authenticator.verify(%{c | mac: "00"}, @claim_key32)
+    assert {:error, :effect_claim_authentication_failed} = Authenticator.verify(:not_a_claim, @claim_key32)
 
     # state is deliberately outside the MAC
-    assert :ok = Authenticator.verify(%{c | state: :completed}, @key16)
+    assert :ok = Authenticator.verify(%{c | state: :completed}, @claim_key32)
 
     assert {:error, :effect_claim_key_invalid} = Authenticator.issue(%{}, "short")
 
     assert {:error, :effect_claim_attrs_incomplete} =
-             Authenticator.issue(%{request_id: "r", effect_id: "e"}, @key16)
+             Authenticator.issue(%{request_id: "r", effect_id: "e"}, @claim_key32)
 
     assert {:error, :invalid_claim_identity} =
              Authenticator.issue(
                %{request_id: 1, effect_id: "e", prepared_digest: "p", subject_digest: "s", owner: :o},
-               @key16
+               @claim_key32
              )
   end
 
   test "claim receipts chain from the root; reorder and tamper break the chain" do
     assert {:ok, c} = issue_claim(2)
     assert {:ok, r1} = ClaimReceipt.build(c, :claimed)
-    assert r1["previous"] == "sha256:root"
+    assert r1["previous"] == "sha512:root"
     assert {:ok, r2} = ClaimReceipt.build(c, :doing, r1["chain_digest"])
 
-    assert :ok = ClaimReceipt.verify_chain([])
+    # Empty chain is refused fail-closed (zero evidenced links)
+    assert {:error, :receipt_chain_invalid} = ClaimReceipt.verify_chain([])
     assert :ok = ClaimReceipt.verify_chain([r1])
     assert :ok = ClaimReceipt.verify_chain([r1, r2])
     assert {:error, :receipt_chain_invalid} = ClaimReceipt.verify_chain([r2, r1])
     assert {:error, :receipt_chain_invalid} = ClaimReceipt.verify_chain([r1, %{r2 | "event" => "completed"}])
-    assert {:error, :receipt_chain_invalid} = ClaimReceipt.verify_chain([Map.put(r1, "chain_digest", "sha256:0")])
+    assert {:error, :receipt_chain_invalid} = ClaimReceipt.verify_chain([Map.put(r1, "chain_digest", sha512_fixture("tampered"))])
   end
 
   # -- claims protocol over a real claim store --------------------------------------------
@@ -676,7 +724,7 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
   test "claim protocol success path: claimed -> doing -> completed with a verifying chain",
        %{claims: store} do
     p = claim_prepared(10)
-    assert {:ok, ctx} = Protocol.claim(p, self(), claim_opts(store))
+    assert {:ok, ctx} = Protocol.claim(p, "worker-1", claim_opts(store))
     assert :ok = Protocol.begin_do(ctx)
     assert :ok = Protocol.record_outcome(ctx, {:ok, :applied})
 
@@ -691,31 +739,31 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
     replay = ReplayEvidence.derive(c)
     assert %{authority: :none, effect_id: "eff-10"} = replay
 
-    assert {:ok, :evidenced} = ClaimStanding.derive(c, rs, replay, :completed, @key16)
-    assert {:ok, :evidenced} = ClaimStanding.derive(c, rs, replay, :reconciled_completed, @key16)
+    assert {:ok, :evidenced} = ClaimStanding.derive(c, rs, replay, :completed, @claim_key32)
+    assert {:ok, :evidenced} = ClaimStanding.derive(c, rs, replay, :reconciled_completed, @claim_key32)
 
-    assert {:error, :standing_unknown_outcome} = ClaimStanding.derive(c, rs, replay, :unknown_outcome, @key16)
-    assert {:error, :standing_unknown_outcome} = ClaimStanding.derive(c, rs, replay, :reconciled_unknown, @key16)
-    assert {:error, :standing_not_established} = ClaimStanding.derive(c, rs, replay, :doing, @key16)
+    assert {:error, :standing_unknown_outcome} = ClaimStanding.derive(c, rs, replay, :unknown_outcome, @claim_key32)
+    assert {:error, :standing_unknown_outcome} = ClaimStanding.derive(c, rs, replay, :reconciled_unknown, @claim_key32)
+    assert {:error, :standing_not_established} = ClaimStanding.derive(c, rs, replay, :doing, @claim_key32)
 
     assert {:error, :replay_evidence_mismatch} =
-             ClaimStanding.derive(c, rs, %{replay | effect_id: "forged"}, :completed, @key16)
+             ClaimStanding.derive(c, rs, %{replay | effect_id: "forged"}, :completed, @claim_key32)
 
     assert {:error, :effect_claim_authentication_failed} =
-             ClaimStanding.derive(c, rs, replay, :completed, "fedcba9876543210")
+             ClaimStanding.derive(c, rs, replay, :completed, "fedcba9876543210fedcba9876543210")
 
     tampered = [Map.put(hd(rs), "event", "completed") | tl(rs)]
-    assert {:error, :receipt_chain_invalid} = ClaimStanding.derive(c, tampered, replay, :completed, @key16)
+    assert {:error, :receipt_chain_invalid} = ClaimStanding.derive(c, tampered, replay, :completed, @claim_key32)
   end
 
   test "claim protocol refuses duplicates and leaves the first claim untouched", %{claims: store} do
     p = claim_prepared(11)
-    assert {:ok, ctx} = Protocol.claim(p, self(), claim_opts(store))
+    assert {:ok, ctx} = Protocol.claim(p, "worker-1", claim_opts(store))
 
-    assert {:error, :effect_claim_duplicate} = Protocol.claim(p, self(), claim_opts(store))
+    assert {:error, :effect_claim_duplicate} = Protocol.claim(p, "worker-1", claim_opts(store))
 
     other_request = claim_prepared(11, "req-11-other")
-    assert {:error, :effect_already_claimed} = Protocol.claim(other_request, self(), claim_opts(store))
+    assert {:error, :effect_already_claimed} = Protocol.claim(other_request, "worker-1", claim_opts(store))
 
     assert {:ok, %{state: :claimed}} = ClaimMemory.fetch(store, ctx.claim_id)
     assert {:ok, [%{"event" => "claimed"}]} = Protocol.receipts(ctx)
@@ -724,19 +772,19 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
   test "claim protocol refuses weak configuration and records nothing", %{claims: store} do
     p = claim_prepared(12)
 
-    assert {:error, :independent_effect_claim_store_required} = Protocol.claim(p, self(), [])
+    assert {:error, :independent_effect_claim_store_required} = Protocol.claim(p, "worker-1", [])
 
     short = Keyword.put(claim_opts(store), :claim_key, "short")
-    assert {:error, :independent_effect_claim_store_required} = Protocol.claim(p, self(), short)
+    assert {:error, :independent_effect_claim_store_required} = Protocol.claim(p, "worker-1", short)
 
     no_store = Keyword.delete(claim_opts(store), :claim_store)
-    assert {:error, :independent_effect_claim_store_required} = Protocol.claim(p, self(), no_store)
+    assert {:error, :independent_effect_claim_store_required} = Protocol.claim(p, "worker-1", no_store)
 
     assert :not_found = ClaimMemory.fetch_effect(store, "eff-12")
   end
 
   test "begin_do twice and wrong-state outcomes are refused; state is unchanged", %{claims: store} do
-    assert {:ok, ctx} = Protocol.claim(claim_prepared(13), self(), claim_opts(store))
+    assert {:ok, ctx} = Protocol.claim(claim_prepared(13), "worker-1", claim_opts(store))
 
     assert {:error, :effect_claim_transition_refused} = Protocol.record_outcome(ctx, {:ok, 1})
     assert {:ok, %{state: :claimed}} = ClaimMemory.fetch(store, ctx.claim_id)
@@ -749,7 +797,7 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
              ClaimMemory.transition(store, ctx.claim_id, :claimed, :doing)
 
     assert {:error, :effect_claim_not_found} =
-             Protocol.fetch_verified(%{store: ClaimMemory, server: store, key: @key16, claim_id: "nope"})
+             Protocol.fetch_verified(%{store: ClaimMemory, server: store, key: @claim_key32, claim_id: "nope"})
 
     assert {:error, :effect_claim_not_found} =
              ClaimMemory.append_receipt(store, "nope", %{"x" => 1})
@@ -762,7 +810,7 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
           {21, :observed_not_applied, :reconciled_not_applied, :ok},
           {22, :inconclusive, :reconciled_unknown, {:error, :retry_not_admitted}}
         ] do
-      assert {:ok, ctx} = Protocol.claim(claim_prepared(n), self(), claim_opts(store))
+      assert {:ok, ctx} = Protocol.claim(claim_prepared(n), "worker-1", claim_opts(store))
       assert :ok = Protocol.begin_do(ctx)
       assert :ok = Protocol.record_outcome(ctx, {:error, :boom})
 
@@ -780,7 +828,7 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
       assert List.last(rs)["event"] == Atom.to_string(expected_state)
     end
 
-    assert {:ok, ctx} = Protocol.claim(claim_prepared(23), self(), claim_opts(store))
+    assert {:ok, ctx} = Protocol.claim(claim_prepared(23), "worker-1", claim_opts(store))
     assert {:error, :reconciliation_requires_unknown_outcome} = Protocol.recover(ctx, :observed_applied)
     assert {:ok, %{state: :claimed}} = ClaimMemory.fetch(store, ctx.claim_id)
   end
@@ -788,10 +836,10 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
   test "RED WITNESS: a forged claim MAC is refused on every protocol step and state is unchanged",
        %{claims: store} do
     assert {:ok, genuine} = issue_claim(30)
-    forged = %{genuine | mac: String.duplicate("0", 64)}
+    forged = %{genuine | mac: String.duplicate("0", 128)}
     assert :ok = ClaimMemory.put(store, forged)
 
-    ctx = %{store: ClaimMemory, server: store, key: @key16, claim_id: forged.claim_id}
+    ctx = %{store: ClaimMemory, server: store, key: @claim_key32, claim_id: forged.claim_id}
 
     assert {:error, :effect_claim_authentication_failed} = Protocol.fetch_verified(ctx)
     assert {:error, :effect_claim_authentication_failed} = Protocol.begin_do(ctx)
@@ -881,7 +929,7 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
     digest = prepared.prepared_digest
 
     assert :ok = PreparedEffectStore.prepare(pstore, prepared, seal_opts(@key32))
-    assert {:ok, %{state: :prepared, digest: ^digest, bytes: bytes, tag: "hmac-sha256:" <> _}} =
+    assert {:ok, %{state: :prepared, digest: ^digest, bytes: bytes, tag: "hmac-sha512:" <> _}} =
              PreparedMemory.fetch(pstore, digest)
 
     assert bytes =~ PreparedRecordCodec.schema()
@@ -893,7 +941,7 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
     assert {:error, :prepared_key_unavailable} =
              PreparedEffectStore.prepare(pstore, sealed_prepared(2), seal_opts("short"))
 
-    assert :not_found = PreparedMemory.fetch(pstore, "sha256:seal-2")
+    assert :not_found = PreparedMemory.fetch(pstore, sha512_fixture("seal-2"))
 
     assert {:error, :canonical_float_forbidden} =
              PreparedEffectStore.prepare(
@@ -903,23 +951,31 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
              )
 
     assert {:ok, b1} = PreparedRecordCodec.encode(prepared)
-    assert {:ok, b2} = PreparedRecordCodec.encode(%{prepared | prepared_digest: "sha256:other"})
+    assert {:ok, b2} = PreparedRecordCodec.encode(%{prepared | prepared_digest: sha512_fixture("other")})
     assert b1 != b2
   end
 
   test "hmac key custody: tag format, verify, tamper and missing key" do
-    {:ok, tag} = HmacSha256.mac("payload", key: @key32)
+    {:ok, tag} = HmacSha512.mac("payload", key: @key32)
 
-    expected = "hmac-sha256:" <> Base.encode16(:crypto.mac(:hmac, :sha256, @key32, "payload"), case: :lower)
+    expected = "hmac-sha512:" <> Base.encode16(:crypto.mac(:hmac, :sha512, @key32, "payload"), case: :lower)
     assert tag == expected
+    assert byte_size(tag) == 12 + 128
 
-    assert :ok = HmacSha256.verify("payload", tag, key: @key32)
-    assert {:error, :prepared_authentication_failed} = HmacSha256.verify("payload!", tag, key: @key32)
-    assert {:error, :prepared_authentication_failed} = HmacSha256.verify("payload", tag, key: @other32)
-    assert {:error, :prepared_key_unavailable} = HmacSha256.mac("payload", key: "short")
-    assert {:error, :prepared_key_unavailable} = HmacSha256.mac("payload", [])
-    # verify folds every failure (including an unusable key) into authentication failure
-    assert {:error, :prepared_authentication_failed} = HmacSha256.verify("payload", tag, key: 5)
+    assert :ok = HmacSha512.verify("payload", tag, key: @key32)
+    assert {:error, :prepared_authentication_failed} = HmacSha512.verify("payload!", tag, key: @key32)
+    assert {:error, :prepared_authentication_failed} = HmacSha512.verify("payload", tag, key: @other32)
+
+    # Red Witness: reject legacy hmac-sha256 and truncated 64-hex hmac-sha512 tags
+    legacy_tag = "hmac-sha256:" <> Base.encode16(:crypto.mac(:hmac, :sha256, @key32, "payload"), case: :lower)
+    truncated_tag = binary_part(tag, 0, 12 + 64)
+    assert {:error, :prepared_authentication_failed} = HmacSha512.verify("payload", legacy_tag, key: @key32)
+    assert {:error, :prepared_authentication_failed} = HmacSha512.verify("payload", truncated_tag, key: @key32)
+
+    assert {:error, :prepared_key_unavailable} = HmacSha512.mac("payload", key: "short")
+    assert {:error, :prepared_key_unavailable} = HmacSha512.mac("payload", [])
+    # verify preserves :prepared_key_unavailable when key is missing or unusable
+    assert {:error, :prepared_key_unavailable} = HmacSha512.verify("payload", tag, key: 5)
   end
 
   # -- runtime stages over a real prepared store ------------------------------------------
@@ -928,65 +984,70 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
        %{prepared: pstore} do
     handle = StoreHandle.new(PreparedMemory, pstore)
 
-    p1 = %{prepared_digest: "rt-1"}
+    rt1 = "sha512:" <> String.duplicate("1", 128)
+    rt2 = "sha512:" <> String.duplicate("2", 128)
+    rt3 = "sha512:" <> String.duplicate("3", 128)
+    rt4 = "sha512:" <> String.duplicate("4", 128)
+
+    p1 = %{prepared_digest: rt1}
     assert :ok = PrepareStage.run(handle, p1)
     assert {:error, :prepared_duplicate} = PrepareStage.run(handle, p1)
     assert {:error, :prepared_digest_missing} = PrepareStage.run(handle, %{})
-    assert stored_state(pstore, "rt-1") == :prepared
+    assert stored_state(pstore, rt1) == :prepared
 
     assert :ok = ReleaseStage.release(handle, p1, :prepared)
-    assert stored_state(pstore, "rt-1") == :released
+    assert stored_state(pstore, rt1) == :released
 
     # a release request from a state that is not the stored one is refused
-    p2 = %{prepared_digest: "rt-2"}
+    p2 = %{prepared_digest: rt2}
     assert :ok = PrepareStage.run(handle, p2)
-    assert :ok = PreparedMemory.transition(pstore, "rt-2", :prepared, :claimed)
-    assert :ok = PreparedMemory.transition(pstore, "rt-2", :claimed, :applying)
+    assert :ok = PreparedMemory.transition(pstore, rt2, :prepared, :claimed)
+    assert :ok = PreparedMemory.transition(pstore, rt2, :claimed, :applying)
     assert {:error, :prepared_transition_refused} = ReleaseStage.release(handle, p2, :claimed)
     assert {:error, {:release_after_apply_forbidden, :applying}} = ReleaseStage.release(handle, p2, :applying)
     assert {:error, :prepared_digest_missing} = ReleaseStage.release(handle, %{}, :prepared)
-    assert stored_state(pstore, "rt-2") == :applying
+    assert stored_state(pstore, rt2) == :applying
 
     assert {:ok, :value} = OutcomeStage.persist(handle, p2, {:ok, :value})
-    assert stored_state(pstore, "rt-2") == :completed
+    assert stored_state(pstore, rt2) == :completed
     assert {:error, :prepared_transition_refused} = OutcomeStage.persist(handle, p2, {:ok, :again})
     assert {:error, :prepared_digest_missing} = OutcomeStage.persist(handle, %{}, {:ok, :x})
 
-    for {n, result, expected} <- [
-          {3, {:unknown, :timeout}, {:unknown, :timeout}},
-          {4, {:error, :refused_by_peer}, {:unknown, {:effector_error_after_apply_boundary, :refused_by_peer}}}
+    for {digest, result, expected} <- [
+          {rt3, {:unknown, :timeout}, {:unknown, :timeout}},
+          {rt4, {:error, :refused_by_peer}, {:unknown, {:effector_error_after_apply_boundary, :refused_by_peer}}}
         ] do
-      p = %{prepared_digest: "rt-#{n}"}
+      p = %{prepared_digest: digest}
       assert :ok = PrepareStage.run(handle, p)
-      assert :ok = PreparedMemory.transition(pstore, "rt-#{n}", :prepared, :claimed)
-      assert :ok = PreparedMemory.transition(pstore, "rt-#{n}", :claimed, :applying)
+      assert :ok = PreparedMemory.transition(pstore, digest, :prepared, :claimed)
+      assert :ok = PreparedMemory.transition(pstore, digest, :claimed, :applying)
       assert expected == OutcomeStage.persist(handle, p, result)
-      assert stored_state(pstore, "rt-#{n}") == :unknown_outcome
+      assert stored_state(pstore, digest) == :unknown_outcome
 
-      assert {:error, {:invalid_reconciliation, :retry}} = ReconciliationStage.reconcile(handle, "rt-#{n}", :retry)
-      assert stored_state(pstore, "rt-#{n}") == :unknown_outcome
+      assert {:error, {:invalid_reconciliation, :retry}} = ReconciliationStage.reconcile(handle, digest, :retry)
+      assert stored_state(pstore, digest) == :unknown_outcome
     end
 
-    assert :ok = ReconciliationStage.reconcile(handle, "rt-3", :reconciled)
-    assert stored_state(pstore, "rt-3") == :reconciled
-    assert :ok = ReconciliationStage.reconcile(handle, "rt-4", :compensated)
-    assert stored_state(pstore, "rt-4") == :compensated
+    assert :ok = ReconciliationStage.reconcile(handle, rt3, :reconciled)
+    assert stored_state(pstore, rt3) == :reconciled
+    assert :ok = ReconciliationStage.reconcile(handle, rt4, :compensated)
+    assert stored_state(pstore, rt4) == :compensated
 
     # reconcile is only legal out of unknown_outcome
-    assert {:error, :prepared_transition_refused} = ReconciliationStage.reconcile(handle, "rt-2", :reconciled)
-    assert stored_state(pstore, "rt-2") == :completed
+    assert {:error, :prepared_transition_refused} = ReconciliationStage.reconcile(handle, rt2, :reconciled)
+    assert stored_state(pstore, rt2) == :completed
   end
 
   # -- durable stores on a real filesystem ------------------------------------------------
 
   test "prepared journal refuses volatile dirs and weak keys; persists real state" do
-    provider = {HmacSha256, [key: @key32]}
+    provider = {HmacSha512, [key: @key32]}
 
     assert {:error, :journal_dir_not_durable} = Journal.open("/tmp/c15_journal", provider)
     assert {:error, :journal_dir_not_durable} = Journal.open(nil, provider)
     dir = fresh_dir()
     assert {:error, :journal_key_missing} = Journal.open(dir, nil)
-    assert {:error, :prepared_key_unavailable} = Journal.open(dir, {HmacSha256, [key: "short"]})
+    assert {:error, :prepared_key_unavailable} = Journal.open(dir, {HmacSha512, [key: "short"]})
 
     assert {:ok, h} = Journal.open(dir, provider)
     assert Journal.durable?()
@@ -1133,7 +1194,7 @@ defmodule AshA2A.Courts.ConsequenceKernelCourtTest do
   end
 
   test "cross-compartment proof path: bounded envelope admits, oversized envelope refuses AND is held" do
-    proof = String.duplicate("ab", 64)
+    proof = "sha512:" <> String.duplicate("ab", 64)
     bounded = %{earl_outcome: :passed, proof_digest: proof, proof_envelope: String.duplicate("x", 768)}
 
     # Positive: an exactly-768-byte envelope rides through certification.
