@@ -58,7 +58,8 @@ defmodule AshA2A.Execution.PPlan do
   ## Boundary (named honestly, nothing faked)
 
     * Dispatch and resume are gated by `admit/3` (kill switch, lease,
-      conservation) before any engine call. The plan steps executed inside the
+      conservation, and — when `:finops` is configured — FinOps budget
+      authorization) before any engine call. The plan steps executed inside the
       durable run are host-admitted plan bindings (`AshPPlan.Realization`), not
       Ash skills — the CommandBus receipt-store replay claim does not apply
       inside a plan run. Coordination evidence is the
@@ -146,7 +147,9 @@ defmodule AshA2A.Execution.PPlan do
   Admission fence in front of every dispatch AND resume on this path.
 
   Delegates to `AshA2A.CommandBus.admit_gates/2`, so the kill switch, two-port
-  lease and conservation gates are the same code `run/4` uses (no local copy).
+  lease and conservation gates are the same code `run/4` uses (no local copy),
+  and — when `Application.get_env(:ash_a2a, :finops)` is configured (not
+  `nil`/`false`) — authorizes against `AshA2A.FinOps.BudgetEnforcer.authorize/3`.
   Returns `:ok` or `{:error, {:admission_refused, code, detail}}`; on refusal no
   engine call is made.
 
@@ -155,7 +158,7 @@ defmodule AshA2A.Execution.PPlan do
   """
   @spec admit(String.t(), AshA2A.Protocol.Message.t(), keyword()) ::
           :ok | {:error, {:admission_refused, atom(), term()}}
-  def admit(task_id, %AshA2A.Protocol.Message{}, opts) when is_binary(task_id) do
+  def admit(task_id, %AshA2A.Protocol.Message{} = message, opts) when is_binary(task_id) do
     lease = Keyword.get(opts, :lease)
 
     cond do
@@ -180,18 +183,58 @@ defmodule AshA2A.Execution.PPlan do
               :lease_public_key,
               :rdf_state,
               :conservation,
+              :alg,
+              :profile,
               :refuse_replay,
               :store,
               :store_opts
             ])
 
-          case AshA2A.CommandBus.admit_gates(command, gate_opts) do
-            :ok -> :ok
-            {:error, refusal} -> to_refusal(refusal)
+          with :ok <- admit_command_gates(command, gate_opts),
+               :ok <- admit_finops_gate(message, opts) do
+            :ok
           end
         end
     end
   end
+
+  defp admit_command_gates(command, gate_opts) do
+    case AshA2A.CommandBus.admit_gates(command, gate_opts) do
+      :ok -> :ok
+      {:error, refusal} -> to_refusal(refusal)
+    end
+  end
+
+  defp admit_finops_gate(%AshA2A.Protocol.Message{metadata: metadata}, opts) do
+    case Application.get_env(:ash_a2a, :finops) do
+      v when v in [nil, false] ->
+        :ok
+
+      conf ->
+        store = finops_store(conf)
+        request = metadata
+        estimate = Keyword.get(opts, :estimated_tokens, 0)
+
+        try do
+          case AshA2A.FinOps.BudgetEnforcer.authorize(store, request, estimated_tokens: estimate) do
+            {:ok, _chargeback_tag} -> :ok
+            {:error, refusal} -> to_refusal(refusal)
+          end
+        catch
+          :exit, reason
+          when reason != :shutdown and not (is_tuple(reason) and elem(reason, 0) == :shutdown) ->
+            refuse(:missing_evidence, %{reason: :budget_store_unavailable, detail: reason})
+        end
+    end
+  end
+
+  defp finops_store(conf) when is_list(conf),
+    do: Keyword.get(conf, :budget_store, AshA2A.FinOps.BudgetStore)
+
+  defp finops_store(conf) when is_map(conf),
+    do: Map.get(conf, :budget_store, AshA2A.FinOps.BudgetStore)
+
+  defp finops_store(_conf), do: AshA2A.FinOps.BudgetStore
 
   defp to_refusal(%{code: :refused_lease, mask: mask}),
     do: refuse(:refused_lease, %{mask: mask})
@@ -216,10 +259,12 @@ defmodule AshA2A.Execution.PPlan do
        AshA2A.Command.new(capability_id,
          agent_id: agent,
          principal_id: principal,
-         task_id: task_id
+         task_id: task_id,
+         semantic_subject: Keyword.get(opts, :semantic_subject)
        )}
     else
-      _ -> refuse(:invalid_command_input, :command_identity_missing)
+      false -> refuse(:invalid_command_input, :command_identity_missing)
+      nil -> refuse(:invalid_command_input, :command_identity_missing)
     end
   rescue
     _ -> refuse(:invalid_command_input, :command_identity_invalid)

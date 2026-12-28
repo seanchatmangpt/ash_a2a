@@ -5,7 +5,7 @@
 defmodule AshA2A.Courts.CommandBusAdmissionCourtTest do
   @moduledoc """
   Court C04: real `AshA2A.CommandBus.run/4` admission, real `KillSwitch`
-  GenServer, real Ed25519 leases, real `ReceiptStore.Memory`, real ETS-backed
+  GenServer, real ML-DSA-87 leases, real `ReceiptStore.Memory`, real ETS-backed
   `Item` resource. Every refusal is paired with an admitted control over the
   same command shape (RED WITNESS: the gate discriminates, it does not just
   refuse everything), and every refusal asserts that no state changed (no
@@ -22,12 +22,19 @@ defmodule AshA2A.Courts.CommandBusAdmissionCourtTest do
 
   import AshA2A.Test.MessageHelpers
 
+  alias AshA2A.Authority.Broker.InMemory
   alias AshA2A.Authority.Lease
   alias AshA2A.{Authority, Command, CommandBus, Identity, KillSwitch, ReceiptStore}
   alias AshA2A.Execution.PPlan
   alias AshA2A.Test.Fixture.{Item, ItemDomain}
 
   @capability "AshA2A.Test.Fixture.Item.create"
+  @court_graph_digest "sha512:" <> String.duplicate("01", 64)
+  @court_subject %AshA2A.SemanticSubject{
+    graph_digest: @court_graph_digest,
+    projection_digest: @court_graph_digest,
+    manufacturer_digest: @court_graph_digest
+  }
 
   setup do
     # No app-env mutation: this court never forces a receipt-commit failure, so
@@ -46,7 +53,8 @@ defmodule AshA2A.Courts.CommandBusAdmissionCourtTest do
 
     authority =
       Keyword.get_lazy(opts, :authority, fn ->
-        Authority.new(principal, @capability, token_id: unique("tok"))
+        {:ok, issued} = InMemory.issue(principal, @capability, token_id: unique("tok"))
+        issued
       end)
 
     Command.new(@capability,
@@ -67,7 +75,7 @@ defmodule AshA2A.Courts.CommandBusAdmissionCourtTest do
 
   defp count(label), do: Enum.count(labels(), &(&1 == label))
 
-  defp keypair, do: :crypto.generate_key(:eddsa, :ed25519)
+  defp keypair, do: :crypto.generate_key(:mldsa87, [])
 
   defp lease_command(label) do
     Command.new(@capability,
@@ -75,6 +83,7 @@ defmodule AshA2A.Courts.CommandBusAdmissionCourtTest do
       agent_id: "court-agent",
       principal_id: "lease-principal",
       task_id: unique("task"),
+      semantic_subject: @court_subject,
       input: %{label: label}
     )
   end
@@ -82,8 +91,8 @@ defmodule AshA2A.Courts.CommandBusAdmissionCourtTest do
   defp lease_command_with_authority(label) do
     base = lease_command(label)
 
-    authority =
-      Authority.new(Identity.principal("lease-principal"), @capability, token_id: unique("tok"))
+    {:ok, authority} =
+      InMemory.issue(Identity.principal("lease-principal"), @capability, token_id: unique("tok"))
 
     %{base | authority: authority}
   end
@@ -289,7 +298,7 @@ defmodule AshA2A.Courts.CommandBusAdmissionCourtTest do
          %{store_opts: store_opts} do
       label = unique("effect-dedup")
       principal = Identity.principal(unique("subject"))
-      authority = Authority.new(principal, @capability, token_id: unique("tok"))
+      {:ok, authority} = InMemory.issue(principal, @capability, token_id: unique("tok"))
 
       build = fn id ->
         Command.new(@capability,
@@ -356,6 +365,7 @@ defmodule AshA2A.Courts.CommandBusAdmissionCourtTest do
         capability_id: @capability,
         agent_id: "court-agent",
         principal_id: "lease-principal",
+        semantic_subject: @court_subject,
         lease_public_key: pub
       ]
 
@@ -363,7 +373,8 @@ defmodule AshA2A.Courts.CommandBusAdmissionCourtTest do
         Command.new(@capability,
           agent_id: "court-agent",
           principal_id: "lease-principal",
-          task_id: task_id
+          task_id: task_id,
+          semantic_subject: @court_subject
         )
 
       {:ok, valid} = cmd |> Lease.for_command() |> Lease.sign(priv)
@@ -450,8 +461,7 @@ defmodule AshA2A.Courts.CommandBusAdmissionCourtTest do
     end
 
     test "exactly one wins; the other is task_generation_mismatch (-32010) and appends nothing" do
-      agent = :"c04_gen_agent_#{System.unique_integer([:positive])}"
-      start_supervised!({AshA2A.Test.EventJournalFixture.Agent, name: agent})
+      agent = start_supervised!({AshA2A.Test.EventJournalFixture.Agent, name: nil})
 
       plug =
         ProtocolPlug.init(
