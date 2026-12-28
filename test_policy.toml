@@ -4,7 +4,7 @@ repo = "ash_a2a"
 enforcement = "fail_closed"
 
 [budgets]
-max_test_files = 20
+max_test_files = 24
 max_suite_wall_clock_ms = 5000
 max_excluded_tests = 0
 max_skipped_tests = 0

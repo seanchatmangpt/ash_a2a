@@ -93,7 +93,7 @@ defmodule AshA2A.Courts.Fixtures.GraphLaw do
         "name" => "fixture.wasm",
         "bytes" => byte_size(bytes),
         "sha256" => sha256_hex(bytes),
-        "blake3" => nil
+        "sha512" => AshA2A.GraphLaw.Manifest.sha512_hex(bytes)
       }
     }
   end

@@ -40,6 +40,7 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
   alias AshA2A.Test.Fixture.{Item, ItemDomain}
 
   @workers 6
+  @worker_names {:chaos_w0, :chaos_w1, :chaos_w2, :chaos_w3, :chaos_w4, :chaos_w5}
   @workload 24
   @terminals [:completed, :failed, :canceled]
   @capability "AshA2A.Test.Fixture.Item.create"
@@ -121,9 +122,11 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
     # Warm every lazily created process-global table (Ash ETS data layer,
     # receipt outbox, ...) with one full CommandBus run so the per-test ETS
     # baseline is stable.
-    warm = :"chaos_warm_#{System.unique_integer([:positive])}"
+    warm = :chaos_warm
+    warm_broker = :chaos_warm_broker
     start_supervised!({AshA2A.ReceiptStore.Memory, name: warm})
-    {:ok, _} = command_run("warmup-#{System.unique_integer([:positive])}", warm)
+    start_supervised!(%{id: :chaos_warm_broker, start: {InMemory, :start_link, [[name: warm_broker]]}})
+    {:ok, _} = command_run("warmup-#{System.unique_integer([:positive])}", warm, warm_broker)
     :ok
   end
 
@@ -133,9 +136,9 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
 
     names = %{
       ns: n,
-      store: :"chaos_tasks_#{n}",
-      receipts: :"chaos_receipts_#{n}",
-      broker: :"chaos_broker_#{n}",
+      store: :chaos_tasks,
+      receipts: :chaos_receipts,
+      broker: :chaos_broker,
       principal: Identity.principal("chaos-#{n}")
     }
 
@@ -155,9 +158,16 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
     Map.merge(names, %{sup: sup, baseline: baseline})
   end
 
-  defp command_run(label, receipts) do
+  defp command_run(label, receipts, broker \\ nil) do
     principal = Identity.principal("chaos-run-#{label}")
-    authority = Authority.new(principal, @capability, token_id: "auth-#{label}")
+
+    authority =
+      if broker do
+        {:ok, auth} = InMemory.issue(principal, @capability, name: broker, token_id: "auth-#{label}")
+        auth
+      else
+        Authority.new(principal, @capability, token_id: "auth-#{label}")
+      end
 
     command =
       Command.new(@capability,
@@ -168,9 +178,12 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
         input: %{label: label}
       )
 
-    CommandBus.run(command, data_message(%{"label" => label}), Item,
-      store_opts: [name: receipts]
-    )
+    opts =
+      if broker,
+        do: [store_opts: [name: receipts], authority_broker: {InMemory, name: broker}],
+        else: [store_opts: [name: receipts]]
+
+    CommandBus.run(command, data_message(%{"label" => label}), Item, opts)
   end
 
   defp items_with_prefix(prefix) do
@@ -187,10 +200,12 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
     }
   end
 
+  defp worker_name(index), do: elem(@worker_names, index)
+
   defp worker_opts(ctx, index) do
     %{
       index: index,
-      name: :"chaos_w#{ctx.ns}_#{index}",
+      name: worker_name(index),
       ns: ctx.ns,
       store: ctx.store,
       broker: ctx.broker,
@@ -215,7 +230,7 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
     workload =
       Task.async(fn ->
         1..@workload
-        |> Task.async_stream(&command_run("#{prefix}#{&1}", ctx.receipts),
+        |> Task.async_stream(&command_run("#{prefix}#{&1}", ctx.receipts, ctx.broker),
           max_concurrency: @workload,
           timeout: 30_000
         )
@@ -247,7 +262,7 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
       assert_receive {:done, ^index, new_pid, :recovered}, 5_000
       refute new_pid == pid
       assert Process.alive?(new_pid)
-      assert Process.whereis(:"chaos_w#{ctx.ns}_#{index}") == new_pid
+      assert Process.whereis(worker_name(index)) == new_pid
     end
 
     for {index, pid} <- midflight, index not in [0, 1] do
@@ -612,13 +627,14 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
     end
 
     test "tampered digest chain refuses through the same public verifier as the positive (RED WITNESS)" do
-      events = Enum.map(1..8, &:erlang.term_to_binary({:burnin_event, &1}))
+      events = Enum.map(1..8, &:erlang.term_to_binary({:burnin_event, &1}, [:deterministic]))
 
       chain = AshA2A.BurnIn.Soak.digest_chain(events)
       assert {:ok, %{links_verified: 8}} = AshA2A.BurnIn.Soak.verify_chain(chain)
 
       # Flip one event: verification refuses at the carrying link.
-      flipped_event = List.update_at(chain, 3, &%{&1 | event: :erlang.term_to_binary(:tampered)})
+      flipped_event =
+        List.update_at(chain, 3, &%{&1 | event: :erlang.term_to_binary(:tampered, [:deterministic])})
 
       assert {:error, %{reason: :canonical_digest_mismatch, index: 4}} =
                AshA2A.BurnIn.Soak.verify_chain(flipped_event)

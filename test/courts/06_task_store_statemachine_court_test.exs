@@ -45,7 +45,7 @@ defmodule AshA2A.Courts.TaskStoreStateMachineCourtTest do
   end
 
   defp start_ets do
-    name = :"c06_ets_#{System.unique_integer([:positive])}"
+    name = :c06_ets
 
     start_supervised!(
       Supervisor.child_spec({AshA2A.Protocol.TaskStore.ETS, [name: name]}, id: {:c06, name})
@@ -56,13 +56,14 @@ defmodule AshA2A.Courts.TaskStoreStateMachineCourtTest do
 
   defp start_ekv do
     id = System.unique_integer([:positive])
-    name = :"c06_ekv_#{id}"
+    name = :c06_ekv
     dir = Path.join(System.tmp_dir!(), "c06_ekv_#{id}")
     File.rm_rf!(dir)
+    File.mkdir_p!(dir)
     on_exit(fn -> File.rm_rf!(dir) end)
 
     start_supervised!(
-      Supervisor.child_spec(AshA2A.TaskStore.Ekv.child_spec(name: name, data_dir: dir),
+      Supervisor.child_spec(AshA2A.TaskStore.Ekv.child_spec(name: name, data_dir: dir, shards: 1),
         id: {:c06, name}
       )
     )
@@ -104,18 +105,18 @@ defmodule AshA2A.Courts.TaskStoreStateMachineCourtTest do
       assert before.status.state == terminal
 
       for generation <- [4, 99] do
-        assert {:error, _} = store.put(ref, task(tid, :working, generation))
+        assert {:error, :terminal_immutable} = store.put(ref, task(tid, :working, generation))
       end
 
       {:ok, after_attack} = store.get(ref, tid)
-      assert :erlang.term_to_binary(after_attack) == :erlang.term_to_binary(before)
+      assert :erlang.term_to_binary(after_attack, [:deterministic]) == :erlang.term_to_binary(before, [:deterministic])
     end
 
     # The terminal task from the legal path is also immutable.
     {:ok, done} = store.get(ref, id)
-    assert {:error, _} = store.put(ref, task(id, :working, 6))
+    assert {:error, :terminal_immutable} = store.put(ref, task(id, :working, 6))
     assert {:ok, same} = store.get(ref, id)
-    assert :erlang.term_to_binary(same) == :erlang.term_to_binary(done)
+    assert :erlang.term_to_binary(same, [:deterministic]) == :erlang.term_to_binary(done, [:deterministic])
   end
 
   defp start_backend(:ets), do: start_ets()
@@ -136,7 +137,7 @@ defmodule AshA2A.Courts.TaskStoreStateMachineCourtTest do
 
   defp bytes_at(store, ref, id) do
     {:ok, row} = store.get(ref, id)
-    :erlang.term_to_binary(row)
+    :erlang.term_to_binary(row, [:deterministic])
   end
 
   for backend <- [:ets, :ekv] do
@@ -486,9 +487,10 @@ defmodule AshA2A.Courts.TaskStoreStateMachineCourtTest do
                } = attestation
 
         # a pure function of its inputs: term-identical across calls
-        assert :erlang.term_to_binary(attestation) ==
+        assert :erlang.term_to_binary(attestation, [:deterministic]) ==
                  :erlang.term_to_binary(
-                   Exclusion.excluded_tick_attestation(1_700_000_300, span, :span)
+                   Exclusion.excluded_tick_attestation(1_700_000_300, span, :span),
+                   [:deterministic]
                  )
 
         # predicate-excluded tick: matched span is nil, zero-invocation law unchanged

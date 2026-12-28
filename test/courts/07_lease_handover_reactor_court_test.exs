@@ -40,9 +40,9 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
 
   @claim_key "a2a.cluster.claim"
 
-  @digest "sha256:" <> String.duplicate("ab", 32)
-  @other_digest "sha256:" <> String.duplicate("cd", 32)
-  @plan "sha256:plan-under-test"
+  @digest "sha512:" <> String.duplicate("ab", 64)
+  @other_digest "sha512:" <> String.duplicate("cd", 64)
+  @plan "sha512:" <> (:crypto.hash(:sha512, "plan-under-test") |> Base.encode16(case: :lower))
 
   # ---- Decision vectors: {label, mutations, expected code} ----
   @decision_vectors [
@@ -127,8 +127,14 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
      :counterparty_receipt_invalid},
     {"cross-tenant receipt", %{cp: :final, cp_principal: "p-other"}, :foreign_owner},
     {"non-final stage", %{cp: :prepared}, :stage_mismatch},
-    {"plan digest mismatch", %{cp: :final, opts: [plan_digest: "sha256:other"]},
-     :plan_digest_mismatch},
+    {"plan digest mismatch",
+     %{
+       cp: :final,
+       opts: [
+         plan_digest:
+           "sha512:" <> (:crypto.hash(:sha512, "other") |> Base.encode16(case: :lower))
+       ]
+     }, :plan_digest_mismatch},
     {"plan digest absent fails closed", %{cp: :final, drop_plan: true}, :plan_digest_mismatch},
     {"idempotency key mismatch", %{cp: :final, cmd_input: %{amount: 99}},
      :idempotency_key_mismatch},
@@ -139,17 +145,20 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
   defp now, do: DateTime.utc_now() |> DateTime.truncate(:second)
 
   defp keypair do
-    {pub, priv} = :crypto.generate_key(:eddsa, :ed25519)
+    {pub, priv} = :crypto.generate_key(:mldsa87, [])
     %{pub: pub, priv: priv}
   end
+
+  defp sha512(label),
+    do: "sha512:" <> (:crypto.hash(:sha512, label) |> Base.encode16(case: :lower))
 
   defp lease(opts \\ []) do
     at = now()
 
     Lease.new(
       lease_id: Keyword.get(opts, :lease_id, "lease-c07"),
-      scope_digest: "sha256:scope",
-      root_digest: "sha256:root",
+      scope_digest: sha512("scope"),
+      root_digest: sha512("root"),
       not_before: Keyword.get(opts, :not_before, DateTime.add(at, -60, :second)),
       expires_at: Keyword.get(opts, :expires_at, DateTime.add(at, 3600, :second)),
       payload_map: %{"k" => "v"}
@@ -157,9 +166,9 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
   end
 
   defp start_broker! do
-    name = :"c07_broker_#{System.unique_integer([:positive])}"
-    {:ok, _pid} = start_supervised(%{id: name, start: {InMemory, :start_link, [[name: name]]}})
-    name
+    id = {:c07_broker, System.unique_integer([:positive])}
+    {:ok, pid} = start_supervised(%{id: id, start: {InMemory, :start_link, [[name: nil]]}})
+    pid
   end
 
   describe "lease sign/verify" do
@@ -177,11 +186,11 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
       {:ok, signed} = Lease.sign(lease(), priv)
 
       widened = %{signed | expires_at: DateTime.add(signed.expires_at, 86_400, :second)}
-      rescoped = %{signed | scope_digest: "sha256:other-scope"}
+      rescoped = %{signed | scope_digest: sha512("other-scope")}
       renonced = %{signed | nonce: "ffffffffffffffffffffffffffffffff"}
 
       for tampered <- [widened, rescoped, renonced] do
-        assert {:error, _} = Lease.verify(tampered, signed.signature, pub)
+        assert {:error, :bad_signature} = Lease.verify(tampered, signed.signature, pub)
       end
 
       # The untouched lease still verifies: the refusals above are state, not setup.
@@ -193,8 +202,29 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
       %{pub: other_pub} = keypair()
       {:ok, signed} = Lease.sign(lease(), priv)
 
-      assert {:error, _} = Lease.verify(signed, signed.signature, other_pub)
+      assert {:error, :bad_signature} = Lease.verify(signed, signed.signature, other_pub)
       assert {:error, :bad_signature} = Lease.verify(signed, nil, other_pub)
+    end
+
+    test "RED WITNESS: classical :eddsa without :profile is refused under default 0x0014" do
+      {ed_pub, ed_priv} = :crypto.generate_key(:eddsa, :ed25519)
+      l = lease()
+
+      assert {:error, {:"0xE820", {:classical_alg_forbidden_in_0x0014, :eddsa}}} =
+               Lease.sign(l, ed_priv, alg: :eddsa)
+
+      {:ok, signed} = Lease.sign(l, ed_priv, alg: :eddsa, profile: :classical)
+
+      assert {:error, {:"0xE820", {:classical_alg_forbidden_in_0x0014, :eddsa}}} =
+               Lease.verify(signed, signed.signature, ed_pub, alg: :eddsa)
+    end
+
+    test "classical :eddsa with explicit profile: :classical signs and verifies" do
+      {ed_pub, ed_priv} = :crypto.generate_key(:eddsa, :ed25519)
+      {:ok, signed} = Lease.sign(lease(), ed_priv, alg: :eddsa, profile: :classical)
+
+      assert is_binary(signed.signature)
+      assert :ok = Lease.verify(signed, signed.signature, ed_pub, alg: :eddsa, profile: :classical)
     end
 
     test "expired lease is wall-expired; unexpired is not" do
@@ -489,7 +519,18 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
         assert {:error, :invalid_order_id} = GraphPin.assert_fresh(bad_id, @digest)
       end
 
-      for bad <- [nil, "x", "sha256:ZZ", "sha256:" <> String.duplicate("AB", 32)] do
+      bad_digests = [
+        nil,
+        "x",
+        "sha256:ZZ",
+        "sha256:" <> String.duplicate("AB", 32),
+        "sha256:" <> String.duplicate("ab", 32),
+        "sha512:" <> String.duplicate("ab", 32),
+        "sha512:" <> String.duplicate("AB", 64),
+        "sha512:" <> String.duplicate("00", 64)
+      ]
+
+      for bad <- bad_digests do
         assert {:error, :invalid_digest} = GraphPin.pin(id, bad)
       end
 
@@ -497,8 +538,11 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
       assert {:error, :unpinned} = GraphPin.assert_fresh(id, @digest)
 
       assert :ok = GraphPin.pin(id, @digest)
-      assert {:error, :invalid_digest} = GraphPin.assert_fresh(id, nil)
-      assert {:error, :invalid_digest} = GraphPin.assert_fresh(id, "sha256:ZZ")
+
+      for bad <- bad_digests do
+        assert {:error, :invalid_digest} = GraphPin.assert_fresh(id, bad)
+      end
+
       assert :ok = GraphPin.assert_fresh(id, @digest)
     end
 
@@ -531,8 +575,8 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
   end
 
   defp tamper(receipt, :none), do: receipt
-  defp tamper(receipt, :plan_digest), do: %{receipt | plan_digest: "sha256:evil"}
-  defp tamper(receipt, :input_digest), do: %{receipt | input_digest: "sha256:forged-input"}
+  defp tamper(receipt, :plan_digest), do: %{receipt | plan_digest: sha512("evil")}
+  defp tamper(receipt, :input_digest), do: %{receipt | input_digest: sha512("forged-input")}
 
   defp commit_cp(so, cp, stage, tamper_kind) do
     {:execute, exec_id} = ReceiptMemory.claim(cp, so)
@@ -545,9 +589,14 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
   end
 
   defp run_clearing(spec) do
-    name = :"c07_receipts_#{System.unique_integer([:positive])}"
-    start_supervised!({ReceiptMemory, name: name})
-    so = [name: name]
+    pid =
+      start_supervised!(
+        Supervisor.child_spec({ReceiptMemory, name: nil},
+          id: {:c07_receipts, System.unique_integer([:positive])}
+        )
+      )
+
+    so = [name: pid]
 
     cp = clear_command("c07-cp", Map.get(spec, :cp_principal, "p-1"), %{amount: 10})
 
@@ -602,12 +651,12 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
   # ---------------------------------------------------------------------
 
   defp start_ekv! do
-    name = :"c07_ekv_#{System.unique_integer([:positive])}"
+    name = :c07_ekv
     dir = Path.join(System.tmp_dir!(), "c07_ekv_#{System.unique_integer([:positive])}")
     on_exit(fn -> File.rm_rf!(dir) end)
 
     start_supervised!(
-      Supervisor.child_spec({EKV, name: name, data_dir: dir, cluster_size: 1}, id: name)
+      Supervisor.child_spec({EKV, name: name, data_dir: dir, cluster_size: 1, shards: 1, reader_connections: 1}, id: name)
     )
 
     [name: name]
@@ -768,6 +817,7 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
 
     @hor_ttl Path.expand("../../priv/ontology/sovereign/hor_oracle_cards.ttl", __DIR__)
     @now_c2 1_797_861_660
+    @hor_hmac_key "c07-hor-phase0-hmac-key-32-bytes!"
 
     defp valid_oracle_card(did, opts \\ []) do
       %{
@@ -796,6 +846,19 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
       cpa_did = "did:key:z6MkhHorCpaOracle001"
       esq_did = "did:key:z6MkhHorAttorneyOracle002"
 
+      earl_passed = %{
+        earl_outcome: :passed,
+        proof_digest: "sha512:" <> String.duplicate("ab", 64)
+      }
+
+      dossier_facts =
+        Keyword.get(opts, :dossier_facts, %{
+          entity_lei: "5493001KJTIIGC8Y1R12",
+          statute_oid: "urn:oid:2.999.stat.PL119_21_170f8",
+          amount_minor_units: 25_000_000,
+          clearance_rank: 1
+        })
+
       %{
         llm_request:
           Keyword.get(opts, :llm_request, %{
@@ -805,14 +868,23 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
             direct_firm_fee_cents: 150_000
           }),
         policy: %{direct_firm_budget_cap_cents: 500_000},
-        dossier_facts:
-          Keyword.get(opts, :dossier_facts, %{
-            entity_lei: "5493001KJTIIGC8Y1R12",
-            statute_oid: "urn:oid:2.999.stat.PL119_21_170f8",
-            amount_minor_units: 25_000_000,
-            clearance_rank: 1
-          }),
-        proof_envelope: Keyword.get(opts, :proof_envelope),
+        dossier_facts: dossier_facts,
+        proof_envelope:
+          Keyword.get_lazy(opts, :proof_envelope, fn ->
+            case ReceiptSeal.compile_pccfv2_dossier(dossier_facts, max_clearance_rank: 2) do
+              {:ok, %{envelope: env}} ->
+                env
+
+              {:error, _reason} ->
+                {:ok, %{envelope: env}} =
+                  ReceiptSeal.compile_pccfv2_dossier(
+                    %{entity_lei: "5493001KJTIIGC8Y1R12", clearance_rank: 1},
+                    max_clearance_rank: 2
+                  )
+
+                env
+            end
+          end),
         async_lease_ttl_sec: Keyword.get(opts, :ttl, 86_400),
         dispatched_at_utc_sec: Keyword.get(opts, :dispatched_at, @now_c2 - 60),
         evaluated_at_utc_sec: Keyword.get(opts, :evaluated_at, @now_c2),
@@ -824,8 +896,22 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
           ]),
         verdicts:
           Keyword.get(opts, :verdicts, [
-            %{signer_did: cpa_did, verdict: :attest_approved, earl_outcome: :passed, dossier_ni: dossier_ni},
-            %{signer_did: esq_did, verdict: :attest_approved, earl_outcome: :passed, dossier_ni: dossier_ni}
+            %{
+              signer_did: cpa_did,
+              verdict: :attest_approved,
+              earl_admission: earl_passed,
+              alg: "ML-DSA-87",
+              digest_alg: "SHA-512",
+              dossier_ni: dossier_ni
+            },
+            %{
+              signer_did: esq_did,
+              verdict: :attest_approved,
+              earl_admission: earl_passed,
+              alg: "ML-DSA-87",
+              digest_alg: "SHA-512",
+              dossier_ni: dossier_ni
+            }
           ])
       }
     end
@@ -849,18 +935,18 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
       }
 
       assert {:ok, %{envelope: env, dossier_ni: dossier_ni, byte_length: 768}} =
-               ReceiptSeal.compile_pccfv2_dossier(facts)
+               ReceiptSeal.compile_pccfv2_dossier(facts, max_clearance_rank: 2)
 
       assert byte_size(env) == 768
 
       handshake = valid_hor_handshake(dossier_ni, dossier_facts: facts, proof_envelope: env)
 
       assert {:ok, %{outcome: :attest_approved, dossier_ni: ^dossier_ni, receipt: receipt, lease_epoch: 1}} =
-               HorMembrane.dispatch_and_reconcile(handshake, %{epoch_seq: 0, prev_receipt_ni: nil})
+               HorMembrane.dispatch_and_reconcile(handshake, %{epoch_seq: 0, prev_receipt_ni: nil}, key: @hor_hmac_key)
 
       assert receipt["domain_separator"] == "RFC-HOR-0001|ORACLE-RECEIPT|v1|"
       assert receipt["receipt_profile"] == "SHA-512-CHAIN-PHASE0"
-      assert :ok = ReceiptSeal.verify_receipt(receipt, expected_domain: "RFC-HOR-0001|ORACLE-RECEIPT|v1|")
+      assert :ok = ReceiptSeal.verify_receipt(receipt, expected_domain: "RFC-HOR-0001|ORACLE-RECEIPT|v1|", key: @hor_hmac_key)
 
       for sym <- ["HOR-E001", "HOR-E002", "HOR-E003", "HOR-E004", "HOR-E005", "0xE549"] do
         assert {:ok, {_atom, _class}} = ReceiptSeal.classify_code(sym)
@@ -868,11 +954,12 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
     end
 
     test "RED WITNESS RW-HOR-01: Wave 1 Pre-Call LLM Firewall refuses incomplete/over-budget intent at 0 pages" do
-      {:ok, %{dossier_ni: dni}} = ReceiptSeal.compile_pccfv2_dossier(%{entity_lei: "5493001KJTIIGC8Y1R12"})
+      {:ok, %{dossier_ni: dni}} =
+        ReceiptSeal.compile_pccfv2_dossier(%{entity_lei: "5493001KJTIIGC8Y1R12", clearance_rank: 1}, max_clearance_rank: 2)
 
       incomplete = valid_hor_handshake(dni, llm_request: %{entity_lei: "5493001KJTIIGC8Y1R12", direct_firm_fee_cents: 100_000})
       assert {:error, :hor_e001, %{pages_sent: 0, oracle_spend_cents: 0, lease_epoch: 0}} =
-               HorMembrane.dispatch_and_reconcile(incomplete, %{epoch_seq: 0})
+               HorMembrane.dispatch_and_reconcile(incomplete, %{epoch_seq: 0}, key: @hor_hmac_key)
 
       over_budget =
         valid_hor_handshake(dni,
@@ -885,21 +972,21 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
         )
 
       assert {:error, :hor_e001, %{pages_sent: 0, oracle_spend_cents: 0, lease_epoch: 0}} =
-               HorMembrane.dispatch_and_reconcile(over_budget, %{epoch_seq: 0})
+               HorMembrane.dispatch_and_reconcile(over_budget, %{epoch_seq: 0}, key: @hor_hmac_key)
     end
 
     test "RED WITNESS RW-HOR-02: expired licensure at signing time refuses HOR-E002 and trips breaker OPEN_TRIPPED" do
       facts = %{entity_lei: "5493001KJTIIGC8Y1R12", statute_oid: "urn:oid:2.999.stat.PL119_21_170f8", amount_minor_units: 25_000_000, clearance_rank: 1}
-      {:ok, %{dossier_ni: dni}} = ReceiptSeal.compile_pccfv2_dossier(facts)
+      {:ok, %{dossier_ni: dni}} = ReceiptSeal.compile_pccfv2_dossier(facts, max_clearance_rank: 2)
 
       expired_oracle = valid_oracle_card("did:key:z6MkhHorExpired", valid_to: @now_c2 - 1)
       hs = valid_hor_handshake(dni, dossier_facts: facts, oracles: [expired_oracle, valid_oracle_card("did:key:z6MkhHorOk")])
 
       assert {:error, :hor_e002, %{outcome: :policy_or_license_refused, breaker_state: :open_tripped, receipt: r, lease_epoch: 0}} =
-               HorMembrane.dispatch_and_reconcile(hs, %{epoch_seq: 0})
+               HorMembrane.dispatch_and_reconcile(hs, %{epoch_seq: 0}, key: @hor_hmac_key)
 
       assert r["domain_separator"] == "RFC-HOR-0001|NON-ATTESTATION|v1|"
-      assert :ok = ReceiptSeal.verify_receipt(r)
+      assert :ok = ReceiptSeal.verify_receipt(r, key: @hor_hmac_key)
     end
 
     test "RED WITNESS RW-HOR-03: ABA Rule 5.4 fee-split or non-zero custody refuses HOR-E003" do
@@ -912,14 +999,28 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
 
     test "RED WITNESS RW-HOR-04: split quorum / duplicate DID refuses HOR-E004 and preserves COUNTER_BOUND" do
       facts = %{entity_lei: "5493001KJTIIGC8Y1R12", statute_oid: "urn:oid:2.999.stat.PL119_21_170f8", amount_minor_units: 25_000_000, clearance_rank: 1}
-      {:ok, %{dossier_ni: dni}} = ReceiptSeal.compile_pccfv2_dossier(facts)
+      {:ok, %{dossier_ni: dni}} = ReceiptSeal.compile_pccfv2_dossier(facts, max_clearance_rank: 2)
+
+      earl_passed = %{
+        earl_outcome: :passed,
+        proof_digest: "sha512:" <> String.duplicate("ab", 64)
+      }
 
       split_verdicts = [
-        %{signer_did: "did:key:z6MkhHorCpaOracle001", verdict: :attest_approved, earl_outcome: :passed, dossier_ni: dni},
+        %{
+          signer_did: "did:key:z6MkhHorCpaOracle001",
+          verdict: :attest_approved,
+          earl_admission: earl_passed,
+          alg: "ML-DSA-87",
+          digest_alg: "SHA-512",
+          dossier_ni: dni
+        },
         %{
           signer_did: "did:key:z6MkhHorAttorneyOracle002",
           verdict: :counter_bound,
-          earl_outcome: :failed,
+          earl_admission: %{earl_outcome: :failed},
+          alg: "ML-DSA-87",
+          digest_alg: "SHA-512",
           dossier_ni: dni,
           counter_bound: %{missing_form: "IRC_170f8_CWA"}
         }
@@ -928,38 +1029,56 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
       hs = valid_hor_handshake(dni, dossier_facts: facts, verdicts: split_verdicts)
 
       assert {:error, :hor_e004, %{outcome: "QUORUM_CONTRADICTION_HALTED", counter_bounds: [%{missing_form: "IRC_170f8_CWA"}], receipt: r, lease_epoch: 0}} =
-               HorMembrane.dispatch_and_reconcile(hs, %{epoch_seq: 0})
+               HorMembrane.dispatch_and_reconcile(hs, %{epoch_seq: 0}, key: @hor_hmac_key)
 
       assert r["domain_separator"] == "RFC-HOR-0001|NON-ATTESTATION|v1|"
-      assert :ok = ReceiptSeal.verify_receipt(r)
+      assert :ok = ReceiptSeal.verify_receipt(r, key: @hor_hmac_key)
 
       dup_signer_verdicts = [
-        %{signer_did: "did:key:z6MkhHorCpaOracle001", verdict: :attest_approved, earl_outcome: :passed, dossier_ni: dni},
-        %{signer_did: "did:key:z6MkhHorCpaOracle001", verdict: :attest_approved, earl_outcome: :passed, dossier_ni: dni}
+        %{
+          signer_did: "did:key:z6MkhHorCpaOracle001",
+          verdict: :attest_approved,
+          earl_admission: earl_passed,
+          alg: "ML-DSA-87",
+          digest_alg: "SHA-512",
+          dossier_ni: dni
+        },
+        %{
+          signer_did: "did:key:z6MkhHorCpaOracle001",
+          verdict: :attest_approved,
+          earl_admission: earl_passed,
+          alg: "ML-DSA-87",
+          digest_alg: "SHA-512",
+          dossier_ni: dni
+        }
       ]
 
       assert {:error, :hor_e004, %{outcome: "QUORUM_CONTRADICTION_HALTED", lease_epoch: 0}} =
-               HorMembrane.dispatch_and_reconcile(valid_hor_handshake(dni, dossier_facts: facts, verdicts: dup_signer_verdicts), %{epoch_seq: 0})
+               HorMembrane.dispatch_and_reconcile(
+                 valid_hor_handshake(dni, dossier_facts: facts, verdicts: dup_signer_verdicts),
+                 %{epoch_seq: 0},
+                 key: @hor_hmac_key
+               )
     end
 
     test "RED WITNESS RW-HOR-05: expired async TTL or out-of-bounds TTL fails closed EXPIRED_DENIED (HOR-E005)" do
       facts = %{entity_lei: "5493001KJTIIGC8Y1R12", statute_oid: "urn:oid:2.999.stat.PL119_21_170f8", amount_minor_units: 25_000_000, clearance_rank: 1}
-      {:ok, %{dossier_ni: dni}} = ReceiptSeal.compile_pccfv2_dossier(facts)
+      {:ok, %{dossier_ni: dni}} = ReceiptSeal.compile_pccfv2_dossier(facts, max_clearance_rank: 2)
 
       expired_hs = valid_hor_handshake(dni, dossier_facts: facts, ttl: 600, dispatched_at: @now_c2 - 601, evaluated_at: @now_c2)
       assert {:error, :hor_e005, %{outcome: "EXPIRED_DENIED", receipt: r, lease_epoch: 0}} =
-               HorMembrane.dispatch_and_reconcile(expired_hs, %{epoch_seq: 0})
+               HorMembrane.dispatch_and_reconcile(expired_hs, %{epoch_seq: 0}, key: @hor_hmac_key)
 
-      assert :ok = ReceiptSeal.verify_receipt(r)
+      assert :ok = ReceiptSeal.verify_receipt(r, key: @hor_hmac_key)
 
       unbounded_hs = valid_hor_handshake(dni, dossier_facts: facts, ttl: 604_801)
       assert {:error, :hor_e005, %{outcome: "EXPIRED_DENIED", lease_epoch: 0}} =
-               HorMembrane.dispatch_and_reconcile(unbounded_hs, %{epoch_seq: 0})
+               HorMembrane.dispatch_and_reconcile(unbounded_hs, %{epoch_seq: 0}, key: @hor_hmac_key)
     end
 
     test "RED WITNESS RW-HOR-VAULT: 767B/769B envelopes and private vault attachments fail closed (0xE549)" do
       facts = %{entity_lei: "5493001KJTIIGC8Y1R12", clearance_rank: 1}
-      {:ok, %{dossier_ni: dni}} = ReceiptSeal.compile_pccfv2_dossier(facts)
+      {:ok, %{dossier_ni: dni}} = ReceiptSeal.compile_pccfv2_dossier(facts, max_clearance_rank: 2)
 
       assert {:error, :pccf_len_not_768, %{lease_epoch: 0}} =
                HorMembrane.dispatch_and_reconcile(
@@ -1105,18 +1224,15 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
       do: send(parent, {:cronlease_compensated, receipt})
 
     defp start_cron_lease! do
-      # fully qualified: the CronLease alias below is lexically forward-only
-      name = :"c07_cron_lease_#{System.unique_integer([:positive])}"
-
+      # Anonymous arbiter (name: nil): unnamed GenServer and unnamed ETS table,
+      # collision-free even across multiple arbiters in one test or stacked runs.
       # Explicit unique child id: ExUnit's supervisor keys children by the
-    # spec's module atom, so a second start_supervised! of the same module
-    # reads the supervisor's {:already_started, pid}.
-    start_supervised!(%{
-      id: {:c07_cron_lease, name},
-      start: {AshPPlan.Cron.Lease, :start_link, [[name: name]]}
-    })
-
-      name
+      # spec's module atom, so a second start_supervised! of the same module
+      # reads the supervisor's {:already_started, pid}.
+      start_supervised!(%{
+        id: {:c07_cron_lease, System.unique_integer([:positive])},
+        start: {AshPPlan.Cron.Lease, :start_link, [[name: nil]]}
+      })
     end
 
     describe "COURT-07/WB-L1-CRONLEASE: AshPPlan.Cron.Lease seam legs (RFC-CRON-0001 §3.2 / §6.1)" do
@@ -1147,7 +1263,7 @@ defmodule AshA2A.Courts.LeaseHandoverReactorCourt do
         assert sealed.state == :fired_completed
         assert sealed.receipt.tick_seq == 1
         assert sealed.receipt.completed_at == cronlease_t0() + 3
-        assert is_binary(sealed.digest) and byte_size(sealed.digest) == 64
+        assert is_binary(sealed.digest) and byte_size(sealed.digest) == 128
 
         assert {:ok, snap_a} = CronLease.snapshot(a, sid)
         assert snap_a.seq == 1
