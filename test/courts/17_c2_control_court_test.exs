@@ -158,15 +158,15 @@ defmodule AshA2A.Courts.C17C2ControlCourtTest do
       assert Canonical.digest(%{"a" => 1, a: 2}) == {:error, :canonical_key_collision}
     end
 
-    test "digest is deterministic, portable, and independent of atom versus string spelling" do
-      a = PreparedEffect.new(:alice, :cap, :doc, %{"k" => :v, "n" => [1, nil, true]})
+    test "digest is deterministic, portable, and normalizes atom subject/payload with binary principal/capability" do
+      a = PreparedEffect.new("alice", "cap", :doc, %{"k" => :v, "n" => [1, nil, true]})
       b = PreparedEffect.new("alice", "cap", "doc", %{"n" => [1, nil, true], "k" => "v"})
       c = PreparedEffect.new("alice", "cap", "doc", %{"n" => [1, nil, false], "k" => "v"})
 
       assert a.digest == b.digest
       assert a.digest != c.digest
-      assert "sha256:" <> hex = a.digest
-      assert byte_size(hex) == 64
+      assert "sha512:" <> hex = a.digest
+      assert byte_size(hex) == 128
 
       assert PreparedEffect.portable_view(a) ==
                {:ok,
@@ -253,7 +253,11 @@ defmodule AshA2A.Courts.C17C2ControlCourtTest do
 
       assert ResourceEnvelope.bound?(env, effect, cert)
       refute ResourceEnvelope.bound?(%{env | principal: "bob"}, effect, cert)
-      refute ResourceEnvelope.bound?(%{env | effect_digest: "sha256:0"}, effect, cert)
+      refute ResourceEnvelope.bound?(
+               %{env | effect_digest: "sha512:" <> String.duplicate("0", 128)},
+               effect,
+               cert
+             )
       refute ResourceEnvelope.bound?(%{env | generation: 9}, effect, cert)
 
       assert EffectorRegistry.fetch(effect, %{"files.write" => String}) == {:ok, String}
@@ -291,7 +295,10 @@ defmodule AshA2A.Courts.C17C2ControlCourtTest do
                {:error, :sub_second_time}
 
       assert Certificate.bound?(cert, F.effect())
-      refute Certificate.bound?(%{cert | effect_digest: "sha256:0"}, F.effect())
+      refute Certificate.bound?(
+               %{cert | effect_digest: "sha512:" <> String.duplicate("0", 128)},
+               F.effect()
+             )
     end
   end
 
@@ -308,7 +315,7 @@ defmodule AshA2A.Courts.C17C2ControlCourtTest do
         {"fencing generation", %{c | generation: 4}, F.ctx()},
         {"cert principal", %{c | principal: "mallory"}, F.ctx()},
         {"ctx principal", c, F.ctx(%{principal: "mallory"})},
-        {"effect digest", %{c | effect_digest: "sha256:" <> String.duplicate("0", 64)}, F.ctx()},
+        {"effect digest", %{c | effect_digest: "sha512:" <> String.duplicate("0", 128)}, F.ctx()},
         {"audience", c, F.ctx(%{audience: "other.example"})},
         {"expired", c, F.ctx(%{now_ms: 2_000_000})},
         {"not yet valid", c, F.ctx(%{now_ms: 999_999})},
@@ -454,7 +461,7 @@ defmodule AshA2A.Courts.C17C2ControlCourtTest do
       assert ActuatorProfile.certificate_json(%{cert | expires_at_ms: 2_001}) ==
                {:error, :sub_second_time}
 
-      no_kid = %{cert | signatures: [%{signature: <<1>>, alg: "ed25519", nonce: "n"}]}
+      no_kid = %{cert | signatures: [%{signature: <<1>>, alg: "ML-DSA-87", nonce: "n"}]}
       assert ActuatorProfile.certificate_json(no_kid) == {:error, :malformed_certificate}
       assert ActuatorProfile.certificate_json(%{cert | signatures: []}) ==
                {:error, :malformed_certificate}
@@ -487,8 +494,7 @@ defmodule AshA2A.Courts.C17C2ControlCourtTest do
       assert MemoryClaimStore.complete("m1", :r1) == :ok
       assert MemoryClaimStore.complete("m1", :r2) == {:error, {:already_complete, :r1}}
       assert MemoryClaimStore.claim("m1", 3) == {:error, :already_claimed}
-      assert MemoryClaimStore.complete("unclaimed", :r) == :ok
-      assert MemoryClaimStore.complete("unclaimed", :r) == {:error, {:already_complete, :r}}
+      assert MemoryClaimStore.complete("unclaimed", :r) == {:error, :not_claim_owner}
     end
 
     test "ClaimStoreETS: claim, completion ownership, and finality" do
@@ -577,13 +583,13 @@ defmodule AshA2A.Courts.C17C2ControlCourtTest do
       assert allow.decision == :allow
       assert deny.decision == :deny
       assert allow.digest != deny.digest
-      assert PolicyEvidence.binds?(allow, req)
+      assert PolicyEvidence.binds?(allow, req, expected_pdp: pdp, now: 1_500)
       refute PolicyEvidence.grants_do_authority?(allow)
 
       other = request(PreparedEffect.new("alice", "files.write", "doc-2", %{}))
-      refute PolicyEvidence.binds?(allow, other)
-      refute PolicyEvidence.binds?(allow, %{req | generation: 6})
-      refute PolicyEvidence.binds?(allow, %{req | principal: "bob"})
+      refute PolicyEvidence.binds?(allow, other, expected_pdp: pdp, now: 1_500)
+      refute PolicyEvidence.binds?(allow, %{req | generation: 6}, expected_pdp: pdp, now: 1_500)
+      refute PolicyEvidence.binds?(allow, %{req | principal: "bob"}, expected_pdp: pdp, now: 1_500)
 
       for body <- [%{"decision" => "true"}, %{"decision" => 1}, %{}] do
         assert PolicyEvidence.from_response(req, body, pdp, @metadata) ==
@@ -614,7 +620,7 @@ defmodule AshA2A.Courts.C17C2ControlCourtTest do
       assert {:ok, %PolicyEvidence{decision: :allow} = ev} =
                PdpClient.evidence(req, pdp, plug: {F.PdpPlug, decision: true})
 
-      assert PolicyEvidence.binds?(ev, req)
+      assert PolicyEvidence.binds?(ev, req, expected_pdp: pdp, now: 1_500)
 
       assert {:ok, %PolicyEvidence{decision: :deny}} =
                PdpClient.evidence(req, pdp, plug: {F.PdpPlug, decision: false})
@@ -624,11 +630,11 @@ defmodule AshA2A.Courts.C17C2ControlCourtTest do
         {[plug: {F.PdpPlug, pdp: "https://other.example"}], pdp, :pdp_mismatch},
         {[plug: {F.PdpPlug, endpoint: "http://pdp.example/e"}], pdp, :pdp_endpoint_not_https},
         {[], "http://pdp.example", :pdp_not_https},
-        {[], "https://127.0.0.1:1", :pdp_unreachable}
+        {[], "https://127.0.0.1:1", {:c2_endpoint_refused, :refused_webhook_port}}
       ]
 
       for {opts, url, token} <- vectors do
-        assert PdpClient.evidence(req, url, opts) == {:error, token}, "vector #{token}"
+        assert PdpClient.evidence(req, url, opts) == {:error, token}, "vector #{inspect(token)}"
       end
     end
   end
@@ -638,7 +644,11 @@ defmodule AshA2A.Courts.C17C2ControlCourtTest do
   describe "AuthorityService admission" do
     test "admits a request that matches the current fences" do
       assert {:ok, %AuthorityResponse{decision: :admit, certificate: %Certificate{} = c}} =
-               AuthorityService.authorize(F.IssuingPolicy, request(), F.ctx())
+               AuthorityService.authorize(
+                 F.IssuingPolicy,
+                 request(),
+                 F.ctx(%{policy_evidence_required: false})
+               )
 
       assert c.effect_digest == F.effect().digest
     end
@@ -651,7 +661,9 @@ defmodule AshA2A.Courts.C17C2ControlCourtTest do
         {"stale policy epoch", req, F.ctx(%{policy_epoch: 8}), :stale_fence},
         {"stale revocation epoch", req, F.ctx(%{revocation_epoch: 4}), :stale_fence},
         {"principal mismatch", %{req | principal: "mallory"}, F.ctx(), :principal_mismatch},
-        {"policy refusal", req, F.ctx(%{policy_admit: {:error, :over_budget}}), :over_budget},
+        {"policy refusal", req,
+         F.ctx(%{policy_admit: {:error, :over_budget}, policy_evidence_required: false}),
+         :over_budget},
         {"evidence missing", req, F.ctx(%{policy_evidence_required: true}),
          :policy_evidence_missing}
       ]
@@ -666,14 +678,13 @@ defmodule AshA2A.Courts.C17C2ControlCourtTest do
     test "policy evidence is required to be an allow bound to this exact request" do
       req = request()
       pdp = "https://pdp.example"
-      meta = %{"policy_decision_point" => pdp}
 
-      {:ok, allow} = PolicyEvidence.from_response(req, %{"decision" => true}, pdp, meta)
-      {:ok, deny} = PolicyEvidence.from_response(req, %{"decision" => false}, pdp, meta)
+      {:ok, allow} = PolicyEvidence.from_response(req, %{"decision" => true}, pdp, @metadata)
+      {:ok, deny} = PolicyEvidence.from_response(req, %{"decision" => false}, pdp, @metadata)
       other = request(PreparedEffect.new("alice", "files.write", "doc-2", %{}))
-      {:ok, foreign} = PolicyEvidence.from_response(other, %{"decision" => true}, pdp, meta)
+      {:ok, foreign} = PolicyEvidence.from_response(other, %{"decision" => true}, pdp, @metadata)
 
-      base = F.ctx(%{policy_evidence_required: true})
+      base = F.ctx(%{policy_evidence_required: true, expected_pdp: pdp})
 
       assert {:ok, %AuthorityResponse{decision: :admit}} =
                AuthorityService.authorize(F.IssuingPolicy, req, Map.put(base, :policy_evidence, allow))
@@ -867,24 +878,25 @@ defmodule AshA2A.Courts.C17C2ControlCourtTest do
 
       path = socket_server(%{"ok" => true})
       ctx = %{authority_socket: path}
-      assert ApproveClient.submit(ctx, "bob", "sha256:abc", 4, approval) == :ok
+      digest = "sha512:" <> String.duplicate("0", 128)
+      assert ApproveClient.submit(ctx, "bob", digest, 4, approval) == :ok
 
       assert %{
                "op" => "approve",
                "approver" => "bob",
-               "effect_digest" => "sha256:abc",
+               "effect_digest" => ^digest,
                "generation" => 4,
                "approval" => ^approval
              } = frame_json()
 
       path2 = socket_server(%{"ok" => false, "refusal" => "duplicate_approval"})
 
-      assert ApproveClient.submit(%{authority_socket: path2}, "bob", "sha256:abc", 4, approval) ==
+      assert ApproveClient.submit(%{authority_socket: path2}, "bob", digest, 4, approval) ==
                {:error, {:refused, "duplicate_approval"}}
 
       path3 = socket_server("not json")
 
-      assert ApproveClient.submit(%{authority_socket: path3}, "bob", "sha256:abc", 4, approval) ==
+      assert ApproveClient.submit(%{authority_socket: path3}, "bob", digest, 4, approval) ==
                {:error, :authority_transport_refused}
     end
 
