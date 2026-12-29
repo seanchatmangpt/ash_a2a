@@ -113,6 +113,30 @@ defmodule AshA2A.DfCM.RevopsEdgeTest do
 
       assert {:ok, %{"ok" => true, "tropical_max" => 0, "naive_sum" => 0, "saved" => 0}} =
                RevopsEdge.mttw1(0, 0)
+
+      assert {:ok,
+              %{
+                "ok" => true,
+                "tropical_max" => 9_223_372_036_854_775_807,
+                "naive_sum" => 9_223_372_036_854_775_807,
+                "saved" => 0
+              }} = RevopsEdge.mttw1(9_223_372_036_854_775_807, 0)
+    end
+
+    test "refuses i64::MAX overflow in dfcm-edge-mcp without wrapping negative" do
+      assert {:error,
+              %{
+                code: :nonzero_exit,
+                exit_code: 2,
+                stderr: "mttw1 naive_sum exceeds i64::MAX"
+              }} = RevopsEdge.mttw1(9_223_372_036_854_775_807, 1)
+
+      assert {:error,
+              %{
+                code: :nonzero_exit,
+                exit_code: 2,
+                stderr: "mttw1 tropical_max exceeds i64::MAX"
+              }} = RevopsEdge.mttw1(18_446_744_073_709_551_615, 0)
     end
 
     test "refuses negative or non-integer durations before spawning with :invalid_args" do
