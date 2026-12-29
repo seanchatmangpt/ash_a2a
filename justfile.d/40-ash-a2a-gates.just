@@ -10,7 +10,7 @@
 # recipe must gate or capture a value.
 
 # Hermetic env prefix, verbatim from the v26.12.15 fleet wave session bash.
-A2A_HERMETIC := 'env -i HOME="$HOME" LANG=C.UTF-8 PATH="$HOME/.asdf/installs/elixir/1.20.4-otp-29/bin:$HOME/.asdf/installs/erlang/29.1.1/bin:/opt/homebrew/bin:/usr/bin:/bin"'
+A2A_HERMETIC := 'env -i HOME="$HOME" LANG=C.UTF-8 PATH="/opt/homebrew/opt/erlang/bin:/opt/homebrew/opt/elixir/bin:/opt/homebrew/bin:/usr/bin:/bin"'
 
 # v26.12.15 fleet wave (hand-run): converge dependencies under the local-deps
 # pin before any sealed-baseline gate.
@@ -28,9 +28,9 @@ gate-courts FILE='':
     if [ -n "{{FILE}}" ]; then {{A2A_HERMETIC}} mix test "{{FILE}}"; else {{A2A_HERMETIC}} mix test test/courts/03_langsec_wire_quarantine_court_test.exs test/courts/06_task_store_statemachine_court_test.exs test/courts/07_lease_handover_reactor_court_test.exs test/courts/11_chaos_let_it_crash_court_test.exs test/courts/13_semantic_court_test.exs test/courts/15_consequence_kernel_court_test.exs; fi
 
 # v26.12.15 fleet wave (hand-run): test-file ratchet — the sealed baseline
-# pins 24 *_test.exs files under test/ (matching test_policy.toml).
+# pins 27 *_test.exs files under test/ (matching test_policy.toml).
 ratchet:
-    test "$(find test -name '*_test.exs' | wc -l | tr -d ' ')" -eq 24
+    test "$(find test -name '*_test.exs' | wc -l | tr -d ' ')" -eq 27
 
 # v26.12.15 fleet wave (hand-run): restore mix.lock after sealed-baseline
 # runs that touched the lock.

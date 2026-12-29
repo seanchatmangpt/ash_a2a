@@ -337,11 +337,28 @@ defmodule AshA2A.GraphLaw.WasmtimeRuntime do
   """
   @spec wasm_digest(keyword()) :: {:ok, String.t()} | {:error, error()}
   def wasm_digest(opts \\ []) do
+    with {:ok, sha256, _sha512} <- wasm_digests(opts), do: {:ok, sha256}
+  end
+
+  @doc """
+  SHA-512 (`"sha512:<128 hex>"`) of the vendored wasm bytes, computed on the BEAM side.
+  """
+  @spec wasm_sha512(keyword()) :: {:ok, String.t()} | {:error, error()}
+  def wasm_sha512(opts \\ []) do
+    with {:ok, _sha256, sha512} <- wasm_digests(opts), do: {:ok, sha512}
+  end
+
+  defp wasm_digests(opts) do
     path = wasm_path(opts)
 
     case File.read(path) do
-      {:ok, bytes} -> {:ok, Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)}
-      {:error, reason} -> {:error, %{code: :graphlaw_wasm_missing, path: path, reason: reason}}
+      {:ok, bytes} ->
+        sha256 = Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+        sha512 = "sha512:" <> Base.encode16(:crypto.hash(:sha512, bytes), case: :lower)
+        {:ok, sha256, sha512}
+
+      {:error, reason} ->
+        {:error, %{code: :graphlaw_wasm_missing, path: path, reason: reason}}
     end
   end
 
@@ -456,10 +473,10 @@ defmodule AshA2A.GraphLaw.WasmtimeRuntime do
     wasm = wasm_path(opts)
 
     with :ok <- available?(opts),
-         {:ok, expected_digest} <- wasm_digest(opts),
+         {:ok, expected_digest, expected_sha512} <- wasm_digests(opts),
          {:ok, stdout, status} <- spawn_host(binary, wasm, job, opts),
          {:ok, decoded} <- decode(stdout, status),
-         :ok <- assert_digest(decoded, expected_digest) do
+         :ok <- assert_digest(decoded, expected_digest, expected_sha512) do
       {:ok, decoded, identity(decoded)}
     end
   end
@@ -668,14 +685,22 @@ defmodule AshA2A.GraphLaw.WasmtimeRuntime do
 
   # The whole point of this host: prove, do not assume, that the bytes the
   # non-BEAM host compiled are the bytes this repo vendored.
-  defp assert_digest(%{"wasm_sha256" => reported}, expected) when reported == expected, do: :ok
+  defp assert_digest(
+         %{"wasm_sha256" => reported, "wasm_sha512" => reported_512},
+         expected_256,
+         expected_512
+       )
+       when reported == expected_256 and reported_512 == expected_512,
+       do: :ok
 
-  defp assert_digest(decoded, expected) do
+  defp assert_digest(decoded, expected_256, expected_512) do
     {:error,
      %{
        code: :wasm_digest_mismatch,
-       expected_wasm_sha256: expected,
+       expected_wasm_sha256: expected_256,
        reported_wasm_sha256: Map.get(decoded, "wasm_sha256"),
+       expected_wasm_sha512: expected_512,
+       reported_wasm_sha512: Map.get(decoded, "wasm_sha512"),
        message:
          "graphlaw_host reported a different wasm digest than the vendored artifact; " <>
            "artifact identity is NOT established and the result must not be used " <>
@@ -686,6 +711,7 @@ defmodule AshA2A.GraphLaw.WasmtimeRuntime do
   defp identity(decoded) do
     %{
       wasm_sha256: decoded["wasm_sha256"],
+      wasm_sha512: decoded["wasm_sha512"],
       wasm_bytes: decoded["wasm_bytes"],
       runtime: decoded["runtime"],
       runtime_version: decoded["runtime_version"],

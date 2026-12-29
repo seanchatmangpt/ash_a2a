@@ -129,6 +129,34 @@ defmodule AshA2A.GraphLaw.EngineLoad do
   end
 
   @doc """
+  `:ok` when `sha512` (`"sha512:<128 hex>"`) equals `expected`, `:not_applicable`
+  (caller pinned an explicit non-default SHA-256), or `:unpinned` (when allowed).
+  """
+  @spec check_sha512(String.t(), String.t() | :unpinned | :not_applicable) :: :ok | {:error, map()}
+  def check_sha512(_sha512, :not_applicable), do: :ok
+
+  def check_sha512(_sha512, :unpinned) do
+    if unpinned_allowed?() do
+      :ok
+    else
+      {:error,
+       %{
+         code: :graphlaw_wasm_unpinned_refused,
+         detail:
+           "expected_sha512: :unpinned is only admitted when :graphlaw_allow_unpinned is true"
+       }}
+    end
+  end
+
+  def check_sha512(sha512, expected) when is_binary(sha512) and is_binary(expected) do
+    if byte_size(sha512) == byte_size(expected) and :crypto.hash_equals(sha512, expected) do
+      :ok
+    else
+      {:error, %{code: :graphlaw_wasm_digest_mismatch, expected: expected, actual: sha512}}
+    end
+  end
+
+  @doc """
   The expected digest for a load: `opts[:expected_sha256]`, else
   `config :ash_a2a, :graphlaw_wasm_sha256`, else `pinned_sha256/0`.
   """
@@ -140,29 +168,47 @@ defmodule AshA2A.GraphLaw.EngineLoad do
   end
 
   @doc """
+  The expected SHA-512 pin (`"sha512:<128 hex>"`) for a load.
+  """
+  @spec expected_sha512(keyword()) :: String.t() | :unpinned | :not_applicable
+  def expected_sha512(opts) do
+    explicit_256 = Keyword.get(opts, :expected_sha256)
+
+    cond do
+      Keyword.has_key?(opts, :expected_sha512) ->
+        Keyword.fetch!(opts, :expected_sha512)
+
+      explicit_256 == :unpinned ->
+        :unpinned
+
+      is_binary(explicit_256) and explicit_256 != @pinned_sha256 ->
+        :not_applicable
+
+      true ->
+        Application.get_env(:ash_a2a, :graphlaw_wasm_sha512) || @pinned_sha512
+    end
+  end
+
+  @doc """
   Pins, compiles (once per `{sha256, fuel?}` per node) and admits `bytes`.
 
-  Options: `:expected_sha256` (see `expected_sha256/1`; `:unpinned` opts
-  out), `:fuel?` (compile for a fuel-metering engine, default `false`).
-
-  Returns `{:ok, %{engine: engine, module: module, import_names: names,
-  wasm_sha256: digest}}` or a typed `{:error, map}`; emits the same
-  load start/stop telemetry as `admit/3` on cache hits and misses alike.
+  Options: `:expected_sha256`, `:expected_sha512`, `:fuel?`.
   """
   @spec load(String.t(), binary(), keyword()) :: {:ok, map()} | {:error, map()}
   def load(host, bytes, opts \\ []) when is_binary(bytes) do
     digest = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
-    base = %{host: host, wasm_sha256: digest}
+    sha512 = "sha512:" <> (:crypto.hash(:sha512, bytes) |> Base.encode16(case: :lower))
+    base = %{host: host, wasm_sha256: digest, wasm_sha512: sha512}
     fuel? = Keyword.get(opts, :fuel?, false)
 
     emit_start(base, byte_size(bytes))
 
-    result = cached_compile(digest, bytes, fuel?, expected_sha256(opts))
+    result = cached_compile(digest, sha512, bytes, fuel?, expected_sha256(opts), expected_sha512(opts))
 
     case result do
       {:ok, entry} ->
         emit_stop(base, {:ok, entry.module, entry.import_names, entry.export_names})
-        {:ok, Map.put(entry, :wasm_sha256, digest)}
+        {:ok, Map.merge(entry, %{wasm_sha256: digest, wasm_sha512: sha512})}
 
       {:error, error} = err ->
         emit_stop(base, {:error, error})
@@ -189,16 +235,20 @@ defmodule AshA2A.GraphLaw.EngineLoad do
   # a foreign surface still reports `:graphlaw_import_surface_mismatch` (the
   # more specific diagnosis); only a pinned digest is ever cached, so bytes
   # that fail the pin are compiled at most once per attempt and never kept.
-  defp cached_compile(digest, bytes, fuel?, expected) do
+  defp cached_compile(digest, sha512, bytes, fuel?, expected, expected_512) do
     key = {__MODULE__, :compiled, digest, fuel?}
 
     case :persistent_term.get(key, nil) do
       %{} = entry ->
-        with :ok <- check_digest(digest, expected), do: {:ok, entry}
+        with :ok <- check_digest(digest, expected),
+             :ok <- check_sha512(sha512, expected_512) do
+          {:ok, entry}
+        end
 
       nil ->
         with {:ok, entry} <- compile(bytes, fuel?),
-             :ok <- check_digest(digest, expected) do
+             :ok <- check_digest(digest, expected),
+             :ok <- check_sha512(sha512, expected_512) do
           :persistent_term.put(key, entry)
           {:ok, entry}
         end

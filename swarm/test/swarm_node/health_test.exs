@@ -80,7 +80,7 @@ defmodule SwarmNode.HealthTest do
 
   test "the boot gate admits when the shipped GraphLaw artifact is loaded" do
     assert AshA2A.GraphLaw.WasmexHost.available?(),
-           "priv/graphlaw/praxis_graphlaw.wasm must load in the host app"
+           "priv/graphlaw/graphlaw.wasm must load in the host app"
 
     assert :ok = Health.boot_gate(require_graphlaw: true)
   end

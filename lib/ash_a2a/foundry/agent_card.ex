@@ -22,7 +22,7 @@ defmodule AshA2A.Foundry.AgentCard do
 
   @protocol_version Version.protocol_version()
   @foundry_name "Chatman Logic Projection Foundry"
-  @foundry_version "26.12.22"
+  @foundry_version "26.12.29"
   @pccfv2_uri "urn:oid:1.3.6.1.4.1.54392.2026.12.22.pccfv2"
 
   @profile_cnsa2 0x0014

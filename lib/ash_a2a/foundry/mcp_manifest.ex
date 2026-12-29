@@ -14,7 +14,7 @@ defmodule AshA2A.Foundry.McpManifest do
 
   @protocol_version "2026-07-28"
   @server_name "chatman-quarantine-mcp"
-  @server_version "26.12.22"
+  @server_version "26.12.29"
   @schema_uri "https://json-schema.org/draft/2020-12/schema"
   @sha512_pattern "^[0-9a-f]{128}$"
 

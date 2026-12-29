@@ -3,55 +3,31 @@
 # SPDX-License-Identifier: MIT
 
 defmodule Mix.Tasks.AshA2a.VendorGraphlaw do
-  @shortdoc "Rebuilds, executes, and vendors the GraphLaw wasm law package into priv/graphlaw"
+  @shortdoc "Rebuilds, executes, and vendors the GraphLaw WASI wasm law package into priv/graphlaw"
 
   @moduledoc """
   Vendors the GraphLaw semantic law package (RFC-SA2A-001 S21, S46, S79).
 
-  GraphLaw is the user's own prior Rust work (`praxis-graphlaw`) -- this task
-  packages it, it does not reimplement it. The Elixir side owns no validation
-  logic whatsoever.
-
   ## What it does
 
-      1. locate the praxis checkout      (--praxis, else $PRAXIS_ROOT, else ~/praxis)
-      2. wasm-pack build --release       (real build, real toolchain)
+      1. locate the graphlaw checkout    (--graphlaw, else $GRAPHLAW_ROOT, else ~/graphlaw)
+      2. cargo build -p graphlaw-wasm --target wasm32-wasip1 --release
       3. EXECUTE the freshly built wasm  (never vendor an unexecuted artifact)
       4. copy into priv/graphlaw/ + write MANIFEST.json with real digests
-
-  Step 3 is not a smoke test. It asserts real semantic properties over the
-  committed conformance fixtures: two Turtle documents that differ only in
-  prefix label and triple order must produce the SAME `graph_hash`, one with a
-  changed triple must produce a DIFFERENT one, and SHA-512 verification must
-  succeed. An artifact that fails any of these is rejected and nothing is written.
 
   ## Usage
 
       mix ash_a2a.vendor_graphlaw
-      mix ash_a2a.vendor_graphlaw --praxis /path/to/praxis --target web
+      mix ash_a2a.vendor_graphlaw --graphlaw /path/to/graphlaw --target wasm32-wasip1
       mix ash_a2a.vendor_graphlaw --dry-run
 
   ## Options
 
-    * `--praxis PATH`     -- praxis checkout. Default `$PRAXIS_ROOT`, else `~/praxis`.
-    * `--target TARGET`   -- wasm-pack target (`bundler`, `web`, `nodejs`, ...).
-                             Default `bundler`. The `.wasm` is instantiated
-                             directly, so the target only affects the JS glue
-                             this repository does not use; see
-                             `docs/explanation/graphlaw-wasm-integration.md`.
-    * `--out-dir PATH`    -- wasm-pack output directory. Default a temp dir.
-    * `--target-dir PATH` -- value for `CARGO_TARGET_DIR`, to keep build
-                             artifacts out of the praxis checkout.
+    * `--graphlaw PATH`   -- graphlaw checkout. Default `$GRAPHLAW_ROOT`, else `~/graphlaw`.
+    * `--target TARGET`   -- Rust target triple. Default `wasm32-wasip1`.
+    * `--target-dir PATH` -- value for `CARGO_TARGET_DIR`.
     * `--dest PATH`       -- destination law-package dir. Default `priv/graphlaw`.
     * `--dry-run`         -- build and execute, but write nothing.
-
-  ## Absent praxis
-
-  This task requires a praxis checkout and a Rust toolchain; a consumer of
-  `ash_a2a` has neither. That is expected and handled: the task exits with a
-  typed `:praxis_not_found` error and changes nothing, while the committed
-  artifact, manifest, fixtures, and `mix ash_a2a.verify_graphlaw` all keep
-  working with no praxis present at all.
   """
 
   use Mix.Task
@@ -61,9 +37,8 @@ defmodule Mix.Tasks.AshA2a.VendorGraphlaw do
   alias AshA2A.GraphLaw.WasmHost
 
   @switches [
-    praxis: :string,
+    graphlaw: :string,
     target: :string,
-    out_dir: :string,
     target_dir: :string,
     dest: :string,
     dry_run: :boolean
@@ -81,32 +56,31 @@ defmodule Mix.Tasks.AshA2a.VendorGraphlaw do
   end
 
   defp vendor(opts, dest_dir) do
-    with {:ok, praxis} <- locate(opts),
-         {:ok, build} <- build(praxis, opts),
+    with {:ok, graphlaw} <- locate(opts),
+         {:ok, build} <- build(graphlaw, opts),
          {:ok, probe} <- execute(build.wasm_path),
          :ok <- accept(probe) do
-      finish(praxis, build, probe, opts, dest_dir)
+      finish(graphlaw, build, probe, opts, dest_dir)
     end
   end
 
   defp locate(opts) do
-    case Vendor.locate_praxis(praxis: opts[:praxis]) do
-      {:ok, praxis} ->
-        Mix.shell().info("praxis checkout: #{praxis}")
-        {:ok, praxis}
+    case Vendor.locate_graphlaw(graphlaw: opts[:graphlaw]) do
+      {:ok, graphlaw} ->
+        Mix.shell().info("graphlaw checkout: #{graphlaw}")
+        {:ok, graphlaw}
 
       error ->
         error
     end
   end
 
-  defp build(praxis, opts) do
-    target = opts[:target] || "bundler"
-    Mix.shell().info("wasm-pack build --release --target #{target} (this is slow)")
+  defp build(graphlaw, opts) do
+    target = opts[:target] || "wasm32-wasip1"
+    Mix.shell().info("cargo build --release -p graphlaw-wasm --target #{target}")
 
-    Vendor.build(praxis,
+    Vendor.build(graphlaw,
       target: target,
-      out_dir: opts[:out_dir],
       target_dir: opts[:target_dir]
     )
   end
@@ -136,14 +110,13 @@ defmodule Mix.Tasks.AshA2a.VendorGraphlaw do
     end
   end
 
-  defp finish(praxis, build, probe, opts, dest_dir) do
-    provenance = Vendor.provenance(praxis, target: build.target)
-    sha512 = :crypto.hash(:sha512, File.read!(build.wasm_path)) |> Base.encode16(case: :lower)
+  defp finish(graphlaw, build, probe, opts, dest_dir) do
+    provenance = Vendor.provenance(graphlaw, target: build.target)
 
     if opts[:dry_run] do
-      {:ok, %{dry_run: true, probe: probe, provenance: provenance, sha512: sha512}}
+      {:ok, %{dry_run: true, probe: probe, provenance: provenance}}
     else
-      case Vendor.install(build.wasm_path, probe, provenance, dest_dir: dest_dir, sha512: sha512) do
+      case Vendor.install(build.wasm_path, probe, provenance, dest_dir: dest_dir) do
         {:ok, installed} -> {:ok, Map.put(installed, :dry_run, false)}
         error -> error
       end
@@ -164,7 +137,7 @@ defmodule Mix.Tasks.AshA2a.VendorGraphlaw do
       sha256   : #{artifact["sha256"]}
       sha512   : #{artifact["sha512"] || "(absent)"}
       manifest : #{report.manifest}
-    Verify at any time (no praxis checkout needed): mix ash_a2a.verify_graphlaw
+    Verify at any time (no graphlaw checkout needed): mix ash_a2a.verify_graphlaw
     """)
   end
 

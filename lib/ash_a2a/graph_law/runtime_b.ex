@@ -99,11 +99,32 @@ defmodule AshA2A.GraphLaw.RuntimeB do
       case request(session, %{op: "descriptor"}) do
         {:ok, payload} ->
           case JSON.decode(payload) do
-            {:ok, %{"wasm_digest" => digest} = descriptor} ->
-              {:ok,
+            {:ok, %{"wasm_digest" => digest, "wasm_sha512" => sha512} = descriptor} ->
+              case verify_descriptor_digests(wasm, digest, sha512) do
+                :ok ->
+                  {:ok,
+                   %{
+                     session:
+                       session
+                       |> Map.put(:engine, Map.get(descriptor, "engine", "unknown"))
+                       |> Map.put(:wasm_sha512, sha512),
+                     wasm_digest: digest,
+                     wasm_sha512: sha512
+                   }}
+
+                {:error, reason} ->
+                  close(session)
+                  {:error, reason}
+              end
+
+            {:ok, %{"wasm_digest" => _digest}} ->
+              close(session)
+
+              {:error,
                %{
-                 session: Map.put(session, :engine, Map.get(descriptor, "engine", "unknown")),
-                 wasm_digest: digest
+                 code: :graphlaw_wasm_digest_mismatch,
+                 reason: :missing_wasm_sha512,
+                 payload: payload
                }}
 
             other ->
@@ -216,6 +237,30 @@ defmodule AshA2A.GraphLaw.RuntimeB do
       is_binary(configured) and File.exists?(configured) -> configured
       is_binary(configured) -> System.find_executable(configured)
       true -> System.find_executable("node") || System.find_executable("bun")
+    end
+  end
+
+  defp verify_descriptor_digests(wasm_path, reported_256, reported_512) do
+    case File.read(wasm_path) do
+      {:ok, bytes} ->
+        actual_256 = Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+        actual_512 = "sha512:" <> Base.encode16(:crypto.hash(:sha512, bytes), case: :lower)
+
+        if reported_256 == actual_256 and reported_512 == actual_512 do
+          :ok
+        else
+          {:error,
+           %{
+             code: :graphlaw_wasm_digest_mismatch,
+             expected_sha256: actual_256,
+             actual_sha256: reported_256,
+             expected_sha512: actual_512,
+             actual_sha512: reported_512
+           }}
+        end
+
+      {:error, reason} ->
+        {:error, %{code: :graphlaw_wasm_not_found, path: wasm_path, reason: reason}}
     end
   end
 end

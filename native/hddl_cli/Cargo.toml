@@ -1,6 +1,6 @@
 [package]
 name = "hddl_cli"
-version = "26.12.28"
+version = "26.12.29"
 edition = "2021"
 description = """
 Real, small, standalone binary crate: parses two HDDL file paths (domain,

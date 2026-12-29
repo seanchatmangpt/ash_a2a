@@ -78,7 +78,7 @@ RUN mix deps.get --only prod
 WORKDIR /build
 
 COPY lib ./lib
-# priv/ carries the GraphLaw WASM (priv/graphlaw/praxis_graphlaw.wasm), the
+# priv/ carries the GraphLaw WASM (priv/graphlaw/graphlaw.wasm), the
 # SA2A corpus, conformance vectors and the court manifest -- everything
 # ash_a2a resolves through :code.priv_dir(:ash_a2a). Without it the release
 # boots with every semantic/SA2A admission surface degraded to typed errors
@@ -92,7 +92,7 @@ WORKDIR /build/swarm
 RUN mix deps.compile
 RUN mix compile
 RUN mix release swarm_node \
-    && test -s "$(ls -d /build/swarm/_build/prod/rel/swarm_node/lib/ash_a2a-*)/priv/graphlaw/praxis_graphlaw.wasm" \
+    && test -s "$(ls -d /build/swarm/_build/prod/rel/swarm_node/lib/ash_a2a-*)/priv/graphlaw/graphlaw.wasm" \
     && test -s /build/swarm/_build/prod/rel/swarm_node/ssl_dist.conf \
     && test -s /build/swarm/_build/prod/rel/swarm_node/capability_release.json
 
