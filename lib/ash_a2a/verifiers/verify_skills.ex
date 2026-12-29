@@ -367,7 +367,8 @@ defmodule AshA2A.Verifiers.VerifySkills do
   defp safe_resource_action(resource, action) do
     Ash.Resource.Info.action(resource, action)
   rescue
-    _ -> nil
+    _ in [ArgumentError, BadMapError, FunctionClauseError, KeyError, UndefinedFunctionError] ->
+      nil
   end
 
   # SEC-04 re-check against the FINAL action: the transformer cannot resolve
@@ -543,7 +544,8 @@ defmodule AshA2A.Verifiers.VerifySkills do
   defp safe_attribute(resource, name) do
     Ash.Resource.Info.attribute(resource, name)
   rescue
-    _ -> nil
+    _ in [ArgumentError, BadMapError, FunctionClauseError, KeyError, UndefinedFunctionError] ->
+      nil
   end
 
   defp lease_authorizer_result(skill, resource, dsl_state, resource_subject?) do
@@ -655,7 +657,8 @@ defmodule AshA2A.Verifiers.VerifySkills do
   defp safe_authorizers(resource) do
     Ash.Resource.Info.authorizers(resource)
   rescue
-    _ -> []
+    _ in [ArgumentError, BadMapError, FunctionClauseError, KeyError, UndefinedFunctionError] ->
+      []
   end
 
   defp summarize(results, _dsl_state) do

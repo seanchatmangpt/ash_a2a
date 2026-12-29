@@ -31,8 +31,8 @@ defmodule Actuator.Effect do
 
   def decode(_), do: {:error, :malformed_effect}
 
-  @doc "`sha256:<hex>` of the canonical bytes."
-  def digest(bytes), do: "sha256:" <> Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+  @doc "`sha512:<hex>` of the canonical bytes."
+  def digest(bytes), do: "sha512:" <> Base.encode16(:crypto.hash(:sha512, bytes), case: :lower)
 
   defp json(bytes) do
     case Jason.decode(bytes) do

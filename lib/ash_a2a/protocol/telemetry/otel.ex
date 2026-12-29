@@ -7,6 +7,8 @@ defmodule AshA2A.Protocol.Telemetry.OTel do
   this module compiles with `opentelemetry_api` absent.
   """
 
+  alias AshA2A.Telemetry.{OcelConsumer, Redact}
+
   @prefixes [
     [:a2a, :agent, :call],
     [:a2a, :agent, :message],
@@ -24,7 +26,7 @@ defmodule AshA2A.Protocol.Telemetry.OTel do
       events =
         for p <- @prefixes, suffix <- [:start, :stop, :exception], do: p ++ [suffix]
 
-      :telemetry.detach(@handler_id)
+      _ = :telemetry.detach(@handler_id)
       :telemetry.attach_many(@handler_id, events, &__MODULE__.handle_event/4, nil)
     else
       {:error, :opentelemetry_not_loaded}
@@ -47,16 +49,20 @@ defmodule AshA2A.Protocol.Telemetry.OTel do
 
   @doc false
   def handle_event(event, _measurements, metadata, _config) do
-    {prefix, kind} = Enum.split(event, -1)
-    key = {__MODULE__, prefix}
+    _ =
+      OcelConsumer.protect(fn ->
+        {prefix, kind} = Enum.split(event, -1)
+        key = {__MODULE__, prefix}
 
-    case kind do
-      [:start] -> start_span(key, prefix, metadata)
-      [:stop] -> end_span(key, metadata, nil)
-      [:exception] -> end_span(key, metadata, Map.get(metadata, :reason))
-    end
-  rescue
-    _ -> :ok
+        case kind do
+          [:start] -> start_span(key, prefix, metadata)
+          [:stop] -> end_span(key, metadata, :ok, nil)
+          [:exception] -> end_span(key, metadata, :error, Map.get(metadata, :reason))
+          _ -> :ok
+        end
+      end)
+
+    :ok
   end
 
   defp start_span(key, prefix, _metadata) do
@@ -65,25 +71,38 @@ defmodule AshA2A.Protocol.Telemetry.OTel do
     span = apply(:otel_tracer, :start_span, [tracer, name, %{}])
     prev = apply(:otel_tracer, :current_span_ctx, [])
     apply(:otel_tracer, :set_current_span, [span])
-    Process.put(key, {span, prev})
+    Process.put(key, [{span, prev} | Process.get(key, [])])
     :ok
   end
 
-  defp end_span(key, _metadata, reason) do
-    case Process.delete(key) do
-      {span, prev} ->
-        if reason do
-          apply(:otel_span, :set_status, [
-            span,
-            apply(:opentelemetry, :status, [:error, inspect(reason)])
-          ])
+  defp end_span(key, _metadata, outcome, reason) do
+    case Process.get(key, []) do
+      [{span, prev} | rest] ->
+        if rest == [] do
+          Process.delete(key)
+        else
+          Process.put(key, rest)
         end
 
-        apply(:otel_span, :end_span, [span])
-        apply(:otel_tracer, :set_current_span, [prev])
+        try do
+          if outcome == :error do
+            apply(:otel_span, :set_status, [
+              span,
+              apply(:opentelemetry, :status, [
+                :error,
+                reason |> Redact.error_summary() |> inspect()
+              ])
+            ])
+          end
+
+          apply(:otel_span, :end_span, [span])
+        after
+          apply(:otel_tracer, :set_current_span, [prev])
+        end
+
         :ok
 
-      nil ->
+      [] ->
         :ok
     end
   end

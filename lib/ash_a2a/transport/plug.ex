@@ -139,7 +139,7 @@ defmodule AshA2A.Transport.Plug do
       agent_card_path: Keyword.get(opts, :agent_card_path, [".well-known", "agent-card.json"]),
       json_rpc_path: Keyword.get(opts, :json_rpc_path, []),
       agent_card_opts: Keyword.get(opts, :agent_card_opts, []),
-      metadata: Keyword.get(opts, :metadata, %{}),
+      metadata: opts |> Keyword.get(:metadata, %{}) |> normalize_metadata(),
       max_body_bytes: Keyword.get(opts, :max_body_bytes, 1_000_000),
       push_notifications: Keyword.get(opts, :push_notifications, false),
       extensions: ext_declarations,
@@ -396,7 +396,7 @@ defmodule AshA2A.Transport.Plug do
   # the request time, so a revalidating client (`If-None-Match` /
   # `If-Modified-Since`, answered `304` by `CardServe.respond/5`) can hit.
   defp etag_of(body) do
-    :crypto.hash(:md5, body) |> Base.encode16(case: :lower)
+    :crypto.hash(:sha512, body) |> Base.encode16(case: :lower)
   end
 
   defp last_modified(opts) do
@@ -548,28 +548,26 @@ defmodule AshA2A.Transport.Plug do
   # params never contribute. Runtime.owned_by?/2 then matches create-time
   # owner AND tenant, so a tenanted task stays visible to its own caller only.
   defp scoped_principal(conn, opts) do
-    as_map = fn
-      %{} = m ->
-        m
-
-      l when is_list(l) ->
-        if Keyword.keyword?(l), do: Map.new(l, fn {k, v} -> {to_string(k), v} end), else: %{}
-
-      _ ->
-        %{}
-    end
-
-    conn_metadata = as_map.(AshA2A.Protocol.Plug.get_metadata(conn))
+    conn_metadata = conn |> AshA2A.Protocol.Plug.get_metadata() |> normalize_metadata()
 
     tenant =
       opts
       |> Map.get(:metadata, %{})
-      |> then(as_map)
+      |> normalize_metadata()
       |> Map.merge(conn_metadata)
       |> Principal.tenant()
 
     Principal.scope(caller(conn), tenant)
   end
+
+  # Init `:metadata` as a map; keyword lists become maps, other shapes are ignored.
+  defp normalize_metadata(%{} = m), do: m
+
+  defp normalize_metadata(list) when is_list(list) do
+    if Keyword.keyword?(list), do: Map.new(list, fn {k, v} -> {to_string(k), v} end), else: %{}
+  end
+
+  defp normalize_metadata(_), do: %{}
 
   # Metadata layers, later wins: init -> put_metadata -> params.metadata ->
   # verified auth. The verified auth is last so no caller field can forge it.
@@ -603,9 +601,14 @@ defmodule AshA2A.Transport.Plug do
         activations -> AshA2A.Protocol.Extension.to_context_map(activations)
       end
 
+    task_id =
+      non_empty_id(params["id"]) ||
+        (message && message.task_id) ||
+        if(is_nil(message), do: artifact_only_task_id(params))
+
     []
-    |> put_opt(:task_id, params["id"] || message.task_id)
-    |> put_opt(:context_id, params["contextId"] || message.context_id)
+    |> put_opt(:task_id, task_id)
+    |> put_opt(:context_id, params["contextId"] || (message && message.context_id))
     |> put_opt(:metadata, if(metadata == %{}, do: nil, else: metadata))
     |> put_opt(:extensions, extensions)
     |> put_opt(:if_generation_match, Map.get(ctx, :if_generation_match))
@@ -651,6 +654,12 @@ defmodule AshA2A.Transport.Plug do
             {:error, %Error{} = err} -> {:error, err}
             {:error, reason} -> {:error, wire_error(reason)}
           end
+
+        {:ok, {:artifact_only, _task_id}} = artifact_only ->
+          artifact_only
+
+        {:error, %Error{} = err} ->
+          {:error, err}
 
         {:error, reason} ->
           {:error, wire_error(reason)}
@@ -720,11 +729,57 @@ defmodule AshA2A.Transport.Plug do
     end
   end
 
+  @impl AshA2A.Protocol.JSONRPC
+  def handle_apply_artifact_updates(task_id, decoded, expected, ctx) do
+    with {:ok, _task} <- owned_task(ctx, task_id),
+         {:ok, task} <-
+           safe_call(ctx.agent, {:apply_artifact_updates, task_id, decoded, expected}) do
+      {:ok, Runtime.wire_task(task)}
+    else
+      {:error, :not_found} -> {:error, Error.task_not_found()}
+      {:error, {:agent_exit, _} = reason} -> {:error, wire_error(reason)}
+      {:error, reason} -> {:error, reason_error(reason) || wire_error(reason)}
+    end
+  end
+
+  defp non_empty_id(id) when is_binary(id) and id != "", do: id
+  defp non_empty_id(_), do: nil
+
+  defp artifact_only_task_id(params) do
+    params
+    |> AshA2A.Protocol.JSONRPC.Request.artifact_updates()
+    |> Enum.map(&(&1["taskId"] || &1["task_id"]))
+    |> Enum.uniq()
+    |> case do
+      [task_id] when is_binary(task_id) and task_id != "" -> task_id
+      _ -> nil
+    end
+  end
+
   defp owned_task(ctx, task_id) when is_binary(task_id) do
-    safe_call(ctx.agent, {:ash_a2a_get_task, ctx.principal, task_id})
+    safe_call(ctx.agent, {:ash_a2a_get_task, Map.get(ctx, :principal, :anonymous), task_id})
   end
 
   defp owned_task(_ctx, _task_id), do: {:error, :not_found}
+
+  # Artifact-only `message/send` passes `message = nil`: never forward `nil` to
+  # `AshA2A.Protocol.call/3`. Fail closed unless one valid, caller-owned
+  # `task_id` is named.
+  defp call_agent(agent, nil, opts) do
+    case Keyword.get(opts, :task_id) do
+      task_id when is_binary(task_id) and task_id != "" ->
+        principal = Keyword.get(opts, :principal, :anonymous)
+
+        case safe_call(agent, {:ash_a2a_get_task, principal, task_id}) do
+          {:ok, _task} -> {:ok, {:artifact_only, task_id}}
+          {:error, {:agent_exit, _} = reason} -> {:error, reason}
+          {:error, _} -> {:error, :not_found}
+        end
+
+      _ ->
+        {:error, Error.invalid_params("artifactUpdates without a message must name one taskId")}
+    end
+  end
 
   defp call_agent(agent, message, opts) do
     case AshA2A.Protocol.call(agent, message, opts) do
@@ -850,57 +905,66 @@ defmodule AshA2A.Transport.Plug do
   # handler is quiet a `: keepalive` comment is written every tick; the stream
   # is not cut for silence.
   defp stream_message(conn, ctx, params, jsonrpc_id) do
-    message = params["message"]
-    call_opts = params |> call_opts(message, ctx) |> Follow.admit_opts()
+    case params["message"] do
+      nil ->
+        send_json(
+          conn,
+          Response.error(jsonrpc_id, Error.invalid_params("\"message\" must be a JSON object"))
+        )
 
-    case call_agent(ctx.agent, message, call_opts) do
-      {:ok, %AshA2A.Protocol.Task{} = task} ->
-        wired = Follow.wire(task)
+      message ->
+        call_opts = params |> call_opts(message, ctx) |> Follow.admit_opts()
 
-        stream_opts =
-          [subscribed?: true, keepalive: true] ++ Follow.stream_opts(Map.get(ctx, :opts, %{}))
+        case call_agent(ctx.agent, message, call_opts) do
+          {:ok, %AshA2A.Protocol.Task{} = task} ->
+            wired = Follow.wire(task)
 
-        conn = start_sse(conn)
-        Process.put(:ash_a2a_plug_sse_conn, conn)
+            stream_opts =
+              [subscribed?: true, keepalive: true] ++
+                Follow.stream_opts(Map.get(ctx, :opts, %{}))
 
-        try do
-          ctx.agent
-          |> Follow.events(wired, [wired], :send, stream_opts)
-          |> Enum.reduce_while(conn, fn
-            :keepalive, conn ->
-              case chunk(conn, ": keepalive\n\n") do
-                {:ok, conn} -> track_conn({:cont, conn})
-                {:error, _closed} -> {:halt, conn}
-              end
+            conn = start_sse(conn)
+            Process.put(:ash_a2a_plug_sse_conn, conn)
 
-            event, conn ->
-              track_conn(send_event(conn, jsonrpc_id, event))
-          end)
-          |> halt()
-        catch
-          # Headers are out: a status can no longer change. Typed -32000
-          # UNAVAILABLE error event on the last good conn, then close; the exit
-          # reason is logged under a ref, never written.
-          :exit, reason ->
-            last = Process.get(:ash_a2a_plug_sse_conn) || conn
-            error = agent_unavailable_error({:agent_exit, reason})
-            payload = Jason.encode!(Response.error(jsonrpc_id, error))
+            try do
+              ctx.agent
+              |> Follow.events(wired, [wired], :send, stream_opts)
+              |> Enum.reduce_while(conn, fn
+                :keepalive, conn ->
+                  case chunk(conn, ": keepalive\n\n") do
+                    {:ok, conn} -> track_conn({:cont, conn})
+                    {:error, _closed} -> {:halt, conn}
+                  end
 
-            case chunk(last, "data: " <> payload <> "\n\n") do
-              {:ok, last} -> halt(last)
-              {:error, _closed} -> halt(last)
+                event, conn ->
+                  track_conn(send_event(conn, jsonrpc_id, event))
+              end)
+              |> halt()
+            catch
+              # Headers are out: a status can no longer change. Typed -32000
+              # UNAVAILABLE error event on the last good conn, then close; the exit
+              # reason is logged under a ref, never written.
+              :exit, reason ->
+                last = Process.get(:ash_a2a_plug_sse_conn) || conn
+                error = agent_unavailable_error({:agent_exit, reason})
+                payload = Jason.encode!(Response.error(jsonrpc_id, error))
+
+                case chunk(last, "data: " <> payload <> "\n\n") do
+                  {:ok, last} -> halt(last)
+                  {:error, _closed} -> halt(last)
+                end
+            after
+              Process.delete(:ash_a2a_plug_sse_conn)
             end
-        after
-          Process.delete(:ash_a2a_plug_sse_conn)
+
+          {:ok, %AshA2A.Protocol.Message{} = msg} ->
+            conn = start_sse(conn)
+            {_cont_or_halt, conn} = send_event(conn, jsonrpc_id, msg)
+            halt(conn)
+
+          {:error, reason} ->
+            send_json(conn, Response.error(jsonrpc_id, wire_error(reason)))
         end
-
-      {:ok, %AshA2A.Protocol.Message{} = msg} ->
-        conn = start_sse(conn)
-        {_cont_or_halt, conn} = send_event(conn, jsonrpc_id, msg)
-        halt(conn)
-
-      {:error, reason} ->
-        send_json(conn, Response.error(jsonrpc_id, wire_error(reason)))
     end
   end
 
@@ -939,7 +1003,15 @@ defmodule AshA2A.Transport.Plug do
   # v1.1 `SendLiveMessage` (spec 5.3) is served by the shared live module;
   # every other method goes to the JSON-RPC dispatcher.
   defp live_or_handle(%{"method" => "SendLiveMessage"} = decoded, conn, ctx) do
-    metadata = Map.get(ctx.opts, :metadata, %{})
+    conn_metadata = conn |> AshA2A.Protocol.Plug.get_metadata() |> normalize_metadata()
+
+    metadata =
+      ctx.opts
+      |> Map.get(:metadata, %{})
+      |> normalize_metadata()
+      |> Map.merge(conn_metadata)
+      |> Map.drop(["a2a.auth", Runtime.owner_key()])
+
     metadata = if auth = auth(conn), do: Map.put(metadata, "a2a.auth", auth), else: metadata
 
     AshA2A.Transport.Live.JSONRPC.serve(conn, decoded["id"], decoded["params"], ctx.agent, %{
@@ -964,7 +1036,11 @@ defmodule AshA2A.Transport.Plug do
            AshA2A.Protocol.JSONGuard.decode(body) do
       id
     else
-      _ -> nil
+      {:more, _partial, _conn} -> nil
+      {:ok, _decoded} -> nil
+      {:error, {:nesting_exceeded, _max_depth}} -> nil
+      {:error, %Jason.DecodeError{}} -> nil
+      {:error, _reason} -> nil
     end
   end
 end

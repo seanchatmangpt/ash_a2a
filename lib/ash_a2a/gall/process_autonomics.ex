@@ -16,7 +16,6 @@ defmodule AshA2A.Gall.ProcessFinding do
   @schema "gall.process-finding/v26.9.18"
   @receipt_schema "ash_a2a.gall.finding-admission/v26.9.18"
   @sha ~r/\A[0-9a-f]{40}\z/
-  @digest ~r/\Asha256:[0-9a-f]{64}\z/
 
   @finding_types ~w(process_deviation conformance_delta semantic_attribution_delta multi_clock_violation prediction_error)
   @candidate_classes ~w(construct_command observe request_authority)
@@ -111,13 +110,9 @@ defmodule AshA2A.Gall.ProcessFinding do
   def admit(_finding, _opts),
     do: refuse(:invalid_envelope, "finding must be a map")
 
-  @doc "Canonical SHA-256 identity used for the admitted finding envelope."
+  @doc "Canonical SHA-512 identity used for the admitted finding envelope."
   @spec canonical_digest(term()) :: String.t()
-  def canonical_digest(value) do
-    "sha256:" <>
-      (:crypto.hash(:sha256, canonical_json(json_value(value)))
-       |> Base.encode16(case: :lower))
-  end
+  defdelegate canonical_digest(value), to: AshA2A.Gall.Closure.Determinism, as: :digest
 
   defp evidence_classes(opts) do
     case Keyword.get(opts, :allowed_evidence_classes) do
@@ -169,15 +164,18 @@ defmodule AshA2A.Gall.ProcessFinding do
 
   defp producer_sha(value), do: refuse(:invalid_producer_sha, value)
 
-  defp digest(field, value) when is_binary(value) do
-    if Regex.match?(@digest, value),
+  defp digest(field, value) do
+    if AshA2A.Gall.Fields.sha512_digest?(value),
       do: :ok,
       else: refuse(:invalid_digest, %{field: field, value: value})
   end
 
-  defp digest(field, value), do: refuse(:invalid_digest, %{field: field, value: value})
+  defp nonempty(field, value) when is_binary(value) do
+    if String.trim(value) != "",
+      do: :ok,
+      else: refuse(:invalid_field, %{field: field, value: value})
+  end
 
-  defp nonempty(_field, value) when is_binary(value) and value != "", do: :ok
   defp nonempty(field, value), do: refuse(:invalid_field, %{field: field, value: value})
 
   defp member(field, value, allowed) do
@@ -201,7 +199,7 @@ defmodule AshA2A.Gall.ProcessFinding do
 
   defp refuse(code, detail), do: {:error, {:refused_process_finding, code, detail}}
 
-  defp json_value(value) when is_map(value) do
+  defp json_value(value) when is_map(value) and not is_struct(value) do
     value
     |> Enum.map(fn {key, item} -> {json_key(key), json_value(item)} end)
     |> Map.new()
@@ -224,26 +222,6 @@ defmodule AshA2A.Gall.ProcessFinding do
   defp json_key(key) when is_binary(key), do: json_value(key)
   defp json_key(key) when is_atom(key) or is_number(key), do: to_string(key)
   defp json_key(key), do: inspect(key)
-
-  defp canonical_json(value) when is_map(value) do
-    entries =
-      value
-      |> Enum.map(fn {key, item} -> {to_string(key), item} end)
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.map_join(",", fn {key, item} ->
-        JSON.encode!(key) <> ":" <> canonical_json(item)
-      end)
-
-    "{" <> entries <> "}"
-  end
-
-  defp canonical_json(value) when is_list(value),
-    do: "[" <> Enum.map_join(value, ",", &canonical_json/1) <> "]"
-
-  defp canonical_json(true), do: "true"
-  defp canonical_json(false), do: "false"
-  defp canonical_json(nil), do: "null"
-  defp canonical_json(value), do: JSON.encode!(value)
 end
 
 defmodule AshA2A.Gall.ProcessFinding.Intervention do
@@ -293,7 +271,12 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
     authority_identity_mismatch: :refused_authority,
     authority_constraint_mismatch: :refused_authority,
     missing_field: :refused_structure,
-    invalid_field: :refused_structure
+    invalid_field: :refused_structure,
+    invalid_budget: :refused_bounds,
+    scope_input_digest_mismatch: :refused_identity,
+    postcondition_id_mismatch: :refused_meta_rigor,
+    postcondition_expect_mismatch: :refused_meta_rigor,
+    private_vocabulary: :refused_namespace
   }
 
   @doc false
@@ -369,8 +352,11 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
       ) do
     with :ok <- candidate_ready(candidate),
          :ok <- target_matches(candidate.target, resource_or_domain),
+         :ok <- budget_matches(candidate.budget, opts),
+         :ok <- scope_matches(candidate.scope, candidate.command.input),
          :ok <- authority_matches(candidate, authority),
-         {:ok, postcondition} <- require_postcondition(opts) do
+         {:ok, postcondition} <- require_postcondition(opts),
+         :ok <- verify_declared_postcondition(postcondition, candidate, authority, opts) do
       command = authorize(candidate.command, authority)
 
       bus_opts =
@@ -392,14 +378,26 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
       case CommandBus.run(command, message, resource_or_domain, bus_opts) do
         {:ok, %Receipt{} = receipt} ->
           case get_in(receipt.metadata, [:postcondition]) do
-            %{status: :verified, independent: true} ->
-              {:ok,
-               %{
-                 standing: "PARTIAL_ALIVE",
-                 postcondition_standing: "VERIFIED",
-                 finding_digest: candidate.finding_digest,
-                 receipt: receipt
-               }}
+            %{status: :verified, independent: true} = observation ->
+              if observation_matches_postcondition?(observation, postcondition) do
+                {:ok,
+                 %{
+                   standing: "PARTIAL_ALIVE",
+                   postcondition_standing: "VERIFIED",
+                   finding_digest: candidate.finding_digest,
+                   receipt: receipt
+                 }}
+              else
+                {:error,
+                 %{
+                   code: :independent_postcondition_unverified,
+                   disposition: "ROLLBACK_CANDIDATE",
+                   standing: "BLOCKED",
+                   finding_digest: candidate.finding_digest,
+                   postcondition_status: observation,
+                   receipt: receipt
+                 }}
+              end
 
             status ->
               {:error,
@@ -431,7 +429,7 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
           {:error,
            %{
              code: :unexpected_command_bus_result,
-             standing: "REFUSED",
+             standing: "REFUSED[UNEXPECTED_COMMAND_BUS_RESULT]",
              finding_digest: candidate.finding_digest,
              detail: inspect(other)
            }}
@@ -444,14 +442,40 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
   def execute(_candidate, _message, _resource_or_domain, _authority, _opts),
     do: refusal_map(:invalid_intervention_request)
 
-  defp candidate_ready(%{
-         schema: @schema,
-         authority: "NONE",
-         disposition: "CANDIDATE",
-         standing: "UNKNOWN",
-         command: %Command{}
-       }),
-       do: :ok
+  defp candidate_ready(
+         %{
+           schema: @schema,
+           authority: "NONE",
+           disposition: "CANDIDATE",
+           standing: "UNKNOWN",
+           finding_digest: finding_digest,
+           target: _target,
+           scope: _scope,
+           budget: _budget,
+           command: %Command{metadata: metadata} = command
+         } = candidate
+       )
+       when is_binary(finding_digest) and finding_digest != "" and is_map(metadata) do
+    gall_digest =
+      Map.get(metadata, :gall_finding_digest, Map.get(metadata, "gall_finding_digest"))
+
+    cmd_candidate_digest = Command.candidate_digest(command)
+    candidate_digest = Map.get(candidate, :candidate_digest, Map.get(candidate, "candidate_digest"))
+
+    cond do
+      not is_nil(gall_digest) and gall_digest != finding_digest ->
+        {:error, :candidate_not_admitted}
+
+      not is_nil(cmd_candidate_digest) and cmd_candidate_digest != finding_digest ->
+        {:error, :candidate_not_admitted}
+
+      not is_nil(candidate_digest) and candidate_digest != finding_digest ->
+        {:error, :candidate_not_admitted}
+
+      true ->
+        :ok
+    end
+  end
 
   defp candidate_ready(_), do: {:error, :candidate_not_admitted}
 
@@ -500,20 +524,180 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
     rules = Map.get(attrs, :admission_rules, Map.get(attrs, "admission_rules"))
     requested = Map.get(attrs, :capability_id, Map.get(attrs, "capability_id"))
 
-    key =
-      case finding["vocabulary"] do
-        nil -> {finding["finding_type"], finding["requested_candidate_class"]}
-        vocab -> {vocab, finding["finding_type"], finding["requested_candidate_class"]}
+    with {:ok, vocab} <- public_vocabulary(finding, attrs),
+         :ok <- require_admission_rules(rules),
+         {:ok, value} <-
+           fetch_rule_capability(
+             rules,
+             {vocab, finding["finding_type"], finding["requested_candidate_class"]}
+           ),
+         :ok <- check_requested_capability(requested, value) do
+      {:ok, value}
+    end
+  end
+
+  defp public_vocabulary(finding, attrs) do
+    vocab = finding["vocabulary"]
+    ontology_scope = finding["ontology_scope"]
+
+    allowed =
+      Map.get(
+        attrs,
+        :public_vocabulary,
+        Map.get(
+          attrs,
+          "public_vocabulary",
+          Map.get(attrs, :public_vocabularies, Map.get(attrs, "public_vocabularies"))
+        )
+      )
+
+    cond do
+      ontology_scope != "public" ->
+        {:error, :private_vocabulary}
+
+      is_nil(vocab) ->
+        {:error, {:missing_field, :vocabulary}}
+
+      not is_binary(vocab) or String.trim(vocab) == "" ->
+        {:error, {:invalid_field, :vocabulary}}
+
+      private_vocabulary?(vocab) ->
+        {:error, :private_vocabulary}
+
+      not is_list(allowed) or allowed == [] or vocab not in allowed ->
+        {:error, :private_vocabulary}
+
+      true ->
+        {:ok, vocab}
+    end
+  end
+
+  defp private_vocabulary?(vocab) do
+    downcased = String.downcase(String.trim(vocab))
+
+    downcased in ["private", "secret"] or
+      String.starts_with?(downcased, ["private:", "secret:"])
+  end
+
+  defp require_admission_rules(rules) when is_map(rules), do: :ok
+  defp require_admission_rules(_), do: {:error, {:missing_field, :admission_rules}}
+
+  defp check_requested_capability(nil, _value), do: :ok
+  defp check_requested_capability(value, value), do: :ok
+  defp check_requested_capability(_requested, _value), do: {:error, :capability_mismatch}
+
+  defp budget_matches(1, opts) when is_list(opts) do
+    cond do
+      not Keyword.keyword?(opts) ->
+        {:error, :invalid_intervention_request}
+
+      Keyword.has_key?(opts, :budget) and Keyword.get(opts, :budget) != 1 ->
+        {:error, {:invalid_budget, Keyword.get(opts, :budget)}}
+
+      Keyword.has_key?(opts, :max_consequences) and Keyword.get(opts, :max_consequences) != 1 ->
+        {:error, {:invalid_budget, Keyword.get(opts, :max_consequences)}}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp budget_matches(1, _opts), do: {:error, :invalid_intervention_request}
+  defp budget_matches(budget, _opts), do: {:error, {:invalid_budget, budget}}
+
+  defp scope_matches(scope, input) when is_map(scope) and map_size(scope) > 0 do
+    expected = AshA2A.Gall.ProcessFinding.canonical_digest(input)
+    actual = Map.get(scope, :input_digest, Map.get(scope, "input_digest"))
+
+    if actual == expected,
+      do: :ok,
+      else: {:error, {:scope_input_digest_mismatch, expected, actual}}
+  end
+
+  defp scope_matches(_scope, _input), do: {:error, {:invalid_field, :scope}}
+
+  defp verify_declared_postcondition(
+         %Postcondition{id: id, expect: expect},
+         candidate,
+         %Authority{constraints: constraints},
+         opts
+       ) do
+    sources = [opts, candidate.scope, candidate, constraints]
+
+    with :ok <- check_postcondition_id(sources, id) do
+      check_postcondition_expect(sources, expect)
+    end
+  end
+
+  defp check_postcondition_id(sources, declared_id) do
+    Enum.reduce_while(sources, :ok, fn source, :ok ->
+      case fetch_optional_field(source, :postcondition_id) do
+        {:ok, value} when not is_nil(value) and value != declared_id ->
+          {:halt, {:error, {:postcondition_id_mismatch, declared_id, value}}}
+
+        _ ->
+          {:cont, :ok}
+      end
+    end)
+  end
+
+  defp check_postcondition_expect(sources, declared_expect) do
+    keys = [:expect, :expected_postcondition]
+
+    Enum.reduce_while(sources, :ok, fn source, :ok ->
+      mismatch =
+        Enum.find_value(keys, fn key ->
+          case fetch_optional_field(source, key) do
+            {:ok, value} when not is_nil(value) and value != declared_expect ->
+              {:postcondition_expect_mismatch, declared_expect, value}
+
+            _ ->
+              nil
+          end
+        end)
+
+      case mismatch do
+        nil -> {:cont, :ok}
+        error -> {:halt, {:error, error}}
+      end
+    end)
+  end
+
+  defp observation_matches_postcondition?(observation, %Postcondition{id: id, expect: expect}) do
+    id_ok =
+      case fetch_optional_field(observation, :postcondition_id) do
+        {:ok, observed_id} when not is_nil(observed_id) -> observed_id == id
+        _ -> false
       end
 
-    with true <- is_map(rules) || {:error, {:missing_field, :admission_rules}},
-         value when is_binary(value) and value != "" <-
-           Map.get(rules, key) || {:error, {:invalid_field, :admission_rules}},
-         true <-
-           (is_nil(requested) or requested == value) || {:error, :capability_mismatch} do
-      {:ok, value}
-    else
-      {:error, _} = error -> error
+    expect_matches =
+      [:expect, :expected_postcondition]
+      |> Enum.map(&fetch_optional_field(observation, &1))
+      |> Enum.filter(&match?({:ok, observed_expect} when not is_nil(observed_expect), &1))
+
+    expect_ok =
+      expect_matches != [] and
+        Enum.all?(expect_matches, fn {:ok, observed_expect} -> observed_expect == expect end)
+
+    id_ok and expect_ok
+  end
+
+  defp fetch_optional_field(source, key) when is_map(source) do
+    case Map.fetch(source, key) do
+      {:ok, _} = hit -> hit
+      :error -> Map.fetch(source, to_string(key))
+    end
+  end
+
+  defp fetch_optional_field(source, key) when is_list(source) do
+    if Keyword.keyword?(source), do: Keyword.fetch(source, key), else: :error
+  end
+
+  defp fetch_optional_field(_source, _key), do: :error
+
+  defp fetch_rule_capability(rules, key) do
+    case Map.get(rules, key) do
+      value when is_binary(value) and value != "" -> {:ok, value}
       _ -> {:error, {:invalid_field, :admission_rules}}
     end
   end
@@ -538,12 +722,17 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
     end
   end
 
-  defp exact_constraint(%Authority{constraints: constraints}, key, expected) do
+  defp exact_constraint(%Authority{constraints: constraints}, key, expected)
+       when is_map(constraints) do
     actual = Map.get(constraints, key, Map.get(constraints, to_string(key)))
 
     if actual == expected,
       do: :ok,
       else: {:error, {:authority_constraint_mismatch, key, expected, actual}}
+  end
+
+  defp exact_constraint(%Authority{constraints: constraints}, key, expected) do
+    {:error, {:authority_constraint_mismatch, key, expected, constraints}}
   end
 
   defp authorize(%Command{} = command, %Authority{} = authority) do
@@ -580,8 +769,24 @@ defmodule AshA2A.Gall.ProcessFinding.Intervention do
     %{
       code: :process_intervention_refused,
       detail: reason,
-      standing: "REFUSED"
+      standing: "REFUSED[#{refusal_reason_code(reason)}]"
     }
     |> then(&{:error, &1})
   end
+
+  defp refusal_reason_code(reason)
+       when is_atom(reason) and not is_nil(reason) and not is_boolean(reason),
+       do: reason |> Atom.to_string() |> String.upcase()
+
+  defp refusal_reason_code(reason) when is_tuple(reason) and tuple_size(reason) > 0 do
+    case elem(reason, 0) do
+      head when is_atom(head) and not is_nil(head) and not is_boolean(head) ->
+        head |> Atom.to_string() |> String.upcase()
+
+      _ ->
+        "PROCESS_INTERVENTION_REFUSED"
+    end
+  end
+
+  defp refusal_reason_code(_reason), do: "PROCESS_INTERVENTION_REFUSED"
 end

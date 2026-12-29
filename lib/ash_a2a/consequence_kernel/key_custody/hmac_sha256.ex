@@ -13,12 +13,20 @@ defmodule AshA2A.ConsequenceKernel.KeyCustody.HmacSha256 do
   end
 
   @doc false
-  def verify(payload, tag, opts) do
-    with {:ok, expected} <- mac(payload, opts),
-         true <- Plug.Crypto.secure_compare(expected, tag),
-         do: :ok,
-         else: (_ -> {:error, :prepared_authentication_failed})
+  def verify(payload, tag, opts) when is_binary(payload) and is_binary(tag) do
+    case mac(payload, opts) do
+      {:ok, expected} ->
+        case Plug.Crypto.secure_compare(expected, tag) do
+          true -> :ok
+          false -> {:error, :prepared_authentication_failed}
+        end
+
+      {:error, :prepared_key_unavailable} = e ->
+        e
+    end
   end
+
+  def verify(_payload, _tag, _opts), do: {:error, :prepared_authentication_failed}
 
   defp fetch_key(opts) do
     case Keyword.fetch(opts, :key) do

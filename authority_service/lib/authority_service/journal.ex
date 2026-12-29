@@ -36,13 +36,14 @@ defmodule AuthorityService.Journal do
   @spec open(Path.t(), Path.t() | nil) :: {:ok, t()} | {:error, term()}
   def open(path, anchor_path \\ nil) do
     anchor_path = anchor_path || path <> ".anchor"
-    File.mkdir_p!(Path.dirname(path))
-    if not File.exists?(path), do: File.write!(path, "")
-    File.chmod(path, 0o600)
 
-    with {:ok, body} <- File.read(path),
+    with :ok <- File.mkdir_p(Path.dirname(path)),
+         :ok <- ensure_regular_file(path),
+         :ok <- File.chmod(path, 0o600),
+         {:ok, body} <- File.read(path),
          {:ok, j} <- replay(body, %__MODULE__{path: path, anchor_path: anchor_path}),
          :ok <- check_anchor(j),
+         :ok <- require_regular_file(path),
          {:ok, io} <- :file.open(path, [:append, :raw, :binary]),
          j <- %{j | io: io, heads: %{}},
          :ok <- write_anchor(j) do
@@ -54,29 +55,51 @@ defmodule AuthorityService.Journal do
     end
   end
 
+  defp ensure_regular_file(path) do
+    case require_regular_file(path) do
+      {:error, :enoent} ->
+        with {:ok, io} <- :file.open(path, [:write, :exclusive, :raw, :binary]),
+             :ok <- :file.close(io) do
+          require_regular_file(path)
+        end
+
+      other ->
+        other
+    end
+  end
+
+  defp require_regular_file(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular}} -> :ok
+      {:ok, %File.Stat{type: type}} -> {:error, {:not_regular_file, type}}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   # ---- head anchor -------------------------------------------------------
 
   defp check_anchor(%__MODULE__{anchor_path: ap, seq: seq, heads: heads}) do
-    case File.read(ap) do
+    with :ok <- require_regular_file(ap),
+         {:ok, bin} <- File.read(ap) do
+      with {:ok, %{"seq" => aseq, "head" => ahead} = a}
+           when is_integer(aseq) and aseq >= 0 and is_binary(ahead) and map_size(a) == 2 <-
+             Sa2aCrypto.StrictJson.decode(bin) do
+        cond do
+          seq < aseq -> {:error, {:journal_anchor, :journal_truncated}}
+          aseq == 0 and ahead == @genesis -> :ok
+          Map.get(heads, aseq) == ahead -> :ok
+          true -> {:error, {:journal_anchor, :anchor_mismatch}}
+        end
+      else
+        {:ok, _other} -> {:error, {:journal_anchor, :anchor_corrupt}}
+        {:error, _reason} -> {:error, {:journal_anchor, :anchor_corrupt}}
+      end
+    else
       {:error, :enoent} ->
         if seq == 0, do: :ok, else: {:error, {:journal_anchor, :anchor_missing}}
 
       {:error, _} ->
         {:error, {:journal_anchor, :anchor_corrupt}}
-
-      {:ok, bin} ->
-        with {:ok, %{"seq" => aseq, "head" => ahead} = a}
-             when is_integer(aseq) and aseq >= 0 and is_binary(ahead) and map_size(a) == 2 <-
-               Sa2aCrypto.StrictJson.decode(bin) do
-          cond do
-            seq < aseq -> {:error, {:journal_anchor, :journal_truncated}}
-            aseq == 0 and ahead == @genesis -> :ok
-            Map.get(heads, aseq) == ahead -> :ok
-            true -> {:error, {:journal_anchor, :anchor_mismatch}}
-          end
-        else
-          _ -> {:error, {:journal_anchor, :anchor_corrupt}}
-        end
     end
   end
 
@@ -161,7 +184,8 @@ defmodule AuthorityService.Journal do
       {:ok, apply_entry(%{j | seq: seq, head: hash, heads: Map.put(j.heads, seq, hash)}, body)}
     else
       {:error, why} when is_atom(why) -> {:error, why}
-      _ -> {:error, :malformed_line}
+      {:error, _reason} -> {:error, :malformed_line}
+      false -> {:error, :malformed_line}
     end
   end
 end

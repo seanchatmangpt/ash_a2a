@@ -110,26 +110,28 @@ defmodule AshA2A.Security.DataResidency do
   """
   @spec admit(workload(), keyword()) :: {:ok, pass_info()} | refusal()
   def admit(workload, opts \\ []) do
-    case jurisdiction(workload, opts) do
-      nil ->
-        {:ok,
-         %{
-           decision: :pass,
-           node_region: nil,
-           data_jurisdiction: nil,
-           matched_via: :untagged,
-           group: nil
-         }}
+    with :ok <- validate_inputs(workload, opts) do
+      case jurisdiction(workload, opts) do
+        nil ->
+          {:ok,
+           %{
+             decision: :pass,
+             node_region: nil,
+             data_jurisdiction: nil,
+             matched_via: :untagged,
+             group: nil
+           }}
 
-      tag ->
-        case node_region(opts) do
-          {:ok, region} ->
-            decide(tag, region, opts)
+        tag ->
+          case node_region(opts) do
+            {:ok, region} ->
+              decide(tag, region, opts)
 
-          :error ->
-            {:error, :refused_data_residency_unknown_region,
-             "residency-tagged workload (data_jurisdiction=#{inspect(tag)}) on node of unknown region; refusing fail-closed"}
-        end
+            :error ->
+              {:error, :refused_data_residency_unknown_region,
+               "residency-tagged workload (data_jurisdiction=#{inspect(tag)}) on node of unknown region; refusing fail-closed"}
+          end
+      end
     end
   end
 
@@ -141,47 +143,61 @@ defmodule AshA2A.Security.DataResidency do
   """
   @spec receipt(workload(), keyword()) :: receipt()
   def receipt(workload, opts \\ []) do
-    tag = jurisdiction(workload, opts)
+    case validate_inputs(workload, opts) do
+      {:error, code, detail} ->
+        %{
+          code: code,
+          decision: :refused,
+          detail: detail,
+          data_jurisdiction: nil,
+          node_region: nil,
+          decided_at: DateTime.utc_now(),
+          module: __MODULE__
+        }
 
-    {code, region} =
-      case {tag, node_region(opts)} do
-        {nil, _} ->
-          {:passed_untagged, nil}
+      :ok ->
+        tag = jurisdiction(workload, opts)
 
-        {tag, {:ok, region}} ->
-          case decide(tag, region, opts) do
-            {:ok, _} -> {:passed, region}
-            {:error, code, _detail} -> {code, region}
+        {code, region} =
+          case {tag, node_region(opts)} do
+            {nil, _} ->
+              {:passed_untagged, nil}
+
+            {tag, {:ok, region}} ->
+              case decide(tag, region, opts) do
+                {:ok, _} -> {:passed, region}
+                {:error, code, _detail} -> {code, region}
+              end
+
+            {_tag, :error} ->
+              {:refused_data_residency_unknown_region, nil}
           end
 
-        {_tag, :error} ->
-          {:refused_data_residency_unknown_region, nil}
-      end
+        detail =
+          case code do
+            :refused_data_residency_unknown_region ->
+              "residency-tagged workload (data_jurisdiction=#{inspect(tag)}) on node of unknown region; refusing fail-closed"
 
-    detail =
-      case code do
-        :refused_data_residency_unknown_region ->
-          "residency-tagged workload (data_jurisdiction=#{inspect(tag)}) on node of unknown region; refusing fail-closed"
+            :refused_data_residency_violation ->
+              "node region #{inspect(region)} is outside declared data_jurisdiction #{inspect(tag)}"
 
-        :refused_data_residency_violation ->
-          "node region #{inspect(region)} is outside declared data_jurisdiction #{inspect(tag)}"
+            :passed ->
+              "node region #{inspect(region)} satisfies data_jurisdiction #{inspect(tag)}"
 
-        :passed ->
-          "node region #{inspect(region)} satisfies data_jurisdiction #{inspect(tag)}"
+            :passed_untagged ->
+              "workload is not residency-tagged; no residency gate applies"
+          end
 
-        :passed_untagged ->
-          "workload is not residency-tagged; no residency gate applies"
-      end
-
-    %{
-      code: code,
-      decision: refusal?(code),
-      detail: detail,
-      data_jurisdiction: tag,
-      node_region: region,
-      decided_at: DateTime.utc_now(),
-      module: __MODULE__
-    }
+        %{
+          code: code,
+          decision: refusal?(code),
+          detail: detail,
+          data_jurisdiction: tag,
+          node_region: region,
+          decided_at: DateTime.utc_now(),
+          module: __MODULE__
+        }
+    end
   end
 
   @doc """
@@ -189,36 +205,60 @@ defmodule AshA2A.Security.DataResidency do
   pin which precedence level produced the tag under test.
   """
   @spec jurisdiction(workload(), keyword()) :: String.t() | nil
-  def jurisdiction(workload, opts) when is_map(workload) do
+  def jurisdiction(workload, opts) do
     normalize(opts[:data_jurisdiction]) ||
-      fetch_tag(workload) ||
-      fetch_metadata_tag(workload) ||
-      nil
+      if is_map(workload) do
+        fetch_tag(workload) || fetch_metadata_tag(workload)
+      end
   end
-
-  def jurisdiction(_workload, _opts), do: nil
 
   # --- internals ---
 
-  defp fetch_tag(workload) do
-    normalize(Map.get(workload, "data_jurisdiction") || Map.get(workload, :data_jurisdiction))
+  defp validate_inputs(workload, opts) do
+    cond do
+      not is_map(workload) ->
+        {:error, :refused_data_residency_violation,
+         "invalid admission workload; expected map, refusing fail-closed"}
+
+      not Keyword.keyword?(opts) ->
+        {:error, :refused_data_residency_violation,
+         "invalid admission opts; expected keyword list, refusing fail-closed"}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp fetch_tag(map) do
+    resolve_key_tags(
+      normalize(Map.get(map, "data_jurisdiction")),
+      normalize(Map.get(map, :data_jurisdiction))
+    )
   end
 
   defp fetch_metadata_tag(workload) do
-    metadata = Map.get(workload, "metadata") || Map.get(workload, :metadata) || %{}
+    resolve_key_tags(
+      fetch_tag_from_metadata(Map.get(workload, "metadata")),
+      fetch_tag_from_metadata(Map.get(workload, :metadata))
+    )
+  end
 
-    metadata =
-      case metadata do
-        m when is_map(m) -> m
-        _ -> %{}
-      end
+  defp fetch_tag_from_metadata(nil), do: nil
+  defp fetch_tag_from_metadata(m) when is_map(m), do: fetch_tag(m)
+  defp fetch_tag_from_metadata(_other), do: "__invalid_metadata__"
 
-    normalize(Map.get(metadata, "data_jurisdiction") || Map.get(metadata, :data_jurisdiction))
+  defp resolve_key_tags(nil, other), do: other
+  defp resolve_key_tags(other, nil), do: other
+  defp resolve_key_tags(same, same), do: same
+
+  defp resolve_key_tags(str_tag, atom_tag) do
+    "__conflict__: #{inspect(str_tag)} != #{inspect(atom_tag)}"
   end
 
   defp normalize(nil), do: nil
 
-  defp normalize(tag) when is_binary(tag) or is_atom(tag) or is_number(tag) do
+  defp normalize(tag)
+       when is_binary(tag) or (is_atom(tag) and not is_boolean(tag)) or is_number(tag) do
     case tag |> to_string() |> String.trim() do
       "" -> nil
       tag -> tag
@@ -226,15 +266,18 @@ defmodule AshA2A.Security.DataResidency do
   end
 
   # A tag of an unsupported shape (map, list, tuple...) is still a tag:
-  # inspect it so it cannot match any region and the workload is refused,
-  # never silently treated as untagged (fail-open).
-  defp normalize(tag), do: inspect(tag)
+  # emit a fixed sentinel so it cannot match any region and the workload is
+  # refused, never silently treated as untagged (fail-open).
+  defp normalize(_tag), do: "__invalid_tag__"
 
   defp node_region(opts) do
-    region_from(opts[:node_region]) ||
+    if Keyword.has_key?(opts, :node_region) and opts[:node_region] != nil do
+      region_from(opts[:node_region]) || :error
+    else
       provider_region() ||
-      region_from(Application.get_env(:ash_a2a, :node_region)) ||
-      :error
+        region_from(Application.get_env(:ash_a2a, :node_region)) ||
+        :error
+    end
   end
 
   defp region_from(nil), do: nil
@@ -262,7 +305,8 @@ defmodule AshA2A.Security.DataResidency do
             _ -> nil
           end
         catch
-          _kind, _reason -> nil
+          :error, _reason -> nil
+          :exit, _reason -> nil
         end
 
       _ ->
@@ -314,24 +358,36 @@ defmodule AshA2A.Security.DataResidency do
   defp group_match(tag, region, groups) do
     tag_n = String.downcase(tag)
 
-    case Enum.find(groups, fn {name, _} -> String.downcase(name) == tag_n end) do
+    case Enum.find(groups, fn {name, _} -> normalize_group_key(name) == tag_n end) do
       {name, members} when is_list(members) ->
-        {name, Enum.any?(members, &member_match?(&1, String.downcase(region)))}
+        group_name = if is_atom(name), do: Atom.to_string(name), else: name
+        {group_name, Enum.any?(members, &member_match?(&1, String.downcase(region)))}
 
       _ ->
         :no_match
     end
   end
 
+  defp normalize_group_key(name) when is_binary(name), do: String.downcase(name)
+
+  defp normalize_group_key(name)
+       when is_atom(name) and not is_nil(name) and not is_boolean(name),
+       do: name |> Atom.to_string() |> String.downcase()
+
+  defp normalize_group_key(_), do: nil
+
   # Default group members are prefix patterns over the public provider
-  # region lists cited in the moduledoc. A member ending in `*` is a
-  # prefix rule ("eu-*" admits "eu-west-1"); any other member is an exact
-  # region name.
+  # region lists cited in the moduledoc. A member ending in `*` (with a
+  # non-empty prefix; bare `"*"` is disallowed) is a prefix rule ("eu-*"
+  # admits "eu-west-1"); any other member is an exact region name.
   defp member_match?(pattern, region) when is_binary(pattern) and is_binary(region) do
     if String.ends_with?(pattern, "*") do
-      region
-      |> String.downcase()
-      |> String.starts_with?(pattern |> String.trim_trailing("*") |> String.downcase())
+      prefix = pattern |> String.trim_trailing("*") |> String.downcase()
+
+      String.trim(prefix) != "" and
+        region
+        |> String.downcase()
+        |> String.starts_with?(prefix)
     else
       String.downcase(pattern) == String.downcase(region)
     end

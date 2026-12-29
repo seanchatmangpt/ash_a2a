@@ -177,7 +177,20 @@ defmodule AshA2A.ConfigSec.MerkleLoader do
          body_bytes: byte_size(bytes)
        }}
     else
-      _ -> {:error, :"0xE811"}
+      false ->
+        {:error, :"0xE811"}
+
+      {:error, reason} when is_atom(reason) ->
+        {:error, :"0xE811"}
+
+      {_out, exit_code} when is_integer(exit_code) and exit_code != 0 ->
+        {:error, :"0xE811"}
+
+      {:error, {:malformed_digest, _raw}} ->
+        {:error, :"0xE811"}
+
+      {:error, {:digest_byte_size, _other}} ->
+        {:error, :"0xE811"}
     end
   end
 

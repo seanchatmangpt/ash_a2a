@@ -44,6 +44,7 @@ defmodule AshA2A.FinOps.BudgetEnforcer do
   """
 
   @chargeback_event [:ash_a2a, :finops, :chargeback]
+  @min_estimated_tokens 1
 
   @typedoc "Any request-ish term carrying metadata: a map (atom or string keys)."
   @type request :: map()
@@ -63,8 +64,12 @@ defmodule AshA2A.FinOps.BudgetEnforcer do
 
   Opts:
 
-    * `:estimated_tokens` -- the reservation used when the request itself
-      carries no `:estimated_tokens` / `:tokens` metadata (default `0`).
+    * `:estimated_tokens` -- the server-configured minimum reservation floor
+      (default `0`, clamped to at least `#{@min_estimated_tokens}` so 0-token
+      reservations cannot bypass the pre-dispatch ceiling gate); untrusted
+      request `:estimated_tokens` / `:tokens` metadata may raise the
+      estimate (`max(server_est, client_est)`) but cannot lower it below
+      this floor.
   """
   @spec authorize(BudgetStore.store(), request(), keyword()) ::
           {:ok, Chargeback.t()} | {:error, %{code: atom(), detail: term()}}
@@ -104,18 +109,105 @@ defmodule AshA2A.FinOps.BudgetEnforcer do
   what `authorize/3` already reserved; returns the store's record result
   or `:ok` when the actual came in at or under the estimate.
   """
-  @spec settle(BudgetStore.store(), Chargeback.t(), non_neg_integer()) ::
+  @spec settle(BudgetStore.store(), Chargeback.t() | term(), term()) ::
           :ok | {:ok, map()} | {:error, map()}
   def settle(store, %Chargeback{} = tag, actual_tokens)
       when is_integer(actual_tokens) and actual_tokens >= 0 do
-    reserved = tag.requested || 0
+    now = System.system_time(:millisecond)
+    reserved = if is_integer(tag.requested) and tag.requested >= 0, do: tag.requested, else: 0
     delta = actual_tokens - reserved
 
     if delta > 0 do
-      BudgetStore.record(store, tag.budget_account_id, delta)
+      window_opts = settlement_window_opts(tag)
+
+      try do
+        case BudgetStore.record_actual(store, tag.budget_account_id, delta, window_opts) do
+          {:ok, settled} ->
+            emit_settled(tag, settled, delta, actual_tokens, now)
+            {:ok, settled}
+
+          {:error, %{code: _} = refusal} ->
+            emit_partial(refusal, now, false, tag.cost_center, tag.window_ms)
+            {:error, refusal}
+
+          {:error, reason} ->
+            wrapped = %{
+              code: :invalid_request,
+              reason: reason,
+              detail: %{
+                budget_account_id: tag.budget_account_id,
+                requested: delta,
+                reason: reason
+              }
+            }
+
+            emit_partial(wrapped, now, false, tag.cost_center, tag.window_ms)
+            {:error, wrapped}
+        end
+      catch
+        :exit, reason ->
+          refusal = %{
+            code: :missing_evidence,
+            detail: %{
+              budget_account_id: tag.budget_account_id,
+              requested: delta,
+              reason: :budget_store_unavailable,
+              exit_reason: reason
+            }
+          }
+
+          emit_partial(refusal, now, false, tag.cost_center, tag.window_ms)
+          {:error, refusal}
+      end
     else
+      emit_settled(tag, %{}, delta, actual_tokens, now)
       :ok
     end
+  end
+
+  def settle(_store, %Chargeback{} = tag, actual_tokens) do
+    now = System.system_time(:millisecond)
+
+    refusal = %{
+      code: :invalid_request,
+      reason: :invalid_token_amount,
+      value: actual_tokens,
+      detail: %{
+        budget_account_id: tag.budget_account_id,
+        reason: :invalid_token_amount,
+        value: actual_tokens
+      }
+    }
+
+    emit_partial(refusal, now, false, tag.cost_center, tag.window_ms)
+    {:error, refusal}
+  end
+
+  def settle(_store, invalid_tag, _actual_tokens) do
+    now = System.system_time(:millisecond)
+
+    refusal = %{
+      code: :invalid_request,
+      reason: :invalid_chargeback_tag,
+      value: invalid_tag,
+      detail: %{
+        reason: :invalid_chargeback_tag,
+        value: invalid_tag
+      }
+    }
+
+    emit_partial(refusal, now, false, nil)
+    {:error, refusal}
+  end
+
+  defp settlement_window_opts(%Chargeback{} = tag) do
+    []
+    |> maybe_put_opt(:window_ms, tag.window_ms, &(is_integer(&1) and &1 > 0))
+    |> maybe_put_opt(:window_started_at, tag.window_started_at, &(is_integer(&1) and &1 >= 0))
+  end
+
+  defp maybe_put_opt(opts, key, value, pred) do
+    if pred.(value), do: [{key, value} | opts], else: opts
   end
 
   # -- attribution (FR-05.1) --
@@ -139,93 +231,199 @@ defmodule AshA2A.FinOps.BudgetEnforcer do
     end
   end
 
-  defp fetch_field(request, key, header_forms) do
-    cond do
-      value = fetch_any(request, [key, Atom.to_string(key)]) ->
+  defp fetch_field(request, key, header_forms) when is_map(request) do
+    case fetch_any(request, header_forms ++ [key, Atom.to_string(key)]) do
+      :absent ->
+        case default_for(key) do
+          nil -> {:error, key}
+          value -> {:ok, value}
+        end
+
+      {:ok, value} ->
         {:ok, value}
 
-      value = fetch_any(request, header_forms) ->
-        {:ok, value}
-
-      value = default_for(key) ->
-        {:ok, value}
-
-      true ->
+      {:invalid, _raw} ->
         {:error, key}
     end
   end
 
+  defp fetch_field(_request, key, _header_forms), do: {:error, key}
+
   defp fetch_any(request, keys) do
-    Enum.find_value(keys, fn key -> fetch_key(request, key) end)
+    results = Enum.map(keys, &fetch_key(request, &1))
+
+    case Enum.find(results, &match?({:invalid, _}, &1)) do
+      {:invalid, _} = invalid ->
+        invalid
+
+      nil ->
+        values = for {:ok, value} <- results, uniq: true, do: value
+
+        case values do
+          [] -> :absent
+          [value] -> {:ok, value}
+          [_ | _] -> {:invalid, :conflicting_values}
+        end
+    end
   end
 
   defp fetch_key(request, key) when is_map(request) do
     case Map.fetch(request, key) do
-      {:ok, value} when not is_nil(value) -> value
-      _ -> nil
+      {:ok, value} ->
+        case normalize_attribution(value) do
+          nil -> {:invalid, value}
+          normalized -> {:ok, normalized}
+        end
+
+      :error ->
+        :absent
     end
   end
 
-  defp fetch_key(_request, _key), do: nil
+  defp fetch_key(request, _key), do: {:invalid, request}
 
   defp default_for(key) do
+    default_key =
+      if key == :cost_center, do: :default_cost_center, else: :default_budget_account_id
+
     case Application.get_env(:ash_a2a, :finops, []) do
       conf when is_list(conf) ->
-        default_key =
-          if key == :cost_center, do: :default_cost_center, else: :default_budget_account_id
-
-        conf[default_key]
+        if Keyword.keyword?(conf), do: normalize_attribution(conf[default_key]), else: nil
 
       %{} = conf ->
-        default_key =
-          if key == :cost_center, do: :default_cost_center, else: :default_budget_account_id
-
-        conf[default_key]
+        normalize_attribution(Map.get(conf, default_key))
 
       _other ->
         nil
     end
   end
 
+  defp normalize_attribution(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp normalize_attribution(value)
+       when is_atom(value) and not is_boolean(value) and not is_nil(value) do
+    if String.trim(Atom.to_string(value)) == "", do: nil, else: value
+  end
+
+  defp normalize_attribution(_value), do: nil
+
   # -- reservation (FR-05.2/05.3) --
 
   defp reserve(store, request, budget_account_id, opts) do
-    estimated = estimated_tokens(request, opts)
+    with {:ok, estimated} <- estimated_tokens(request, opts) do
+      try do
+        case BudgetStore.record(store, budget_account_id, estimated) do
+          {:ok, reservation} ->
+            {:ok, Map.put(reservation, :requested, estimated)}
 
-    case BudgetStore.record(store, budget_account_id, estimated) do
-      {:ok, reservation} ->
-        {:ok, Map.put(reservation, :requested, estimated)}
+          {:error, %{code: :missing_evidence, detail: detail}} when is_map(detail) ->
+            {:error,
+             %{
+               code: :missing_evidence,
+               detail:
+                 Map.merge(detail, %{
+                   reason: "no hard budget ceiling configured for this account"
+                 })
+             }}
 
-      {:error, %{code: :missing_evidence, detail: detail}} ->
+          {:error, %{code: :budget_exceeded, detail: detail}} when is_map(detail) ->
+            {:error, %{code: :budget_exceeded, detail: Map.put(detail, :requested, estimated)}}
+
+          {:error, other} ->
+            {:error,
+             %{
+               code: :missing_evidence,
+               detail: %{
+                 budget_account_id: budget_account_id,
+                 requested: estimated,
+                 reason: :budget_store_error,
+                 error: other
+               }
+             }}
+        end
+      catch
+        :exit, reason ->
+          {:error,
+           %{
+             code: :missing_evidence,
+             detail: %{
+               budget_account_id: budget_account_id,
+               requested: estimated,
+               reason: :budget_store_unavailable,
+               exit_reason: reason
+             }
+           }}
+      end
+    else
+      {:error, %{code: code, reason: reason, value: raw}} ->
         {:error,
          %{
-           code: :missing_evidence,
-           detail:
-             Map.merge(detail, %{reason: "no hard budget ceiling configured for this account"})
+           code: code,
+           reason: reason,
+           value: raw,
+           detail: %{
+             budget_account_id: budget_account_id,
+             reason: reason,
+             value: raw
+           }
          }}
 
-      {:error, %{code: :budget_exceeded, detail: detail}} ->
-        {:error, %{code: :budget_exceeded, detail: Map.put(detail, :requested, estimated)}}
+      {:error, other} ->
+        {:error,
+         %{
+           code: :invalid_request,
+           detail: %{
+             budget_account_id: budget_account_id,
+             reason: :invalid_request,
+             error: other
+           }
+         }}
     end
   end
 
-  defp estimated_tokens(request, opts) do
-    cond do
-      value = fetch_key(request, :estimated_tokens) -> normalize_amount(value)
-      value = fetch_key(request, :tokens) -> normalize_amount(value)
-      value = fetch_key(request, "estimated_tokens") -> normalize_amount(value)
-      value = fetch_key(request, "tokens") -> normalize_amount(value)
-      true -> normalize_amount(Keyword.get(opts, :estimated_tokens, 0))
+  defp estimated_tokens(request, _opts) when not is_map(request) do
+    {:error, %{code: :invalid_request, reason: :invalid_request, value: request}}
+  end
+
+  defp estimated_tokens(request, opts) when is_map(request) do
+    if Keyword.keyword?(opts) do
+      with {:ok, server_est} <- normalize_amount(Keyword.get(opts, :estimated_tokens, 0)),
+           {:ok, estimated} <- resolve_client_estimate(request, server_est) do
+        {:ok, max(estimated, @min_estimated_tokens)}
+      end
+    else
+      {:error, %{code: :invalid_request, reason: :invalid_opts, value: opts}}
     end
   end
 
-  defp normalize_amount(value) when is_integer(value) and value >= 0, do: value
+  defp resolve_client_estimate(request, server_est) do
+    Enum.reduce_while(
+      [:estimated_tokens, :tokens, "estimated_tokens", "tokens"],
+      {:ok, server_est},
+      fn key, {:ok, max_est} ->
+        case Map.fetch(request, key) do
+          {:ok, raw_client} ->
+            case normalize_amount(raw_client) do
+              {:ok, client_est} -> {:cont, {:ok, max(max_est, client_est)}}
+              {:error, _} = err -> {:halt, err}
+            end
 
-  defp normalize_amount(value) when is_integer(value),
-    do: raise(ArgumentError, "estimated tokens must be non-negative, got: #{inspect(value)}")
+          :error ->
+            {:cont, {:ok, max_est}}
+        end
+      end
+    )
+  end
 
-  defp normalize_amount(value) do
-    raise ArgumentError, "estimated tokens must be a non-negative integer, got: #{inspect(value)}"
+  defp normalize_amount(value) when is_integer(value) and value >= 0, do: {:ok, value}
+
+  defp normalize_amount(raw) do
+    {:error, %{code: :invalid_request, reason: :invalid_token_amount, value: raw}}
   end
 
   # -- telemetry (chargeback tagging) --
@@ -243,17 +441,40 @@ defmodule AshA2A.FinOps.BudgetEnforcer do
     })
   end
 
+  defp emit_settled(%Chargeback{} = tag, settled, delta, actual_tokens, now) do
+    tokens = max(delta, 0)
+
+    :telemetry.execute(
+      @chargeback_event,
+      %{tokens: tokens, delta: delta, actual_tokens: actual_tokens, system_time: now},
+      %{
+        cost_center: tag.cost_center,
+        budget_account_id: tag.budget_account_id,
+        ceiling: Map.get(settled, :ceiling, tag.ceiling),
+        window_started_at: Map.get(settled, :window_started_at, tag.window_started_at),
+        window_ms: Map.get(settled, :window_ms, tag.window_ms),
+        consumed: Map.get(settled, :consumed, tag.consumed),
+        admitted: true,
+        code: nil,
+        delta: delta,
+        actual_tokens: actual_tokens,
+        phase: :settle
+      }
+    )
+  end
+
   # A refusal that carries no tag (attribution or budget unresolvable):
   # still chargeback-tagged with whatever attribution resolved.
-  defp emit_partial(%{code: code, detail: detail}, now, admitted, cost_center) do
-    account = detail[:budget_account_id] || detail[:missing]
+  defp emit_partial(%{code: code} = refusal, now, admitted, cost_center, window_ms \\ nil) do
+    detail = Map.get(refusal, :detail, %{})
+    account = detail[:budget_account_id]
 
     :telemetry.execute(@chargeback_event, %{tokens: detail[:requested] || 0, system_time: now}, %{
       cost_center: cost_center,
       budget_account_id: account,
       ceiling: detail[:ceiling],
       window_started_at: detail[:window_started_at],
-      window_ms: nil,
+      window_ms: window_ms || detail[:window_ms],
       consumed: detail[:consumed],
       admitted: admitted,
       code: code

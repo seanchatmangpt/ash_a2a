@@ -72,7 +72,8 @@ defmodule AshA2A.ToA2AError.Wire do
          [_ | _] = violations <- field_violations(error) do
       [error_info("INVALID_PARAMS", message), Error.bad_request(violations)]
     else
-      _ -> message
+      false -> message
+      [] -> message
     end
   end
 

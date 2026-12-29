@@ -16,7 +16,11 @@ defmodule AshA2A.CapabilityRelease do
   for that call automatically.
   """
 
-  @digest ~r/^(?:sha256|blake3):[0-9a-f]{64}$/
+  # ABI v2 requires migrating out the `sha256:` alternative once existing
+  # `sha256:` fixtures/manifests are upgraded to `sha512:`.
+  @digest ~r/\A(?:sha512:[0-9a-f]{128}|sha256:[0-9a-f]{64})\z/
+  @zero_sha256 "sha256:" <> String.duplicate("0", 64)
+  @zero_sha512 "sha512:" <> String.duplicate("0", 128)
 
   defmodule Capability do
     @moduledoc false
@@ -213,7 +217,7 @@ defmodule AshA2A.CapabilityRelease do
   def select(%Closure{} = closure, capability_id) when is_binary(capability_id) do
     case Map.fetch(closure.capabilities, capability_id) do
       {:ok, %Capability{state: :released} = capability} -> {:ok, capability}
-      :error -> {:error, {:capability_not_released, capability_id, closure.digest}}
+      _ -> {:error, {:capability_not_released, capability_id, closure.digest}}
     end
   end
 
@@ -361,14 +365,24 @@ defmodule AshA2A.CapabilityRelease do
       Keyword.get(opts, :capability_release_closure) ||
         Application.get_env(:ash_a2a, :capability_release_closure)
 
+    env_mode = Application.get_env(:ash_a2a, :capability_release_mode, :legacy)
+
     mode =
-      Keyword.get_lazy(opts, :capability_release_mode, fn ->
-        cond do
-          Keyword.has_key?(opts, :capability_release_closure) -> :strict
-          Application.get_env(:ash_a2a, :capability_release_mode) == :strict -> :strict
-          true -> :legacy
-        end
-      end)
+      case Keyword.fetch(opts, :capability_release_mode) do
+        {:ok, :legacy} when env_mode == :strict ->
+          :legacy_override_rejected
+
+        {:ok, opt_mode} ->
+          opt_mode
+
+        :error ->
+          cond do
+            env_mode == :strict -> :strict
+            env_mode != :legacy -> env_mode
+            Keyword.has_key?(opts, :capability_release_closure) -> :strict
+            true -> :legacy
+          end
+      end
 
     {mode, closure}
   end
@@ -483,10 +497,16 @@ defmodule AshA2A.CapabilityRelease do
   defp validate_text!(name, _value), do: raise(ArgumentError, "#{name} must be a string")
 
   defp validate_digest(name, value) when is_binary(value) do
-    if Regex.match?(@digest, value), do: :ok, else: {:error, {:invalid_digest, name}}
+    if Regex.match?(@digest, value) and not all_zero_digest?(value) do
+      :ok
+    else
+      {:error, {:invalid_digest, name}}
+    end
   end
 
   defp validate_digest(name, _value), do: {:error, {:invalid_digest, name}}
+
+  defp all_zero_digest?(value), do: value in [@zero_sha256, @zero_sha512]
 
   defp validate_digest!(name, value) do
     case validate_digest(name, value) do

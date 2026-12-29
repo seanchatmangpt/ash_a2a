@@ -7,7 +7,7 @@ defmodule AshA2A.ConsequenceKernel.Claims.ReceiptChain do
 
   def append(prev, event) when is_binary(prev) and is_map(event),
     do:
-      Canonical.digest(%{
+      Canonical.digest_sha512(%{
         "schema" => "sa2a.receipt-chain-link.v1",
         "previous" => prev,
         "event" => norm(event)

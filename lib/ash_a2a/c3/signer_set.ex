@@ -17,11 +17,32 @@ defmodule AshA2A.C3.SignerSet do
   """
   alias Sa2aCrypto.Quorum
 
+  @profile_cnsa2 0x0014
+
   @spec quorum([term()], pos_integer(), atom()) :: {:ok, map()} | {:error, atom()}
   def quorum(standings, k, min_tier \\ :i1), do: Quorum.from_standings(standings, k, min_tier)
 
   @spec evaluate([term()], term(), {module(), term()}, map() | keyword()) ::
           {:ok, map()} | {:error, atom()}
-  def evaluate(envelopes, message, registry, policy),
-    do: Quorum.evaluate(envelopes, message, registry, policy)
+  def evaluate(envelopes, message, registry, policy) do
+    if (is_map(policy) and not is_struct(policy)) or Keyword.keyword?(policy) do
+      Quorum.evaluate(envelopes, message, registry, default_required_profile(policy))
+    else
+      {:error, :invalid_policy}
+    end
+  end
+
+  defp default_required_profile(policy) when is_map(policy) do
+    case Map.get(policy, :required_profile) do
+      nil -> Map.put(policy, :required_profile, @profile_cnsa2)
+      _ -> policy
+    end
+  end
+
+  defp default_required_profile(policy) when is_list(policy) do
+    case Keyword.get(policy, :required_profile) do
+      nil -> Keyword.put(policy, :required_profile, @profile_cnsa2)
+      _ -> policy
+    end
+  end
 end

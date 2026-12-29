@@ -156,7 +156,8 @@ defmodule AshA2A.Sim.Parity do
          {:ok, report} <- Jason.decode(body) do
       {:ok, Map.put(report, "matrix", output)}
     else
-      _ -> {:error, "parity.py wrote no report: #{String.slice(output, -600, 600)}"}
+      {:error, _reason} ->
+        {:error, "parity.py wrote no report: #{String.slice(output, -600, 600)}"}
     end
   end
 

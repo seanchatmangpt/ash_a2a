@@ -89,15 +89,25 @@ defmodule Mix.Tasks.AshA2a.C2.Court do
   end
 
   defp summarize(path) do
-    with {:ok, body} <- File.read(path),
-         {:ok, %{"summary" => s, "commit_sha" => sha}} <- Jason.decode(body) do
-      Mix.shell().info(
-        "C2 court @ #{sha}: overall=#{s["overall"]} attacks=#{s["attacks"]} verdicts=#{inspect(s["verdicts"])}"
-      )
+    case File.read(path) do
+      {:ok, body} ->
+        case Jason.decode(body) do
+          {:ok, %{"summary" => s, "commit_sha" => sha}} ->
+            Mix.shell().info(
+              "C2 court @ #{sha}: overall=#{s["overall"]} attacks=#{s["attacks"]} verdicts=#{inspect(s["verdicts"])}"
+            )
 
-      Mix.shell().info("report: #{path}")
-    else
-      _ -> Mix.shell().error("no report at #{path}")
+            Mix.shell().info("report: #{path}")
+
+          {:ok, _other} ->
+            Mix.shell().error("no report at #{path}")
+
+          {:error, _reason} ->
+            Mix.shell().error("no report at #{path}")
+        end
+
+      {:error, _reason} ->
+        Mix.shell().error("no report at #{path}")
     end
   end
 end

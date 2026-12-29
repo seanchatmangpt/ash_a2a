@@ -25,6 +25,9 @@ defmodule AshA2A.Gall.Closure.ReplayGuard do
       not present?(prev_actuation) or not present?(curr_actuation) ->
         {:error, {:refused_gall, :replay_guard, :missing_actuation_id}}
 
+      prev_key == curr_key and prev_actuation == curr_actuation and prev_command != curr_command ->
+        {:error, {:refused_gall, :replay_guard, :actuation_identity_conflict}}
+
       prev_key == curr_key and prev_actuation == curr_actuation ->
         {:ok, :exact_replay}
 
@@ -34,6 +37,9 @@ defmodule AshA2A.Gall.Closure.ReplayGuard do
       prev_actuation == curr_actuation and prev_key != curr_key ->
         {:error, {:refused_gall, :replay_guard, :actuation_identity_conflict}}
 
+      (prev_command == curr_command or prev_key == curr_key) and prev_actuation != curr_actuation ->
+        {:error, {:refused_gall, :replay_guard, :actuation_identity_conflict}}
+
       true ->
         {:ok, :distinct}
     end
@@ -41,7 +47,5 @@ defmodule AshA2A.Gall.Closure.ReplayGuard do
 
   def classify(_, _), do: {:error, {:refused_gall, :replay_guard, :invalid_receipt}}
 
-  defp present?(nil), do: false
-  defp present?(value) when is_binary(value), do: AshA2A.Gall.Fields.non_empty_binary?(value)
-  defp present?(_), do: true
+  defp present?(value), do: AshA2A.Gall.Fields.non_empty_binary?(value)
 end

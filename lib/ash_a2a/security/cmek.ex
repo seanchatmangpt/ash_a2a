@@ -58,7 +58,8 @@ defmodule AshA2A.Security.CMEK do
   """
   @spec encrypt_payload(binary(), dek()) ::
           {:ok, %{ciphertext: binary(), iv: <<_::96>>, tag: <<_::128>>}} | no_return()
-  def encrypt_payload(plaintext, dek) when is_binary(plaintext) and is_binary(dek) do
+  def encrypt_payload(plaintext, dek)
+      when is_binary(plaintext) and is_binary(dek) and byte_size(dek) == 32 do
     iv = :crypto.strong_rand_bytes(12)
 
     {ciphertext, tag} =
@@ -113,13 +114,12 @@ defmodule AshA2A.Security.CMEK do
   @spec validate_envelope(term()) :: :ok | refusal()
   def validate_envelope(envelope) when is_map(envelope) do
     with :ok <- require_binary(envelope, :ciphertext),
-         :ok <- require_binary(envelope, :wrapped_dek),
+         :ok <- require_non_empty_binary(envelope, :wrapped_dek),
          :ok <- require_sized(envelope, :iv, 12),
-         :ok <- require_sized(envelope, :tag, 16) do
-      case envelope do
-        %{kek_version_id: v} when is_integer(v) and v > 0 -> :ok
-        _ -> invalid_envelope_refusal(:kek_version_id)
-      end
+         :ok <- require_sized(envelope, :tag, 16),
+         :ok <- require_pos_integer(envelope, :kek_version_id),
+         :ok <- validate_optional_algorithm(envelope) do
+      validate_optional_non_empty_binary(envelope, :kek_id)
     end
   end
 
@@ -138,10 +138,41 @@ defmodule AshA2A.Security.CMEK do
     end
   end
 
+  defp require_non_empty_binary(envelope, field) do
+    case envelope do
+      %{^field => value} when is_binary(value) and byte_size(value) > 0 -> :ok
+      _ -> invalid_envelope_refusal(field)
+    end
+  end
+
   defp require_sized(envelope, field, size) do
     case envelope do
       %{^field => value} when is_binary(value) and byte_size(value) == size -> :ok
       _ -> invalid_envelope_refusal(field)
+    end
+  end
+
+  defp require_pos_integer(envelope, field) do
+    case envelope do
+      %{^field => value} when is_integer(value) and value > 0 -> :ok
+      _ -> invalid_envelope_refusal(field)
+    end
+  end
+
+  defp validate_optional_algorithm(envelope) do
+    alg = algorithm()
+
+    case Map.fetch(envelope, :algorithm) do
+      :error -> :ok
+      {:ok, ^alg} -> :ok
+      {:ok, _} -> invalid_envelope_refusal(:algorithm)
+    end
+  end
+
+  defp validate_optional_non_empty_binary(envelope, field) do
+    case Map.fetch(envelope, field) do
+      :error -> :ok
+      {:ok, _} -> require_non_empty_binary(envelope, field)
     end
   end
 

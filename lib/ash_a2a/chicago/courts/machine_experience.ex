@@ -280,7 +280,9 @@ defmodule AshA2A.Chicago.Courts.MachineExperience do
            :no_match
        end}
     else
-      _ -> {:error, "candidate did not yield a deterministic generator"}
+      :no_match -> {:error, "candidate did not yield a deterministic generator"}
+      nil -> {:error, "candidate did not yield a deterministic generator"}
+      {:error, _reason} -> {:error, "candidate did not yield a deterministic generator"}
     end
   end
 

@@ -150,7 +150,8 @@ if Code.ensure_loaded?(GRPC) do
       GRPC.Stub.disconnect(channel)
       :ok
     catch
-      _, _ -> :ok
+      :exit, _reason -> :ok
+      :throw, _reason -> :ok
     end
 
     defp with_channel(client, fun) do
@@ -530,7 +531,8 @@ if Code.ensure_loaded?(GRPC) do
         GRPC.Stub.end_stream(stream)
         :ok
       catch
-        _, _ -> :ok
+        :exit, _reason -> :ok
+        :throw, _reason -> :ok
       end
     end
 
@@ -616,14 +618,16 @@ if Code.ensure_loaded?(GRPC) do
 
     def map_error(other), do: other
 
-    defp decode_error_info(value) do
+    defp decode_error_info(value) when is_binary(value) do
       case Google.Rpc.ErrorInfo.decode(value) do
         %Google.Rpc.ErrorInfo{reason: reason} = info when reason not in [nil, ""] -> info
         _ -> nil
       end
     rescue
-      _ -> nil
+      Protobuf.DecodeError -> nil
     end
+
+    defp decode_error_info(_other), do: nil
 
     # -- helpers ---------------------------------------------------------------------
 

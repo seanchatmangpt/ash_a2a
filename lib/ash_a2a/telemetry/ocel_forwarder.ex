@@ -45,7 +45,7 @@ defmodule AshA2A.Telemetry.OcelForwarder do
 
   require Logger
 
-  alias AshA2A.Telemetry.DispatchEvent
+  alias AshA2A.Telemetry.{DispatchEvent, OcelConsumer, Redact}
 
   @pending_key :ash_a2a_ocel_pending_dispatch
   @dispatch_handler_id {__MODULE__, :dispatch_stop}
@@ -146,33 +146,28 @@ defmodule AshA2A.Telemetry.OcelForwarder do
 
   @spec attach!() :: :ok
   def attach! do
-    :ok = attach(@dispatch_handler_id, [:ash_a2a, :dispatch, :stop])
-    :ok = attach(@exception_handler_id, [:ash_a2a, :dispatch, :exception])
-    :ok = attach(@receipt_handler_id, [:ash_a2a, :receipt, :committed])
-    :ok = attach(@outboxed_handler_id, [:ash_a2a, :receipt, :outboxed])
-
-    for stage <- @boundary_stages do
-      :ok = attach({__MODULE__, :boundary, stage}, [:ash_a2a, :command_bus, stage])
-    end
-
-    :ok = attach({__MODULE__, :cancel_stop}, [:a2a, :agent, :cancel, :stop])
-    :ok = attach({__MODULE__, :observe}, [:ash_a2a, :dispatch, :observe])
-    :ok
+    OcelConsumer.attach!(handler_specs(), &__MODULE__.handle_event/4)
   end
 
   @spec detach() :: :ok | {:error, :not_found}
   def detach do
-    results = [
-      :telemetry.detach(@dispatch_handler_id),
-      :telemetry.detach(@exception_handler_id),
-      :telemetry.detach(@receipt_handler_id),
-      :telemetry.detach(@outboxed_handler_id),
-      :telemetry.detach({__MODULE__, :cancel_stop}),
-      :telemetry.detach({__MODULE__, :observe})
-      | for(stage <- @boundary_stages, do: :telemetry.detach({__MODULE__, :boundary, stage}))
-    ]
+    handler_specs()
+    |> Enum.map(&elem(&1, 0))
+    |> OcelConsumer.detach()
+  end
 
-    if :ok in results, do: :ok, else: {:error, :not_found}
+  defp handler_specs do
+    [
+      {@dispatch_handler_id, [:ash_a2a, :dispatch, :stop], nil},
+      {@exception_handler_id, [:ash_a2a, :dispatch, :exception], nil},
+      {@receipt_handler_id, [:ash_a2a, :receipt, :committed], nil},
+      {@outboxed_handler_id, [:ash_a2a, :receipt, :outboxed], nil},
+      {{__MODULE__, :cancel_stop}, [:a2a, :agent, :cancel, :stop], nil},
+      {{__MODULE__, :observe}, [:ash_a2a, :dispatch, :observe], nil}
+      | Enum.map(@boundary_stages, fn stage ->
+          {{__MODULE__, :boundary, stage}, [:ash_a2a, :command_bus, stage], nil}
+        end)
+    ]
   end
 
   @doc """
@@ -201,6 +196,7 @@ defmodule AshA2A.Telemetry.OcelForwarder do
   @spec handle_event(:telemetry.event_name(), :telemetry.event_measurements(), map(), term()) ::
           :ok
   def handle_event([:ash_a2a, :dispatch, :exception], measurements, metadata, _config) do
+    Process.delete(@pending_key)
     cfg = snapshot()
 
     case cfg.url do
@@ -227,25 +223,12 @@ defmodule AshA2A.Telemetry.OcelForwarder do
   end
 
   def handle_event(
-        [:ash_a2a, :receipt, :committed],
+        [:ash_a2a, :receipt, stage],
         _measurements,
         %{receipt: %AshA2A.Receipt{} = receipt},
         _config
-      ) do
-    cfg = snapshot()
-
-    case cfg.url do
-      nil -> :ok
-      url -> post_receipt(cfg, url, receipt)
-    end
-  end
-
-  def handle_event(
-        [:ash_a2a, :receipt, :outboxed],
-        _measurements,
-        %{receipt: %AshA2A.Receipt{} = receipt},
-        _config
-      ) do
+      )
+      when stage in [:committed, :outboxed] do
     cfg = snapshot()
 
     case cfg.url do
@@ -376,7 +359,7 @@ defmodule AshA2A.Telemetry.OcelForwarder do
           spec.seq
         ),
       "event_type" => spec.type,
-      "event_time" => DateTime.utc_now() |> DateTime.to_iso8601(),
+      "event_time" => resolve_event_time(spec),
       "attributes" => spec.attributes,
       "relationships" =>
         Enum.map(objects, &%{"object_id" => &1["object_id"], "qualifier" => &1["object_type"]}),
@@ -384,8 +367,19 @@ defmodule AshA2A.Telemetry.OcelForwarder do
     }
   end
 
+  defp resolve_event_time(spec) do
+    case Map.get(spec, :event_time) || Map.get(spec, "event_time") do
+      value when is_binary(value) and value != "" -> value
+      %DateTime{} = dt -> DateTime.to_iso8601(dt)
+      _ -> DispatchEvent.now()
+    end
+  end
+
   defp deliver_lifecycle(spec) do
-    event = lifecycle_event(spec)
+    event =
+      spec
+      |> Map.put(:event_time, resolve_event_time(spec))
+      |> lifecycle_event()
     cfg = snapshot()
 
     Enum.each(AshA2A.Telemetry.OcelSink.sinks(), fn
@@ -404,41 +398,60 @@ defmodule AshA2A.Telemetry.OcelForwarder do
 
   # P5: :jsonl / :accumulator run off the telemetry handler, in the same
   # (bounded) Task.Supervisor as :http. A saturated or absent supervisor sheds
-  # the delivery with a rate-limited warning; the handler never raises.
+  # the delivery with a rate-limited warning, counter increment, and telemetry
+  # event; the handler never raises.
   defp async_sink_delivery(cfg, sink, event) do
-    logger_metadata = Logger.metadata()
-
-    result =
-      try do
-        Task.Supervisor.start_child(cfg.supervisor, fn ->
-          Logger.metadata(logger_metadata)
-
-          case AshA2A.Telemetry.OcelSink.deliver(sink, event) do
-            :ok ->
-              :ok
-
-            {:error, reason} ->
-              rate_limited_warning(fn ->
-                "OCEL sink #{inspect(sink)} failed: #{inspect(reason)}"
-              end)
-          end
-        end)
-      rescue
-        error -> {:error, {:task_supervisor_error, error}}
-      catch
-        :exit, reason -> {:error, {:task_supervisor_exit, reason}}
-      end
-
-    case result do
+    case start_delivery_task(cfg, fn -> deliver_sink(cfg, sink, event) end) do
       {:ok, _pid} ->
         :ok
 
       {:error, reason} ->
-        rate_limited_warning(fn ->
-          "OCEL sink #{inspect(sink)} shed: #{inspect(reason)}"
+        endpoint = sink_endpoint(sink)
+
+        rate_limited_warning(
+          fn -> "OCEL sink #{endpoint} shed: #{inspect(Redact.error_summary(reason))}" end,
+          cfg.log_interval_ms
+        )
+
+        record_shed(endpoint, reason)
+    end
+  end
+
+  defp deliver_sink(cfg, sink, event) do
+    endpoint = sink_endpoint(sink)
+    started = System.monotonic_time()
+
+    outcome = OcelConsumer.protect(fn -> AshA2A.Telemetry.OcelSink.deliver(sink, event) end)
+
+    duration = System.monotonic_time() - started
+
+    case outcome do
+      {:ok, :ok} ->
+        delivered(endpoint, duration)
+
+      {:ok, {:error, reason}} ->
+        failed(cfg, endpoint, duration, nil, transport_reason(reason), fn ->
+          "OCEL sink #{endpoint} failed: #{inspect(Redact.error_summary(reason))}"
+        end)
+
+      {:raised, error} ->
+        failed(cfg, endpoint, duration, nil, :raised, fn ->
+          "unexpected error in OCEL sink #{endpoint}: " <>
+            inspect(raised_summary(error))
+        end)
+
+      {:caught, kind, reason} ->
+        failed(cfg, endpoint, duration, nil, :caught, fn ->
+          "unexpected #{kind} in OCEL sink #{endpoint}: " <>
+            inspect(raised_summary({kind, reason}))
         end)
     end
   end
+
+  defp sink_endpoint(:jsonl), do: "sink:jsonl"
+  defp sink_endpoint({:jsonl, _path}), do: "sink:jsonl"
+  defp sink_endpoint(sink) when is_atom(sink), do: "sink:#{sink}"
+  defp sink_endpoint(other), do: "sink:#{AshA2A.Telemetry.Redact.term_shape(other)}"
 
   @doc """
   Total events delivered to the forwarder that matched no clause (catch-all).
@@ -487,41 +500,35 @@ defmodule AshA2A.Telemetry.OcelForwarder do
     :ok
   end
 
-  defp attach(handler_id, event) do
-    case :telemetry.attach(handler_id, event, &__MODULE__.handle_event/4, nil) do
-      :ok -> :ok
-      {:error, :already_exists} -> :ok
-    end
-  end
-
   @doc "Configured OCEL ingest URL: `config :ash_a2a, :ocel_ingest_url` (default `nil` = forwarding disabled)."
   @spec ingest_url() :: String.t() | nil
   def ingest_url, do: Application.get_env(:ash_a2a, :ocel_ingest_url)
 
   defp async_post_event(cfg, url, event) do
-    # OBS-12: Task.Supervisor children do not inherit Logger metadata; carry
-    # the dispatching process's correlation keys into the POST task.
-    logger_metadata = Logger.metadata()
-
-    result =
-      try do
-        Task.Supervisor.start_child(cfg.supervisor, fn ->
-          Logger.metadata(logger_metadata)
-          post_event(cfg, url, event)
-        end)
-      rescue
-        error -> {:error, {:task_supervisor_error, error}}
-      catch
-        :exit, reason -> {:error, {:task_supervisor_exit, reason}}
-      end
-
-    case result do
+    case start_delivery_task(cfg, fn -> post_event(cfg, url, event) end) do
       {:ok, _pid} ->
         :ok
 
       {:error, reason} ->
         shed_event(url, reason)
         :ok
+    end
+  end
+
+  defp start_delivery_task(cfg, fun) do
+    # OBS-12: Task.Supervisor children do not inherit Logger metadata; carry
+    # the dispatching process's correlation keys into the delivery task.
+    logger_metadata = Logger.metadata()
+
+    try do
+      Task.Supervisor.start_child(cfg.supervisor, fn ->
+        Logger.metadata(logger_metadata)
+        fun.()
+      end)
+    rescue
+      error -> {:error, {:task_supervisor_error, Redact.error_summary(error)}}
+    catch
+      kind, reason -> {:error, {:task_supervisor_exit, {kind, Redact.error_summary(reason)}}}
     end
   end
 
@@ -547,10 +554,14 @@ defmodule AshA2A.Telemetry.OcelForwarder do
     do: Application.get_env(:ash_a2a, :ocel_task_supervisor, AshA2A.Telemetry.TaskSupervisor)
 
   defp shed_event(url, reason) do
+    record_shed(AshA2A.Telemetry.Redact.endpoint(url), reason)
+  end
+
+  defp record_shed(endpoint, reason) do
     :counters.add(counters(), @shed_ix, 1)
 
     :telemetry.execute([:ash_a2a, :ocel, :shed], %{count: 1}, %{
-      endpoint: AshA2A.Telemetry.Redact.endpoint(url),
+      endpoint: endpoint,
       reason: reason
     })
 
@@ -562,8 +573,11 @@ defmodule AshA2A.Telemetry.OcelForwarder do
     started = System.monotonic_time()
 
     outcome =
-      try do
-        case AshA2A.Egress.EndpointPolicy.admit(url, [allow_userinfo: true] ++ cfg.egress_policy) do
+      OcelConsumer.protect(fn ->
+        case AshA2A.Egress.EndpointPolicy.admit(
+               url,
+               Keyword.merge([allow_userinfo: true], cfg.egress_policy)
+             ) do
           {:ok, admitted} ->
             AshA2A.Egress.EndpointPolicy.request_options(admitted, "/ocel/events")
             |> Keyword.merge(json: http_payload(event), receive_timeout: cfg.timeout_ms)
@@ -572,11 +586,7 @@ defmodule AshA2A.Telemetry.OcelForwarder do
           {:error, code, _detail} ->
             {:refused, code}
         end
-      rescue
-        error -> {:raised, error}
-      catch
-        kind, _reason -> {:raised, kind}
-      end
+      end)
 
     duration = System.monotonic_time() - started
     account(cfg, outcome, endpoint, duration)
@@ -600,28 +610,24 @@ defmodule AshA2A.Telemetry.OcelForwarder do
 
   def http_payload(event), do: %{"events" => [Map.delete(event, "objects")]}
 
-  defp account(cfg, {:refused, code}, endpoint, duration) do
+  defp account(cfg, {:ok, {:refused, code}}, endpoint, duration) do
     failed(cfg, endpoint, duration, nil, code, fn ->
       "OCEL egress to #{endpoint} refused by endpoint policy: #{code}"
     end)
   end
 
-  defp account(_cfg, {:ok, %Req.Response{status: status}}, endpoint, duration)
+  defp account(_cfg, {:ok, {:ok, %Req.Response{status: status}}}, endpoint, duration)
        when status in 200..299 do
-    :counters.add(counters(), @delivered_ix, 1)
-
-    :telemetry.execute([:ash_a2a, :ocel, :delivered], %{duration: duration}, %{endpoint: endpoint})
-
-    :ok
+    delivered(endpoint, duration)
   end
 
-  defp account(cfg, {:ok, %Req.Response{status: status, body: body}}, endpoint, duration) do
+  defp account(cfg, {:ok, {:ok, %Req.Response{status: status, body: body}}}, endpoint, duration) do
     failed(cfg, endpoint, duration, status, :non_2xx, fn ->
       "ingest at #{endpoint} returned non-2xx status #{status}#{body_excerpt(cfg, body)}"
     end)
   end
 
-  defp account(cfg, {:error, reason}, endpoint, duration) do
+  defp account(cfg, {:ok, {:error, reason}}, endpoint, duration) do
     code = transport_reason(reason)
 
     failed(cfg, endpoint, duration, nil, code, fn ->
@@ -632,8 +638,36 @@ defmodule AshA2A.Telemetry.OcelForwarder do
   defp account(cfg, {:raised, error}, endpoint, duration) do
     failed(cfg, endpoint, duration, nil, :raised, fn ->
       "unexpected error forwarding OCEL event to #{endpoint}: " <>
-        inspect(AshA2A.Telemetry.Redact.error_summary(error))
+        inspect(raised_summary(error))
     end)
+  end
+
+  defp account(cfg, {:caught, kind, reason}, endpoint, duration) do
+    failed(cfg, endpoint, duration, nil, :caught, fn ->
+      "unexpected #{kind} forwarding OCEL event to #{endpoint}: " <>
+        inspect(raised_summary({kind, reason}))
+    end)
+  end
+
+  defp raised_summary({kind, reason}) when is_atom(kind), do: {kind, raised_summary(reason)}
+
+  defp raised_summary(%{kind: _} = summary)
+       when map_size(summary) <= 2 and not is_map_key(summary, :__exception__) do
+    if Enum.all?(summary, fn {k, v} -> k in [:kind, :exception, :shape] and is_atom(v) end) do
+      summary
+    else
+      Redact.error_summary(summary)
+    end
+  end
+
+  defp raised_summary(error), do: Redact.error_summary(error)
+
+  defp delivered(endpoint, duration) do
+    :counters.add(counters(), @delivered_ix, 1)
+
+    :telemetry.execute([:ash_a2a, :ocel, :delivered], %{duration: duration}, %{endpoint: endpoint})
+
+    :ok
   end
 
   defp failed(cfg, endpoint, duration, status, reason, message_fun) do
@@ -701,9 +735,26 @@ defmodule AshA2A.Telemetry.OcelForwarder do
   end
 
   defp safe_receipt_event(cfg, receipt) do
-    {:ok, receipt_event(cfg, receipt)}
-  rescue
-    _ -> :error
+    case OcelConsumer.protect(fn -> receipt_event(cfg, receipt) end) do
+      {:ok, event} ->
+        {:ok, event}
+
+      {:raised, error} ->
+        Logger.warning(
+          "AshA2A.Telemetry.OcelForwarder: OCEL receipt conversion failed " <>
+            "(#{inspect(Redact.error_summary(error))})"
+        )
+
+        :error
+
+      {:caught, kind, reason} ->
+        Logger.warning(
+          "AshA2A.Telemetry.OcelForwarder: OCEL receipt conversion exited " <>
+            "(#{inspect({kind, Redact.error_summary(reason)})})"
+        )
+
+        :error
+    end
   end
 
   defp receipt_event(cfg, receipt) do
@@ -742,9 +793,11 @@ defmodule AshA2A.Telemetry.OcelForwarder do
     end
   end
 
-  defp same_command?(%{command_id: dispatch_cmd}, %AshA2A.Receipt{command_id: receipt_cmd})
-       when not is_nil(dispatch_cmd) and not is_nil(receipt_cmd) do
-    command_value(receipt_cmd) == command_value(dispatch_cmd)
+  defp same_command?(%{command_id: dispatch_cmd}, %AshA2A.Receipt{command_id: receipt_cmd}) do
+    case {command_value(receipt_cmd), command_value(dispatch_cmd)} do
+      {v, v} when not is_nil(v) and v != "" -> true
+      _ -> false
+    end
   end
 
   defp same_command?(_metadata, _receipt), do: true

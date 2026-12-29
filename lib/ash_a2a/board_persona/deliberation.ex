@@ -22,15 +22,14 @@ defmodule AshA2A.BoardPersona.Deliberation do
   `capability_ids/1` from whatever `resource_or_domain` this module passes
   it, per-call.
 
-  Concurrency reuses the exact real `Task.async_stream/3` pattern
-  `AshA2A.Semantic.Compiler.compile_many/3` already establishes: `ordered:
-  true` and `timeout: :infinity` (per-worker; any overall wall-clock budget
-  is the caller's own concern, e.g. an `ExUnit` `@tag timeout:` on the
-  calling test process), with each worker rescuing its own raised
-  exception into a typed `{:error, %{code: :semantic_worker_exit, ...}}`
-  result at its own slot so one persona's crash cannot take down the whole
-  fan-out or its caller (`Task.async_stream/3` links each worker to the
-  calling process by default).
+  Concurrency reuses the `Task.async_stream/3` pattern established by
+  `AshA2A.Semantic.Compiler.compile_many/3`: `ordered: true`, a bounded
+  per-worker timeout (`:timeout` or `Compiler.worker_timeout/1`, rejecting
+  `timeout: :infinity`), and `on_timeout: :kill_task`, with each worker
+  capturing raised exceptions, exits, and throws into a typed
+  `{:error, %{code: :semantic_worker_exit, ...}}` result at its own slot
+  so one persona's crash cannot take down the whole fan-out or its caller
+  (`Task.async_stream/3` links each worker to the calling process by default).
 
   Receipting/standing: every result here stays candidate-standing
   (`authority: :none`), exactly like every other real use of
@@ -97,10 +96,10 @@ defmodule AshA2A.BoardPersona.Deliberation do
   own closed capability sets, concurrently, and returns a real
   `%{persona_module => persona_result}` map plus a real, counted `split` of
   how many personas' synthesized `capability_ids` resolve to an
-  approve-shaped action (an action whose own real name starts with
-  `"approve"` -- covers both `:approve` and `:approve_with_conditions`, the
-  only two real action-name shapes across all 3 personas' closed action
-  sets that mean "some form of approval") vs not, vs errored outright.
+  approve-shaped action (an action whose own real name is `"approve"` or
+  `"approve_with_conditions"`, the only two real action-name shapes across
+  all 3 personas' closed action sets that mean "some form of approval") vs
+  not, vs errored outright.
 
   `opts` is forwarded to each real `AshA2A.Semantic.Compiler.compile/3`
   call (e.g. `:generate_object` / `:plan_generate_object` test seams,
@@ -116,12 +115,14 @@ defmodule AshA2A.BoardPersona.Deliberation do
         }
   def deliberate(scenario_text, opts \\ []) when is_binary(scenario_text) do
     concurrency = Keyword.get(opts, :max_concurrency, length(@personas))
+    timeout = resolve_timeout!(opts)
 
     stream_results =
       Task.async_stream(@personas, &compile_for_persona(&1, scenario_text, opts),
         max_concurrency: concurrency,
         ordered: true,
-        timeout: :infinity
+        timeout: timeout,
+        on_timeout: :kill_task
       )
 
     results =
@@ -138,6 +139,26 @@ defmodule AshA2A.BoardPersona.Deliberation do
     %{results: results, split: split(results)}
   end
 
+  defp resolve_timeout!(opts) do
+    case Keyword.fetch(opts, :timeout) do
+      {:ok, :infinity} ->
+        raise ArgumentError, "timeout: :infinity is not allowed"
+
+      {:ok, ms} when is_integer(ms) and ms > 0 ->
+        ms
+
+      {:ok, other} ->
+        raise ArgumentError, "invalid :timeout #{inspect(other)}: expected a positive integer"
+
+      :error ->
+        if Keyword.get(opts, :worker_timeout) == :infinity do
+          raise ArgumentError, "worker_timeout: :infinity is not allowed"
+        end
+
+        Compiler.worker_timeout(opts)
+    end
+  end
+
   defp compile_for_persona(persona, scenario_text, opts) do
     persona_context = Map.fetch!(@persona_context, persona)
     compile_opts = Keyword.put(opts, :persona_context, persona_context)
@@ -146,6 +167,14 @@ defmodule AshA2A.BoardPersona.Deliberation do
     error ->
       {:error,
        %{code: :semantic_worker_exit, detail: Exception.format(:error, error, __STACKTRACE__)}}
+  catch
+    :exit, reason ->
+      {:error,
+       %{code: :semantic_worker_exit, detail: Exception.format(:exit, reason, __STACKTRACE__)}}
+
+    :throw, val ->
+      {:error,
+       %{code: :semantic_worker_exit, detail: Exception.format(:throw, val, __STACKTRACE__)}}
   end
 
   defp split(results) do
@@ -168,9 +197,11 @@ defmodule AshA2A.BoardPersona.Deliberation do
   # (`AshA2A.CapabilityIndex.Compiler`); action names never contain `.`, so
   # the segment after the final `.` is always the real action name.
   defp approve_shaped?(capability_id) when is_binary(capability_id) do
-    capability_id
-    |> String.split(".")
-    |> List.last()
-    |> String.starts_with?("approve")
+    action =
+      capability_id
+      |> String.split(".")
+      |> List.last()
+
+    action in ["approve", "approve_with_conditions"]
   end
 end

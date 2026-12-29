@@ -1,0 +1,306 @@
+@prefix rdf:   <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs:  <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix owl:   <http://www.w3.org/2002/07/owl#> .
+@prefix xsd:   <http://www.w3.org/2001/XMLSchema#> .
+@prefix sh:    <http://www.w3.org/ns/shacl#> .
+@prefix odrl:  <http://www.w3.org/ns/odrl/2/> .
+@prefix prov:  <http://www.w3.org/ns/prov#> .
+@prefix pplan: <http://purl.org/net/p-plan#> .
+@prefix time:  <http://www.w3.org/2006/time#> .
+@prefix qudt:  <http://qudt.org/schema/qudt/> .
+@prefix unit:  <http://qudt.org/vocab/unit/> .
+@prefix earl:  <http://www.w3.org/ns/earl#> .
+@prefix spdx:  <http://spdx.org/rdf/terms#> .
+@prefix oid:   <urn:oid:1.3.6.1.4.1.54392.2026.12.22.> .
+
+# =====================================================================
+# Ontology Charter Header (DCAT = false, Release v26.12.22, CalVer 0x2612_2100)
+# =====================================================================
+
+oid:0 a owl:Ontology, prov:Entity ;
+    rdfs:label "AAIF Conformance Governance Ontology"@en ;
+    owl:versionInfo "v26.12.22" ;
+    spdx:licenseDeclared "Apache-2.0" ;
+    odrl:hasPolicy oid:2.0 ;
+    prov:wasAttributedTo oid:1.0 .
+
+oid:1.0 a prov:Organization ;
+    rdfs:label "ChatmanGPT LLC"@en .
+
+# =====================================================================
+# Six-Graph Pairwise-Disjoint Lattice (G_QUARANTINE Isolated by 0xE409)
+# =====================================================================
+
+oid:1.1 a prov:Collection ; rdfs:label "G_TBOX"@en .
+oid:1.2 a prov:Collection ; rdfs:label "G_CHARTER"@en .
+oid:1.3 a prov:Collection ; rdfs:label "G_TELEMETRY"@en .
+oid:1.4 a prov:Collection ; rdfs:label "G_DESIGN"@en .
+oid:1.5 a prov:Collection ; rdfs:label "G_VERDICT"@en .
+oid:1.6 a prov:Collection ; rdfs:label "G_QUARANTINE"@en .
+
+[] a owl:AllDifferent ;
+    owl:distinctMembers ( oid:1.1 oid:1.2 oid:1.3 oid:1.4 oid:1.5 oid:1.6 ) .
+
+# =====================================================================
+# Quantitative Bounds (QUDT) and Execution Leases (OWL-Time)
+# =====================================================================
+
+oid:1.10 a qudt:QuantityValue ;
+    rdfs:label "Host Payload Ceiling (1 MiB, 0xE210)"@en ;
+    qudt:numericValue "1048576"^^xsd:integer ;
+    qudt:unit unit:BYTE .
+
+oid:1.11 a qudt:QuantityValue ;
+    rdfs:label "PccfV2 Envelope Size (768 Bytes, 0xE607)"@en ;
+    qudt:numericValue "768"^^xsd:integer ;
+    qudt:unit unit:BYTE .
+
+oid:1.12 a time:DurationDescription ;
+    rdfs:label "Bounded Execution Lease (5 Seconds, 0xE20D)"@en ;
+    time:seconds "5"^^xsd:decimal .
+
+oid:1.13 a time:DurationDescription ;
+    rdfs:label "Opaque MCP Scan Handle Expiry (1 Hour, 0xE841)"@en ;
+    time:hours "1"^^xsd:decimal .
+
+# =====================================================================
+# Root ODRL 2.2 Charter Policy (Deny-Overrides, DCAT = false)
+# =====================================================================
+
+oid:2.0 a odrl:Set ;
+    rdfs:label "AAIF Sovereign Governance Policy"@en ;
+    odrl:conflict odrl:prohibit ;
+    odrl:prohibition oid:2.1, oid:2.2, oid:2.3, oid:2.4 ;
+    odrl:permission oid:2.5 .
+
+oid:2.1 a odrl:Prohibition ;
+    rdfs:label "0xE409 Block Admission Gate Read of G_QUARANTINE"@en ;
+    odrl:action odrl:read ;
+    odrl:target oid:1.6 ;
+    rdfs:comment "0xE409" .
+
+oid:2.2 a odrl:Prohibition ;
+    rdfs:label "0xE102 Block DCAT and Private HTTP/HTTPS Namespaces"@en ;
+    odrl:action odrl:use ;
+    odrl:target oid:0 ;
+    rdfs:comment "0xE102" .
+
+oid:2.3 a odrl:Prohibition ;
+    rdfs:label "0xE824 Block Mixed 0x0014 and 0x0015 Crypto Profiles"@en ;
+    odrl:action odrl:execute ;
+    odrl:target oid:0 ;
+    rdfs:comment "0xE824" .
+
+oid:2.4 a odrl:Prohibition ;
+    rdfs:label "0xE605 Block Mocks, Stubs, and Positive-Only Tests"@en ;
+    odrl:action odrl:verify ;
+    odrl:target oid:1.5 ;
+    rdfs:comment "0xE605" .
+
+oid:2.5 a odrl:Permission ;
+    rdfs:label "Allow Sealed ggen Projection Under build_ceiling = 1"@en ;
+    odrl:action odrl:derive ;
+    odrl:target oid:1.2 ;
+    odrl:constraint [
+        a odrl:Constraint ;
+        odrl:leftOperand odrl:count ;
+        odrl:operator odrl:eq ;
+        odrl:rightOperand "1"^^xsd:integer
+    ] .
+
+# =====================================================================
+# Master AAIF Conformance Plan (P-Plan)
+# =====================================================================
+
+oid:3.0 a pplan:Plan ;
+    rdfs:label "Ash A2A Governance Plan Over Ten AAIF Projects"@en ;
+    prov:wasAttributedTo oid:1.0 ;
+    odrl:hasPolicy oid:2.0 .
+
+# =====================================================================
+# Ten AAIF Projects Mapped to ODRL 2.2, PROV-O, EARL 1.0, and Refusals
+# =====================================================================
+
+oid:3.1 a pplan:Step, prov:SoftwareAgent, earl:TestSubject ;
+    rdfs:label "Agent2Agent (A2A v1.0)"@en ;
+    pplan:isStepOfPlan oid:3.0 ;
+    odrl:hasPolicy oid:4.1 ;
+    prov:used oid:1.2, oid:1.11 ;
+    rdfs:comment "0xE845,0xE846,0xE847,0xE201" .
+
+oid:4.1 a odrl:Offer ;
+    odrl:conflict odrl:prohibit ;
+    odrl:permission [ a odrl:Permission ; odrl:action odrl:delegate ; odrl:target oid:3.1 ] ;
+    odrl:prohibition [ a odrl:Prohibition ; odrl:action odrl:modify ; odrl:target oid:3.1 ; rdfs:comment "0xE845" ] .
+
+oid:3.2 a pplan:Step, prov:SoftwareAgent, earl:TestSubject ;
+    rdfs:label "Model Context Protocol (MCP 2026-07-28)"@en ;
+    pplan:isStepOfPlan oid:3.0 ;
+    odrl:hasPolicy oid:4.2 ;
+    prov:used oid:1.6, oid:1.10, oid:1.13 ;
+    rdfs:comment "0xE840,0xE841,0xE842,0xE843,0xE844,0xE409,0xE210" .
+
+oid:4.2 a odrl:Offer ;
+    odrl:conflict odrl:prohibit ;
+    odrl:permission [ a odrl:Permission ; odrl:action odrl:read ; odrl:target oid:1.6 ] ;
+    odrl:prohibition [ a odrl:Prohibition ; odrl:action odrl:write ; odrl:target oid:1.2 ; rdfs:comment "0xE409" ] .
+
+oid:3.3 a pplan:Step, prov:SoftwareAgent, earl:TestSubject ;
+    rdfs:label "AGENTS.md"@en ;
+    pplan:isStepOfPlan oid:3.0 ;
+    odrl:hasPolicy oid:4.3 ;
+    prov:used oid:1.2 ;
+    rdfs:comment "0xE811,0xE54B" .
+
+oid:4.3 a odrl:Offer ;
+    odrl:conflict odrl:prohibit ;
+    odrl:permission [ a odrl:Permission ; odrl:action odrl:derive ; odrl:target oid:3.3 ] ;
+    odrl:prohibition [ a odrl:Prohibition ; odrl:action odrl:modify ; odrl:target oid:3.3 ; rdfs:comment "0xE811" ] .
+
+oid:3.4 a pplan:Step, prov:SoftwareAgent, earl:TestSubject ;
+    rdfs:label "Agent Skills"@en ;
+    pplan:isStepOfPlan oid:3.0 ;
+    odrl:hasPolicy oid:4.4 ;
+    prov:used oid:1.1, oid:1.5 ;
+    rdfs:comment "0xE605,0xE102" .
+
+oid:4.4 a odrl:Offer ;
+    odrl:conflict odrl:prohibit ;
+    odrl:permission [ a odrl:Permission ; odrl:action odrl:execute ; odrl:target oid:3.4 ] ;
+    odrl:prohibition [ a odrl:Prohibition ; odrl:action odrl:use ; odrl:target oid:3.4 ; rdfs:comment "0xE605" ] .
+
+oid:3.5 a pplan:Step, prov:SoftwareAgent, earl:TestSubject ;
+    rdfs:label "Agent Router"@en ;
+    pplan:isStepOfPlan oid:3.0 ;
+    odrl:hasPolicy oid:4.5 ;
+    prov:used oid:1.2, oid:1.10 ;
+    rdfs:comment "0xE210,0xE846" .
+
+oid:4.5 a odrl:Offer ;
+    odrl:conflict odrl:prohibit ;
+    odrl:permission [ a odrl:Permission ; odrl:action odrl:distribute ; odrl:target oid:3.5 ] ;
+    odrl:prohibition [ a odrl:Prohibition ; odrl:action odrl:grantUse ; odrl:target oid:3.5 ; rdfs:comment "0xE846" ] .
+
+oid:3.6 a pplan:Step, prov:SoftwareAgent, earl:TestSubject ;
+    rdfs:label "agentgateway"@en ;
+    pplan:isStepOfPlan oid:3.0 ;
+    odrl:hasPolicy oid:4.6 ;
+    prov:used oid:1.2, oid:1.11 ;
+    rdfs:comment "0xE401,0xE820,0xE824" .
+
+oid:4.6 a odrl:Offer ;
+    odrl:conflict odrl:prohibit ;
+    odrl:permission [ a odrl:Permission ; odrl:action odrl:execute ; odrl:target oid:3.6 ] ;
+    odrl:prohibition [ a odrl:Prohibition ; odrl:action odrl:use ; odrl:target oid:3.6 ; rdfs:comment "0xE820" ] .
+
+oid:3.7 a pplan:Step, prov:SoftwareAgent, earl:TestSubject ;
+    rdfs:label "Goose"@en ;
+    pplan:isStepOfPlan oid:3.0 ;
+    odrl:hasPolicy oid:4.7 ;
+    prov:used oid:1.6, oid:1.12 ;
+    rdfs:comment "0xE409,0xE84A" .
+
+oid:4.7 a odrl:Offer ;
+    odrl:conflict odrl:prohibit ;
+    odrl:permission [ a odrl:Permission ; odrl:action odrl:modify ; odrl:target oid:1.6 ] ;
+    odrl:prohibition [ a odrl:Prohibition ; odrl:action odrl:execute ; odrl:target oid:1.2 ; rdfs:comment "0xE84A" ] .
+
+oid:3.8 a pplan:Step, prov:SoftwareAgent, earl:TestSubject ;
+    rdfs:label "Open Responses"@en ;
+    pplan:isStepOfPlan oid:3.0 ;
+    odrl:hasPolicy oid:4.8 ;
+    prov:used oid:1.6 ;
+    rdfs:comment "0xE409,0xE301" .
+
+oid:4.8 a odrl:Offer ;
+    odrl:conflict odrl:prohibit ;
+    odrl:permission [ a odrl:Permission ; odrl:action odrl:read ; odrl:target oid:1.6 ] ;
+    odrl:prohibition [ a odrl:Prohibition ; odrl:action odrl:execute ; odrl:target oid:3.8 ; rdfs:comment "0xE301" ] .
+
+oid:3.9 a pplan:Step, prov:SoftwareAgent, earl:TestSubject ;
+    rdfs:label "OpenEnv"@en ;
+    pplan:isStepOfPlan oid:3.0 ;
+    odrl:hasPolicy oid:4.9 ;
+    prov:used oid:1.5 ;
+    rdfs:comment "0xE605,0xE550" .
+
+oid:4.9 a odrl:Offer ;
+    odrl:conflict odrl:prohibit ;
+    odrl:permission [ a odrl:Permission ; odrl:action odrl:verify ; odrl:target oid:3.9 ] ;
+    odrl:prohibition [ a odrl:Prohibition ; odrl:action odrl:acceptTracking ; odrl:target oid:3.9 ; rdfs:comment "0xE605" ] .
+
+oid:3.10 a pplan:Step, prov:SoftwareAgent, earl:TestSubject ;
+    rdfs:label "OpenSandbox"@en ;
+    pplan:isStepOfPlan oid:3.0 ;
+    odrl:hasPolicy oid:4.10 ;
+    prov:used oid:1.6, oid:1.12 ;
+    rdfs:comment "0xE84B,0xE20D" .
+
+oid:4.10 a odrl:Offer ;
+    odrl:conflict odrl:prohibit ;
+    odrl:permission [ a odrl:Permission ; odrl:action odrl:execute ; odrl:target oid:3.10 ] ;
+    odrl:prohibition [ a odrl:Prohibition ; odrl:action odrl:transfer ; odrl:target oid:3.10 ; rdfs:comment "0xE84B" ] .
+
+# =====================================================================
+# EARL 1.0 Negative-Control Red Witness Requirement (0xE605)
+# =====================================================================
+
+oid:5.0 a earl:TestRequirement ;
+    rdfs:label "Hermetic Zero-Mock Red Witness Requirement (0xE605)"@en ;
+    rdfs:comment "Every AAIF project requires one live positive test and one non-zero Red Witness."@en .
+
+# =====================================================================
+# Closed-World SHACL Shapes Enforcing AAIF Conformance Invariants
+# =====================================================================
+
+oid:6.1 a sh:NodeShape ;
+    rdfs:label "AAIF Project Step Conformance Shape"@en ;
+    sh:targetClass pplan:Step ;
+    sh:closed true ;
+    sh:ignoredProperties ( rdf:type ) ;
+    sh:nodeKind sh:IRI ;
+    sh:pattern "^(urn:(oid|uuid):|ni:///sha-512;|did:)" ;
+    sh:property [
+        sh:path rdfs:label ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype rdf:langString
+    ] ;
+    sh:property [
+        sh:path pplan:isStepOfPlan ;
+        sh:hasValue oid:3.0 ;
+        sh:minCount 1 ;
+        sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path odrl:hasPolicy ;
+        sh:class odrl:Offer ;
+        sh:minCount 1 ;
+        sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path prov:used ;
+        sh:minCount 1 ;
+        sh:nodeKind sh:IRI
+    ] ;
+    sh:property [
+        sh:path rdfs:comment ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:datatype xsd:string ;
+        sh:pattern "^0x[0-9A-F]{4}(,0x[0-9A-F]{4})*$"
+    ] .
+
+oid:6.2 a sh:NodeShape ;
+    rdfs:label "ODRL Deny-Overrides Policy Shape"@en ;
+    sh:targetClass odrl:Offer ;
+    sh:property [
+        sh:path odrl:conflict ;
+        sh:hasValue odrl:prohibit ;
+        sh:minCount 1 ;
+        sh:maxCount 1
+    ] ;
+    sh:property [
+        sh:path odrl:prohibition ;
+        sh:minCount 1
+    ] .

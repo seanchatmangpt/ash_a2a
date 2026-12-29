@@ -48,7 +48,7 @@ if Code.ensure_loaded?(Plug) do
 
               case send_new_messages(conn, jsonrpc_id, task, %{v11?: v11?, seen: 0}) do
                 {:closed, conn} -> conn
-                conn -> stream_and_finalize(conn, jsonrpc_id, task, enum)
+                conn -> stream_and_finalize(conn, jsonrpc_id, task, enum, agent)
               end
           end
 
@@ -247,6 +247,17 @@ if Code.ensure_loaded?(Plug) do
 
           {:error, :terminal} ->
             terminal_resume(conn, agent, task_id, jsonrpc_id, last_seen, opts)
+
+          {:error, :too_many_subscribers} ->
+            send_jsonrpc_error(
+              conn,
+              jsonrpc_id,
+              Error.server_busy("too_many_subscribers", :resource_exhausted)
+            )
+
+          {:error, reason} ->
+            %{ref: ref} = AshA2A.Transport.SafeError.internal(:internal_error, reason)
+            send_jsonrpc_error(conn, jsonrpc_id, Error.internal_error(%{"ref" => ref}))
         end
       else
         {:error, %Error{} = error} -> send_jsonrpc_error(conn, jsonrpc_id, error)
@@ -261,18 +272,32 @@ if Code.ensure_loaded?(Plug) do
       version = Keyword.get(opts, :version) || AshA2A.Protocol.Version.get_negotiated(conn)
       v11? = AshA2A.Protocol.Version.at_least?(version, "1.1")
 
-      with true <- is_integer(last_seen) and v11?,
-           {:ok, task} <- agent_call(agent, {:get_task, task_id}),
-           gen = AshA2A.Protocol.Task.Generation.generation_of(task),
-           {:ok, events} <- terminal_plan(opts, task_id, last_seen, gen) do
-        conn = start_sse(conn)
-
-        events
-        |> Enum.reduce(conn, fn {_seq, _kind, payload, _final?}, conn ->
-          write_wrapped(conn, jsonrpc_id, payload)
-        end)
-        |> unwrap()
+      if is_integer(last_seen) and v11? == true do
+        resume_terminal_task(conn, agent, task_id, jsonrpc_id, last_seen, opts)
       else
+        send_jsonrpc_error(conn, jsonrpc_id, Error.unsupported_operation())
+      end
+    end
+
+    defp resume_terminal_task(conn, agent, task_id, jsonrpc_id, last_seen, opts) do
+      case agent_call(agent, {:get_task, task_id}) do
+        {:ok, task} ->
+          gen = AshA2A.Protocol.Task.Generation.generation_of(task)
+
+          case terminal_plan(opts, task_id, last_seen, gen) do
+            {:ok, events} ->
+              conn = start_sse(conn)
+
+              events
+              |> Enum.reduce(conn, fn {_seq, _kind, payload, _final?}, conn ->
+                write_wrapped(conn, jsonrpc_id, payload)
+              end)
+              |> unwrap()
+
+            :unavailable ->
+              send_jsonrpc_error(conn, jsonrpc_id, Error.unsupported_operation())
+          end
+
         {:error, {:agent_exit, _} = reason} ->
           send_jsonrpc_error(
             conn,
@@ -280,7 +305,10 @@ if Code.ensure_loaded?(Plug) do
             AshA2A.Transport.Plug.agent_unavailable_error(reason)
           )
 
-        _ ->
+        {:error, _reason} ->
+          send_jsonrpc_error(conn, jsonrpc_id, Error.unsupported_operation())
+
+        _unexpected ->
           send_jsonrpc_error(conn, jsonrpc_id, Error.unsupported_operation())
       end
     end
@@ -309,33 +337,59 @@ if Code.ensure_loaded?(Plug) do
     # / snapshot. The writer is `AshA2A.Protocol.EventJournal.record_task/3`,
     # called from `AshA2A.Protocol.Agent.State.put_task_checked/2`.
     defp journal_plan(task_id, last_seen, gen, true) when is_integer(last_seen) do
-      with {mod, ref} when is_atom(mod) <- Application.get_env(:ash_a2a, :event_journal),
-           true <- Code.ensure_loaded?(mod),
-           true <- function_exported?(mod, :replay_after, 3),
-           {:ok, raw} when is_list(raw) <- safe_replay_after({mod, ref}, task_id, last_seen) do
-        # A gap marker in the replay range means an event was lost at write
-        # time: the journal cannot serve a complete resume, so fall back to
-        # the snapshot / transport log rather than silently dropping it.
-        if Enum.any?(raw, &AshA2A.Protocol.EventJournal.gap_marker?/1) do
-          :unavailable
-        else
-          events =
-            raw
-            |> Enum.map(&normalize_journal_event/1)
-            |> Enum.reject(fn {_, kind, payload, _} ->
-              g = AshA2A.A2ATransport.TaskEvents.generation_of(payload)
-              kind == "task" or not (is_integer(g) and g > last_seen)
-            end)
-            |> AshA2A.A2ATransport.TaskEvents.visible("1.1")
+      case Application.get_env(:ash_a2a, :event_journal) do
+        {mod, ref} when is_atom(mod) ->
+          if Code.ensure_loaded?(mod) and function_exported?(mod, :replay_after, 3) do
+            replay_journal_entries({mod, ref}, task_id, last_seen, gen)
+          else
+            :unavailable
+          end
 
-          if events == [] and last_seen < (gen || 0), do: :unavailable, else: {:ok, events}
-        end
-      else
-        _ -> :unavailable
+        nil ->
+          :unavailable
+
+        _unconfigured ->
+          :unavailable
       end
     end
 
     defp journal_plan(_task_id, _last_seen, _gen, _v11?), do: :unavailable
+
+    defp replay_journal_entries(journal, task_id, last_seen, gen) do
+      if last_seen > (gen || 0) do
+        :unavailable
+      else
+        case safe_replay_after(journal, task_id, last_seen) do
+          {:ok, raw} when is_list(raw) ->
+            # A gap marker in the replay range means an event was lost at write
+            # time: the journal cannot serve a complete resume, so fall back to
+            # the snapshot / transport log rather than silently dropping it.
+            if Enum.any?(raw, &AshA2A.Protocol.EventJournal.gap_marker?/1) do
+              :unavailable
+            else
+              events =
+                raw
+                |> Enum.map(&normalize_journal_event/1)
+                |> Enum.reject(fn {_, kind, payload, _} ->
+                  g = AshA2A.A2ATransport.TaskEvents.generation_of(payload)
+                  kind == "task" or not (is_integer(g) and g > last_seen)
+                end)
+                |> AshA2A.A2ATransport.TaskEvents.visible("1.1")
+
+              if events == [] and last_seen < (gen || 0), do: :unavailable, else: {:ok, events}
+            end
+
+          {:ok, _non_list} ->
+            :unavailable
+
+          {:error, _reason} ->
+            :unavailable
+
+          _unexpected ->
+            :unavailable
+        end
+      end
+    end
 
     defp safe_replay_after(journal, task_id, last_seen) do
       AshA2A.Protocol.EventJournal.replay_after(journal, task_id, last_seen)
@@ -391,8 +445,15 @@ if Code.ensure_loaded?(Plug) do
     end
 
     defp orphan_grace_ms(idle_timeout) do
-      grace = Application.get_env(:ash_a2a, :resubscribe_orphan_grace_ms, 500)
-      if is_integer(idle_timeout), do: min(idle_timeout, grace), else: grace
+      grace =
+        case Application.get_env(:ash_a2a, :resubscribe_orphan_grace_ms, 500) do
+          v when is_integer(v) and v >= 0 -> v
+          _ -> 500
+        end
+
+      if is_integer(idle_timeout) and idle_timeout >= 0,
+        do: min(idle_timeout, grace),
+        else: grace
     end
 
     # Documented close for a non-terminal task with no live producer: a
@@ -475,13 +536,14 @@ if Code.ensure_loaded?(Plug) do
 
     defp relay_task_events({:closed, conn}, _jsonrpc_id, _idle_timeout, _st), do: conn
 
-    defp relay_task_events(conn, jsonrpc_id, idle_timeout, st) do
+    defp relay_task_events(conn, jsonrpc_id, idle_timeout, %{task_id: task_id} = st) do
       wait = Map.get(st, :remaining) || Map.get(st, :orphan_grace) || idle_timeout
       tick = if is_integer(wait), do: min(wait, keepalive_ms()), else: keepalive_ms()
       st_events = Map.delete(st, :remaining)
+      start_ms = System.monotonic_time(:millisecond)
 
       receive do
-        {:a2a_stream_error, _task_id, wrapped} ->
+        {:a2a_stream_error, ^task_id, wrapped} ->
           conn
           |> write_wrapped(jsonrpc_id, wrapped)
           |> relay_task_events(
@@ -490,7 +552,7 @@ if Code.ensure_loaded?(Plug) do
             Map.put(st_events, :orphan_grace, nil)
           )
 
-        {:a2a_task_event, _task_id, task} ->
+        {:a2a_task_event, ^task_id, task} ->
           terminal? = AshA2A.Protocol.Task.terminal?(task)
 
           # One frame per mutation since the previous snapshot, each at the
@@ -519,9 +581,23 @@ if Code.ensure_loaded?(Plug) do
               gen = AshA2A.Protocol.Task.Generation.generation_of(task)
 
               st =
-                %{st_events | seen: max(st.seen, gen)}
-                |> Map.put(:prev, task)
-                |> Map.put(:orphan_grace, if(events == [], do: Map.get(st, :orphan_grace)))
+                if events == [] do
+                  st =
+                    st
+                    |> Map.put(:seen, max(st.seen, gen))
+                    |> Map.put(:prev, task)
+
+                  if is_integer(wait) do
+                    elapsed = max(System.monotonic_time(:millisecond) - start_ms, 0)
+                    Map.put(st, :remaining, max(wait - elapsed, 0))
+                  else
+                    st
+                  end
+                else
+                  %{st_events | seen: max(st.seen, gen)}
+                  |> Map.put(:prev, task)
+                  |> Map.put(:orphan_grace, nil)
+                end
 
               if terminal?,
                 do: conn,
@@ -529,7 +605,7 @@ if Code.ensure_loaded?(Plug) do
           end
 
         # Unknown StreamResponse payloads forwarded verbatim.
-        {:a2a_stream_frame, _task_id, %{} = frame} ->
+        {:a2a_stream_frame, ^task_id, %{} = frame} ->
           conn
           |> write_wrapped(jsonrpc_id, frame)
           |> relay_task_events(
@@ -557,8 +633,8 @@ if Code.ensure_loaded?(Plug) do
               # this connection process indefinitely. The close is explicit so
               # a client can tell timeout from completion.
               if Map.get(st, :orphan_grace),
-                do: unwrap(orphan_close(conn, jsonrpc_id, Map.get(st, :task_id))),
-                else: unwrap(idle_timeout_close(conn, jsonrpc_id, Map.get(st, :task_id)))
+                do: unwrap(orphan_close(conn, jsonrpc_id, task_id)),
+                else: unwrap(idle_timeout_close(conn, jsonrpc_id, task_id))
           end
       end
     end
@@ -635,7 +711,7 @@ if Code.ensure_loaded?(Plug) do
       unwrap(send_event(conn, jsonrpc_id, encoded))
     end
 
-    defp stream_and_finalize(conn, jsonrpc_id, task, enum) do
+    defp stream_and_finalize(conn, jsonrpc_id, task, enum, agent \\ nil) do
       start = AshA2A.Protocol.Task.Generation.generation_of(task)
       Process.put(:ash_a2a_sse_last_gen, start)
       Process.put(:ash_a2a_sse_conn, conn)
@@ -645,8 +721,35 @@ if Code.ensure_loaded?(Plug) do
           {{:closed, conn}, _last} ->
             conn
 
+          {conn, last, {:refused, :stream_too_large}} ->
+            send_final_status(conn, jsonrpc_id, task, :failed, "Stream too large", last + 1)
+
+          {conn, last, {:refused, reason}} ->
+            %{ref: ref} = AshA2A.Transport.SafeError.internal(:stream_refused, reason)
+
+            send_final_status(
+              conn,
+              jsonrpc_id,
+              task,
+              :failed,
+              "Stream refused (ref: #{ref})",
+              last + 1
+            )
+
+          {conn, last, {:error, reason}} ->
+            %{ref: ref} = AshA2A.Transport.SafeError.internal(:stream_error, reason)
+
+            send_final_status(
+              conn,
+              jsonrpc_id,
+              task,
+              :failed,
+              "Stream error (ref: #{ref})",
+              last + 1
+            )
+
           {conn, last} ->
-            send_final_status(conn, jsonrpc_id, task, :completed, nil, last + 1)
+            finalize_from_agent(conn, jsonrpc_id, task, last, agent)
         end
       rescue
         e ->
@@ -691,31 +794,64 @@ if Code.ensure_loaded?(Plug) do
       artifact_id =
         Map.get(task.metadata, :stream_artifact_id) || AshA2A.Protocol.ID.generate("art")
 
-      Enum.reduce_while(enum, {conn, start}, fn part, {conn, last} ->
-        artifact = %{AshA2A.Protocol.Artifact.new([part]) | artifact_id: artifact_id}
-        stored = AshA2A.Protocol.Agent.Runtime.chunk_generation(task.id)
-        gen = if is_integer(stored) and stored > last, do: stored, else: last + 1
+      Enum.reduce_while(enum, {conn, start}, fn
+        {:refused, _reason} = marker, {conn, last} ->
+          {:halt, {conn, last, marker}}
 
-        event =
-          AshA2A.Protocol.Event.ArtifactUpdate.new(task.id, artifact,
-            context_id: task.context_id,
-            append: if(last > start, do: true),
-            last_chunk: if(AshA2A.Protocol.Agent.Runtime.chunk_last?(task.id), do: true),
-            generation: gen
-          )
+        {:error, _reason} = marker, {conn, last} ->
+          {:halt, {conn, last, marker}}
 
-        {:ok, encoded} = AshA2A.Protocol.JSON.encode_stream_response(event)
-        Process.put(:ash_a2a_sse_last_gen, gen)
+        part, {conn, last} ->
+          artifact = %{AshA2A.Protocol.Artifact.new([part]) | artifact_id: artifact_id}
+          stored = AshA2A.Protocol.Agent.Runtime.chunk_generation(task.id)
+          gen = if is_integer(stored) and stored > last, do: stored, else: last + 1
 
-        case send_event(conn, jsonrpc_id, encoded) do
-          {:closed, _} = closed ->
-            {:halt, {closed, gen}}
+          event =
+            AshA2A.Protocol.Event.ArtifactUpdate.new(task.id, artifact,
+              context_id: task.context_id,
+              append: if(last > start, do: true),
+              last_chunk: if(AshA2A.Protocol.Agent.Runtime.chunk_last?(task.id), do: true),
+              generation: gen
+            )
 
-          conn ->
-            Process.put(:ash_a2a_sse_conn, conn)
-            {:cont, {conn, gen}}
-        end
+          {:ok, encoded} = AshA2A.Protocol.JSON.encode_stream_response(event)
+          Process.put(:ash_a2a_sse_last_gen, gen)
+
+          case send_event(conn, jsonrpc_id, encoded) do
+            {:closed, _} = closed ->
+              {:halt, {closed, gen}}
+
+            conn ->
+              Process.put(:ash_a2a_sse_conn, conn)
+              {:cont, {conn, gen}}
+          end
       end)
+    end
+
+    # The agent's stream wrapper casts `{:stream_done, ...}` from this process
+    # when the enum finishes (including `{:refused, :stream_too_large}` halts);
+    # this synchronous call is FIFO-ordered after it so we observe the task's
+    # real post-stream terminal state instead of assuming `:completed`.
+    defp finalize_from_agent(conn, jsonrpc_id, task, last, nil) do
+      send_final_status(conn, jsonrpc_id, task, :completed, nil, last + 1)
+    end
+
+    defp finalize_from_agent(conn, jsonrpc_id, task, last, agent) do
+      case agent_call(agent, {:get_task, task.id}) do
+        {:ok, %AshA2A.Protocol.Task{} = done} ->
+          if AshA2A.Protocol.Task.terminal?(done) do
+            gen = max(last + 1, AshA2A.Protocol.Task.Generation.generation_of(done))
+            send_status_update(conn, jsonrpc_id, task, done.status, gen)
+          else
+            send_final_status(conn, jsonrpc_id, task, :completed, nil, last + 1)
+          end
+
+        {:error, {:agent_exit, reason}} ->
+          write_error_event(conn, jsonrpc_id, exit_error(reason))
+
+        _other ->
+          send_final_status(conn, jsonrpc_id, task, :completed, nil, last + 1)
+      end
     end
 
     defp send_final_status(conn, jsonrpc_id, task, state, message_text, generation) do
@@ -724,10 +860,15 @@ if Code.ensure_loaded?(Plug) do
           do: AshA2A.Protocol.Message.new_agent(message_text),
           else: nil
 
+      status = AshA2A.Protocol.Task.Status.new(state, status_msg)
+      send_status_update(conn, jsonrpc_id, task, status, generation)
+    end
+
+    defp send_status_update(conn, jsonrpc_id, task, status, generation) do
       event =
         AshA2A.Protocol.Event.StatusUpdate.new(
           task.id,
-          AshA2A.Protocol.Task.Status.new(state, status_msg),
+          status,
           context_id: task.context_id,
           final: true,
           generation: generation

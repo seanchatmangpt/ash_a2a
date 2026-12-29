@@ -51,7 +51,7 @@ defmodule AshA2A.Semantic.HookReactor.Hook do
 
   @type refusal :: %{required(:code) => atom(), optional(:detail) => term()}
 
-  @id_format ~r/^[A-Za-z0-9][A-Za-z0-9_.:\-]{0,127}$/
+  @id_format ~r/\A[A-Za-z0-9][A-Za-z0-9_.:\-]{0,127}\z/
   @denial_rule ~r/\{([^{}]*)\}\s*=>\s*false\s*\./s
   @kh_token ~r/(?:^|[\s;,.\[(])kh:[A-Za-z_]/
   @select_token ~r/\bSELECT\b/

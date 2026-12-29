@@ -62,24 +62,29 @@ defmodule AshA2A.C2.Wire do
   defp put_optional(map, _key, nil), do: map
   defp put_optional(map, key, value), do: Map.put(map, key, value)
 
-  defp decode_signature(%{"signature" => b64} = m) when is_binary(b64) do
-    case Base.url_decode64(b64, padding: false) do
-      {:ok, raw} ->
-        {:ok,
-         %{
-           signer: m["signer"] || m["kid"],
-           kid: m["kid"],
-           alg: m["alg"],
-           nonce: m["nonce"],
-           signature: raw
-         }}
-
-      :error ->
-        :error
+  defp decode_signature(%{"signature" => b64} = m) when is_binary(b64) and b64 != "" do
+    with {:ok, raw} <- Base.url_decode64(b64, padding: false),
+         true <-
+           byte_size(raw) > 0 and
+             Base.url_encode64(raw, padding: false) == b64 and
+             optional_binary?(m["signer"]) and
+             optional_binary?(m["kid"]) and
+             optional_binary?(m["alg"]) and
+             optional_binary?(m["nonce"]) do
+      {:ok,
+       %{
+         signer: m["signer"] || m["kid"],
+         kid: m["kid"],
+         alg: m["alg"],
+         nonce: m["nonce"],
+         signature: raw
+       }}
+    else
+      :error -> :error
+      false -> :error
     end
   end
 
-  defp decode_signature(%{} = m), do: {:ok, m}
   defp decode_signature(_), do: :error
 
   @doc """
@@ -96,33 +101,70 @@ defmodule AshA2A.C2.Wire do
   end
 
   def decode_certificate(%{} = wire) do
-    required =
-      ~w(version effect_digest principal policy_epoch revocation_epoch generation nonce not_before_ms expires_at_ms audience threshold signatures)
-
-    with true <- Enum.all?(required, &Map.has_key?(wire, &1)),
-         sigs when is_list(sigs) <- wire["signatures"],
+    with {:fields,
+          %{
+            "version" => version,
+            "effect_digest" => effect_digest,
+            "principal" => principal,
+            "policy_epoch" => policy_epoch,
+            "revocation_epoch" => revocation_epoch,
+            "generation" => generation,
+            "nonce" => nonce,
+            "not_before_ms" => not_before_ms,
+            "expires_at_ms" => expires_at_ms,
+            "audience" => audience,
+            "threshold" => threshold,
+            "signatures" => sigs
+          }} <- {:fields, wire},
+         {:types, true} <-
+           {:types,
+            pos_int?(version) and
+              non_neg_int?(policy_epoch) and
+              non_neg_int?(revocation_epoch) and
+              non_neg_int?(generation) and
+              non_neg_int?(not_before_ms) and
+              pos_int?(expires_at_ms) and
+              not_before_ms < expires_at_ms and
+              pos_int?(threshold) and
+              non_empty_binary?(effect_digest) and
+              non_empty_binary?(principal) and
+              non_empty_binary?(nonce) and
+              non_empty_binary?(audience) and
+              optional_binary?(wire["alg"]) and
+              optional_binary?(wire["kid"]) and
+              is_list(sigs) and sigs != []},
          {:ok, decoded} <- decode_signatures(sigs) do
       {:ok,
        struct!(Certificate, %{
-         version: wire["version"],
-         effect_digest: wire["effect_digest"],
-         principal: wire["principal"],
-         policy_epoch: wire["policy_epoch"],
-         revocation_epoch: wire["revocation_epoch"],
-         generation: wire["generation"],
-         nonce: wire["nonce"],
-         not_before_ms: wire["not_before_ms"],
-         expires_at_ms: wire["expires_at_ms"],
-         audience: wire["audience"],
-         threshold: wire["threshold"],
+         version: version,
+         effect_digest: effect_digest,
+         principal: principal,
+         policy_epoch: policy_epoch,
+         revocation_epoch: revocation_epoch,
+         generation: generation,
+         nonce: nonce,
+         not_before_ms: not_before_ms,
+         expires_at_ms: expires_at_ms,
+         audience: audience,
+         threshold: threshold,
          signatures: decoded,
          alg: wire["alg"],
          kid: wire["kid"]
        })}
     else
-      _ -> {:error, :invalid_certificate_wire}
+      {:fields, _bad} -> {:error, :invalid_certificate_wire}
+      {:types, false} -> {:error, :invalid_certificate_wire}
+      :error -> {:error, :invalid_certificate_wire}
+      {:error, _reason} -> {:error, :invalid_certificate_wire}
     end
   end
+
+  def decode_certificate(_), do: {:error, :invalid_certificate_wire}
+
+  defp pos_int?(v), do: is_integer(v) and v > 0
+  defp non_neg_int?(v), do: is_integer(v) and v >= 0
+  defp non_empty_binary?(v), do: is_binary(v) and byte_size(v) > 0
+  defp optional_binary?(v), do: is_nil(v) or non_empty_binary?(v)
 
   @doc false
   @spec strict_json(binary()) ::

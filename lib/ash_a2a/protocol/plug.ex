@@ -45,10 +45,11 @@ if Code.ensure_loaded?(Plug) do
       process open indefinitely.
     - `:authorize_task` — optional authorization callback for task-scoped
       operations. Called as `(operation, task, context)` before returning,
-      canceling, or listing tasks, and before any push notification config
-      operation. `operation` is one of `:get`, `:cancel`, `:list`,
-      `:resubscribe`, `:push_set`, `:push_get`, `:push_list`, or
-      `:push_delete` — the push
+      canceling, or listing tasks, when continuing an existing task via
+      `message/send` or `message/stream`, and before any push notification
+      config operation. `operation` is one of `:get`, `:cancel`, `:list`,
+      `:send`, `:message_stream`, `:resubscribe`, `:push_set`, `:push_get`,
+      `:push_list`, or `:push_delete` — the push
       operations are distinct so an authorizer can grant read access to a
       task without also granting the ability to rewrite its webhooks.
       Denied requests return `TaskNotFoundError` so task IDs are not leaked.
@@ -136,6 +137,8 @@ if Code.ensure_loaded?(Plug) do
 
     alias AshA2A.Protocol.JSONRPC.{Error, Response}
 
+    @env Mix.env()
+
     # -- Public helpers for per-request overrides ------------------------------
 
     @doc """
@@ -213,6 +216,11 @@ if Code.ensure_loaded?(Plug) do
     def resolve_authorize(nil) do
       case Application.get_env(:ash_a2a, :default_authorize_task, :deny) do
         :allow_all ->
+          if allow_all_forbidden?() do
+            raise ArgumentError,
+                  "AshA2A.Protocol.Plug: :default_authorize_task :allow_all is forbidden in production/release/strict mode"
+          end
+
           Logger.warning(
             "AshA2A.Protocol.Plug: :default_authorize_task is :allow_all; tasks are " <>
               "unauthenticated. Prefer authorize_task: :allow_all per plug."
@@ -225,7 +233,21 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
+    def resolve_authorize(:allow_all) do
+      if allow_all_forbidden?() do
+        raise ArgumentError,
+              "AshA2A.Protocol.Plug: authorize_task: :allow_all is forbidden in production/release/strict mode"
+      end
+
+      :allow_all
+    end
+
     def resolve_authorize(value), do: value
+
+    defp allow_all_forbidden? do
+      @env == :prod or System.get_env("RELEASE_NAME") != nil or
+        AshA2A.Authority.SecurityPreflight.strict?()
+    end
 
     @impl Plug
     @spec call(Plug.Conn.t(), map()) :: Plug.Conn.t()
@@ -235,6 +257,11 @@ if Code.ensure_loaded?(Plug) do
     end
 
     def call(%{method: "POST", path_info: path} = conn, %{json_rpc_path: path} = opts) do
+      if Map.get(opts, :authorize_task) == :allow_all and allow_all_forbidden?() do
+        raise ArgumentError,
+              "AshA2A.Protocol.Plug: authorize_task: :allow_all is forbidden in production/release/strict mode"
+      end
+
       conn = require_caller(conn, opts)
 
       cond do
@@ -257,7 +284,7 @@ if Code.ensure_loaded?(Plug) do
           %{method: "GET", path_info: path} = conn,
           %{jwks_path: path, jwks_keys: jwks_keys} = opts
         )
-        when not is_nil(jwks_keys) do
+        when is_list(jwks_keys) and jwks_keys != [] do
       serve_jwks(conn, opts)
     end
 
@@ -315,6 +342,7 @@ if Code.ensure_loaded?(Plug) do
       |> put_resp_content_type("application/json")
       |> put_resp_header("cache-control", "public, max-age=300")
       |> send_resp(200, json)
+      |> halt()
     end
 
     # -- Option resolution -----------------------------------------------------
@@ -477,25 +505,42 @@ if Code.ensure_loaded?(Plug) do
     # The inner plug under AshA2A.A2ATransport.Plug runs without a :transport
     # option, so the two never double-publish.
     defp publish_result(conn, opts) do
-      with 200 <- conn.status,
-           {:ok, %{"result" => %{"id" => task_id} = task}} <-
-             Jason.decode(IO.iodata_to_binary(conn.resp_body || "")),
-           %{"status" => %{"state" => state}} when is_binary(state) <- task do
-        final? = closed_wire_state?(state)
+      if conn.status == 200 do
+        case Jason.decode(IO.iodata_to_binary(conn.resp_body || "")) do
+          {:ok, payload} ->
+            case extract_result_task(payload) do
+              %{"id" => task_id, "status" => %{"state" => state}} = task when is_binary(state) ->
+                final? = closed_wire_state?(state)
 
-        AshA2A.A2ATransport.TaskEvents.publish(
-          opts.transport,
-          task_id,
-          "task",
-          %{"task" => AshA2A.A2ATransport.Ownership.strip_wire(task)},
-          final?
-        )
-      else
-        _ -> :ok
+                AshA2A.A2ATransport.TaskEvents.publish(
+                  opts.transport,
+                  task_id,
+                  "task",
+                  %{"task" => AshA2A.A2ATransport.Ownership.strip_wire(task)},
+                  final?
+                )
+
+              _ ->
+                :ok
+            end
+
+          {:error, _reason} ->
+            :ok
+        end
       end
 
       conn
     end
+
+    defp extract_result_task(%{
+           "result" => %{"task" => %{"id" => _, "status" => %{"state" => _}} = task}
+         }),
+         do: task
+
+    defp extract_result_task(%{"result" => %{"id" => _, "status" => %{"state" => _}} = task}),
+      do: task
+
+    defp extract_result_task(_), do: nil
 
     defp closed_wire_state?(state) when is_binary(state) do
       state
@@ -511,35 +556,55 @@ if Code.ensure_loaded?(Plug) do
     # compliance suite drives it. The task does not exist until the call
     # returns, so the config can only be attached to it afterwards.
     defp register_inline_push_config(agent, %AshA2A.Protocol.Task{} = task, params, plug_opts) do
-      with true <- push_notifications_declared?(plug_opts),
-           %{"taskPushNotificationConfig" => raw} when is_map(raw) <-
-             Map.get(params, "configuration"),
-           {:ok, config} <- AshA2A.Protocol.JSON.decode(raw, :push_notification_config),
-           # The task is in hand, so this authorizes the same `:push_set`
-           # operation the CRUD method does rather than skipping the hook.
-           {:ok, _task} <- authorize_task(:push_set, task, params, plug_opts) do
-        config = %{
-          config
-          | task_id: task.id,
-            id: config.id || AshA2A.Protocol.ID.generate("pcfg")
-        }
+      if push_notifications_declared?(plug_opts) == true do
+        case Map.get(params, "configuration") do
+          %{"taskPushNotificationConfig" => raw} when is_map(raw) ->
+            case AshA2A.Protocol.JSON.decode(raw, :push_notification_config) do
+              {:ok, config} ->
+                # The task is in hand, so this authorizes the same `:push_set`
+                # operation the CRUD method does rather than skipping the hook.
+                case authorize_task(:push_set, task, params, plug_opts) do
+                  {:ok, _task} ->
+                    config = %{
+                      config
+                      | task_id: task.id,
+                        id: config.id || AshA2A.Protocol.ID.generate("pcfg")
+                    }
 
-        case agent_call(agent, {:set_push_config, config}) do
-          {:ok, _stored} ->
-            # Every state change this task had happened while the webhook was
-            # still unregistered — a task that finishes in one turn would
-            # otherwise never see a delivery, though the spec requires at least
-            # one per configured webhook.
-            GenServer.cast(agent, {:deliver_push, task.id})
+                    case agent_call(agent, {:set_push_config, config}) do
+                      {:ok, _stored} ->
+                        # Every state change this task had happened while the webhook was
+                        # still unregistered — a task that finishes in one turn would
+                        # otherwise never see a delivery, though the spec requires at least
+                        # one per configured webhook.
+                        GenServer.cast(agent, {:deliver_push, task.id})
 
-          {:error, %Error{}} = unavailable ->
-            {:agent_unavailable, unavailable}
+                      {:error, %Error{}} = unavailable ->
+                        {:agent_unavailable, unavailable}
 
-          {:error, reason} ->
-            {:agent_unavailable, {:error, internal_error(reason)}}
+                      {:error, reason} ->
+                        {:agent_unavailable, {:error, internal_error(reason)}}
+                    end
+
+                  {:error, %Error{}} = error ->
+                    error
+                end
+
+              {:error, _reason} ->
+                {:error, Error.invalid_params("\"pushNotificationConfig\" is invalid")}
+            end
+
+          nil ->
+            :ok
+
+          %{} ->
+            :ok
+
+          _non_map ->
+            :ok
         end
       else
-        _ -> :ok
+        :ok
       end
     end
 
@@ -611,14 +676,37 @@ if Code.ensure_loaded?(Plug) do
               send_json(conn, response)
 
             {:stream, "message/stream", params, id} ->
-              if streaming_declared?(opts) do
-                message = params["message"]
-
+              with true <- streaming_declared?(opts),
+                   {:ok, message, params, activations} <-
+                     guarded_callback(:extension_request, fn ->
+                       AshA2A.Protocol.Extension.run_request(
+                         activations,
+                         params["message"],
+                         params
+                       )
+                     end),
+                   task_id = non_empty_id(params["id"]) || (message && message.task_id),
+                   :ok <-
+                     authorize_continued_task(
+                       opts.agent,
+                       task_id,
+                       :message_stream,
+                       params,
+                       opts
+                     ),
+                   :ok <-
+                     authorize_reference_tasks(
+                       opts.agent,
+                       message,
+                       :message_stream,
+                       params,
+                       opts
+                     ) do
                 call_opts =
                   params
                   |> build_call_opts(opts)
-                  |> maybe_put_fallback(:task_id, message.task_id)
-                  |> maybe_put_fallback(:context_id, message.context_id)
+                  |> maybe_put_fallback(:task_id, message && message.task_id)
+                  |> maybe_put_fallback(:context_id, message && message.context_id)
                   |> Keyword.put(
                     :extensions,
                     AshA2A.Protocol.Extension.to_context_map(activations)
@@ -644,7 +732,9 @@ if Code.ensure_loaded?(Plug) do
                   )
                 end
               else
-                send_json(conn, Response.error(id, Error.unsupported_operation()))
+                false -> send_json(conn, Response.error(id, Error.unsupported_operation()))
+                {:error, %Error{} = error} -> send_json(conn, Response.error(id, error))
+                {:error, reason} -> send_json(conn, Response.error(id, internal_error(reason)))
               end
 
             {:stream, "tasks/resubscribe", params, id} ->
@@ -743,70 +833,96 @@ if Code.ensure_loaded?(Plug) do
       with {:ok, message, params, activations} <-
              guarded_callback(:extension_request, fn ->
                AshA2A.Protocol.Extension.run_request(activations, message, params)
-             end) do
-        call_opts =
-          params
-          |> build_call_opts(plug_opts)
-          |> maybe_put_fallback(:task_id, message.task_id)
-          |> maybe_put_fallback(:context_id, message.context_id)
-          |> Keyword.put(:extensions, AshA2A.Protocol.Extension.to_context_map(activations))
+             end),
+           {:ok, task_id} <- resolve_send_task_id(message, params),
+           :ok <-
+             authorize_continued_task(
+               agent,
+               task_id,
+               :send,
+               params,
+               plug_opts
+             ),
+           :ok <-
+             authorize_reference_tasks(
+               agent,
+               message,
+               :send,
+               params,
+               plug_opts
+             ) do
+        if is_nil(message) do
+          {:ok, {:artifact_only, task_id}}
+        else
+          call_opts =
+            params
+            |> build_call_opts(plug_opts)
+            |> maybe_put_fallback(:task_id, message && message.task_id)
+            |> maybe_put_fallback(:context_id, message && message.context_id)
+            |> Keyword.put(:extensions, AshA2A.Protocol.Extension.to_context_map(activations))
 
-        case protocol_call(agent, message, call_opts) do
-          {:ok, result} ->
-            case register_inline_push_config(agent, result, params, plug_opts) do
-              {:agent_unavailable, {:error, %Error{}} = unavailable} ->
-                unavailable
+          case protocol_call(agent, message, call_opts) do
+            {:ok, result} ->
+              case register_inline_push_config(agent, result, params, plug_opts) do
+                {:agent_unavailable, {:error, %Error{}} = unavailable} ->
+                  unavailable
 
-              _ ->
-                with {:ok, result, _activations} <-
-                       guarded_callback(:extension_response, fn ->
-                         AshA2A.Protocol.Extension.run_response(activations, result, params)
-                       end),
-                     {:ok, result} <-
-                       guarded_callback(:output_modes, fn ->
-                         AshA2A.Protocol.InputModeValidator.apply_output_modes(
-                           result,
-                           Map.get(ctx, :accepted_output_modes)
-                         )
-                       end) do
-                  {:ok, result}
-                else
-                  {:error, %Error{} = error} -> {:error, error}
-                  {:error, reason} -> {:error, internal_error_or_typed(reason)}
-                end
-            end
+                {:error, %Error{}} = error ->
+                  error
 
-          {:error, :not_found} ->
-            {:error, Error.task_not_found()}
+                :ok ->
+                  with {:ok, result, _activations} <-
+                         guarded_callback(:extension_response, fn ->
+                           AshA2A.Protocol.Extension.run_response(activations, result, params)
+                         end),
+                       {:ok, result} <-
+                         guarded_callback(:output_modes, fn ->
+                           AshA2A.Protocol.InputModeValidator.apply_output_modes(
+                             result,
+                             Map.get(ctx, :accepted_output_modes)
+                           )
+                         end) do
+                    {:ok, result}
+                  else
+                    {:error, %Error{} = error} -> {:error, error}
+                    {:error, reason} -> {:error, internal_error_or_typed(reason)}
+                  end
+              end
 
-          {:error, reason}
-          when reason in [:generation_mismatch, :context_mismatch, :not_continuable] or
-                 (is_tuple(reason) and tuple_size(reason) == 2 and
-                    elem(reason, 0) in [
-                      :unsupported_operation,
-                      :content_type_not_supported,
-                      :invalid_agent_response
-                    ]) ->
-            {:error, internal_error_or_typed(reason)}
+            {:error, :not_found} ->
+              {:error, Error.task_not_found()}
 
-          {:error, {:agent_exit, _} = reason} ->
-            {:error, agent_unavailable_error(reason)}
+            {:error, reason}
+            when reason in [:generation_mismatch, :context_mismatch, :not_continuable] or
+                   (is_tuple(reason) and tuple_size(reason) == 2 and
+                      elem(reason, 0) in [
+                        :unsupported_operation,
+                        :content_type_not_supported,
+                        :invalid_agent_response
+                      ]) ->
+              {:error, internal_error_or_typed(reason)}
 
-          {:error, :message_on_task} ->
-            {:error, Error.invalid_agent_response("Message reply to a task-scoped request")}
+            {:error, {:agent_exit, _} = reason} ->
+              {:error, agent_unavailable_error(reason)}
 
-          {:error, reason} ->
-            {:error, internal_error(reason)}
+            {:error, :message_on_task} ->
+              {:error, Error.invalid_agent_response("Message reply to a task-scoped request")}
+
+            {:error, reason} ->
+              {:error, internal_error(reason)}
+          end
         end
+      else
+        {:error, %Error{}} = error -> error
+        {:error, reason} -> {:error, internal_error(reason)}
       end
     end
 
     @impl AshA2A.Protocol.JSONRPC
     def handle_get(task_id, params, %{agent: agent, opts: plug_opts}) do
-      case agent_call(agent, {:get_task, task_id}) do
+      case normalize_agent_result(agent_call(agent, {:get_task, task_id})) do
         {:ok, task} -> authorize_task(:get, task, params, plug_opts)
-        {:error, :not_found} -> {:error, Error.task_not_found()}
-        {:error, %Error{}} = unavailable -> unavailable
+        {:error, %Error{}} = error -> error
       end
     end
 
@@ -894,7 +1010,7 @@ if Code.ensure_loaded?(Plug) do
     def handle_list_push_configs(task_id, params, %{agent: agent, opts: plug_opts}) do
       with :ok <- push_declared(plug_opts),
            {:ok, _task} <- authorized_task(agent, task_id, :push_list, params, plug_opts) do
-        agent_call(agent, {:list_push_configs, task_id})
+        normalize_agent_result(agent_call(agent, {:list_push_configs, task_id}))
       end
     end
 
@@ -902,7 +1018,7 @@ if Code.ensure_loaded?(Plug) do
     def handle_delete_push_config(task_id, config_id, params, %{agent: agent, opts: plug_opts}) do
       with :ok <- push_declared(plug_opts),
            {:ok, _task} <- authorized_task(agent, task_id, :push_delete, params, plug_opts) do
-        agent_call(agent, {:delete_push_config, task_id, config_id})
+        normalize_agent_result(agent_call(agent, {:delete_push_config, task_id, config_id}))
       end
     end
 
@@ -913,8 +1029,15 @@ if Code.ensure_loaded?(Plug) do
         {:ok, task} -> {:ok, task}
         {:error, :not_found} -> {:error, :not_found}
         {:error, %Error{}} = unavailable -> unavailable
+        {:error, reason} -> {:error, internal_error(reason)}
       end
     end
+
+    defp normalize_agent_result({:ok, _} = ok), do: ok
+    defp normalize_agent_result(:ok), do: :ok
+    defp normalize_agent_result({:error, :not_found}), do: {:error, Error.task_not_found()}
+    defp normalize_agent_result({:error, %Error{}} = error), do: error
+    defp normalize_agent_result({:error, reason}), do: {:error, internal_error(reason)}
 
     # The agent GenServer.call sites are the only place an exit means "agent
     # unavailable"; callback exits (authorizers, extensions) are not caught here.
@@ -987,6 +1110,64 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
+    defp authorize_continued_task(_agent, nil, _operation, _params, _plug_opts), do: :ok
+
+    defp authorize_continued_task(agent, task_id, operation, params, plug_opts) do
+      case authorized_task(agent, task_id, operation, params, plug_opts) do
+        {:ok, _task} -> :ok
+        {:error, _} = error -> error
+      end
+    end
+
+    defp authorize_reference_tasks(_agent, nil, _operation, _params, _plug_opts), do: :ok
+
+    defp authorize_reference_tasks(agent, message, operation, params, plug_opts) do
+      message
+      |> Map.get(:reference_task_ids)
+      |> List.wrap()
+      |> Enum.uniq()
+      |> Enum.reduce_while(:ok, fn ref_id, :ok ->
+        case authorize_continued_task(agent, ref_id, operation, params, plug_opts) do
+          :ok -> {:cont, :ok}
+          {:error, _} = error -> {:halt, error}
+        end
+      end)
+    end
+
+    defp resolve_send_task_id(nil, params) do
+      param_id = non_empty_id(params["id"])
+
+      case artifact_only_task_id(params) do
+        nil ->
+          {:error, Error.invalid_params("artifactUpdates without a message must name one taskId")}
+
+        task_id when not is_nil(param_id) and param_id != task_id ->
+          {:error,
+           Error.invalid_params("params.id must match artifactUpdates taskId when present")}
+
+        task_id ->
+          {:ok, task_id}
+      end
+    end
+
+    defp resolve_send_task_id(message, params) do
+      {:ok, non_empty_id(params["id"]) || message.task_id}
+    end
+
+    defp non_empty_id(id) when is_binary(id) and id != "", do: id
+    defp non_empty_id(_), do: nil
+
+    defp artifact_only_task_id(params) do
+      params
+      |> AshA2A.Protocol.JSONRPC.Request.artifact_updates()
+      |> Enum.map(&(&1["taskId"] || &1["task_id"]))
+      |> Enum.uniq()
+      |> case do
+        [task_id] when is_binary(task_id) and task_id != "" -> task_id
+        _ -> nil
+      end
+    end
+
     # A config attached to a task that does not exist can never fire, so the
     # lookup is part of the contract rather than a convenience.
     defp authorized_task(agent, task_id, operation, params, plug_opts) do
@@ -1011,23 +1192,19 @@ if Code.ensure_loaded?(Plug) do
     defp authorize_task_tagged(_operation, task, _params, %{authorize_task: :allow_all}),
       do: {:ok, task}
 
-    defp authorize_task_tagged(operation, task, _params, %{authorize_task: deny})
-         when deny in [nil, :deny] do
-      commit_refusal_receipt(operation, task, Error.task_not_found())
-      {:error, Error.task_not_found()}
-    end
-
-    # Absent key: fail closed, never a KeyError.
-    defp authorize_task_tagged(operation, task, _params, plug_opts)
-         when not is_map_key(plug_opts, :authorize_task) do
-      commit_refusal_receipt(operation, task, Error.task_not_found())
-      {:error, Error.task_not_found()}
-    end
-
+    # Explicit nil/:deny or absent key: fail closed, never a KeyError.
     defp authorize_task_tagged(operation, task, params, plug_opts) do
-      context = authorization_context(params, plug_opts)
+      authorizer = Map.get(plug_opts, :authorize_task)
 
-      case guarded_authorizer(Map.get(plug_opts, :authorize_task), operation, task, context) do
+      outcome =
+        if authorizer in [nil, :deny] do
+          :deny
+        else
+          context = authorization_context(params, plug_opts)
+          guarded_authorizer(authorizer, operation, task, context)
+        end
+
+      case outcome do
         {:authorizer_exit, error} ->
           {:error, {:authorizer_exit, error}}
 
@@ -1103,43 +1280,44 @@ if Code.ensure_loaded?(Plug) do
     defp authorize_task_list(result, _params, %{authorize_task: :allow_all}), do: {:ok, result}
 
     defp authorize_task_list(%{tasks: tasks} = result, params, plug_opts) do
-      with {:ok, authorized} <- authorize_each(tasks, params, plug_opts) do
-        {:ok, shrink_list(result, tasks, authorized)}
+      if Map.get(plug_opts, :authorize_task) in [nil, :deny] do
+        # Blanket deny: every task is refused, so commit ONE list-level receipt
+        # and scrub total_size / next_page_token so no count or cursor leaks.
+        commit_list_refusal_receipt(tasks)
+        {:ok, %{result | tasks: [], total_size: 0, next_page_token: ""}}
+      else
+        with {:ok, authorized} <- authorize_each(tasks, params, plug_opts) do
+          {:ok, shrink_list(result, tasks, authorized)}
+        end
       end
     end
 
     defp authorize_each(tasks, params, plug_opts) do
-      if Map.get(plug_opts, :authorize_task) in [nil, :deny] do
-        # Blanket deny: every task is refused, so commit ONE list-level receipt.
-        commit_list_refusal_receipt(tasks)
-        {:ok, []}
-      else
-        Enum.reduce_while(tasks, {:ok, []}, fn task, {:ok, acc} ->
-          case authorize_task_tagged(:list, task, params, plug_opts) do
-            {:ok, ^task} ->
-              {:cont, {:ok, [task | acc]}}
+      Enum.reduce_while(tasks, {:ok, []}, fn task, {:ok, acc} ->
+        case authorize_task_tagged(:list, task, params, plug_opts) do
+          {:ok, ^task} ->
+            {:cont, {:ok, [task | acc]}}
 
-            # Only a crashed authorizer is tagged: an outage must not read as
-            # "no tasks", so fail the whole list. An authorizer-RETURNED error
-            # (any code, even -32603) is a per-task denial like :deny: that
-            # task is filtered out, the rest of the list survives.
-            {:error, {:authorizer_exit, %Error{} = error}} ->
-              :telemetry.execute([:ash_a2a, :protocol, :plug, :authorizer_exit], %{}, %{
-                operation: :list,
-                task_id: task.id,
-                wire_code: error.code
-              })
+          # Only a crashed authorizer is tagged: an outage must not read as
+          # "no tasks", so fail the whole list. An authorizer-RETURNED error
+          # (any code, even -32603) is a per-task denial like :deny: that
+          # task is filtered out, the rest of the list survives.
+          {:error, {:authorizer_exit, %Error{} = error}} ->
+            :telemetry.execute([:ash_a2a, :protocol, :plug, :authorizer_exit], %{}, %{
+              operation: :list,
+              task_id: task.id,
+              wire_code: error.code
+            })
 
-              {:halt, {:error, error}}
+            {:halt, {:error, error}}
 
-            _denied ->
-              {:cont, {:ok, acc}}
-          end
-        end)
-        |> case do
-          {:ok, acc} -> {:ok, Enum.reverse(acc)}
-          other -> other
+          _denied ->
+            {:cont, {:ok, acc}}
         end
+      end)
+      |> case do
+        {:ok, acc} -> {:ok, Enum.reverse(acc)}
+        other -> other
       end
     end
 
@@ -1160,14 +1338,27 @@ if Code.ensure_loaded?(Plug) do
           do: max(total - denied, length(authorized)),
           else: length(authorized)
 
-      %{result | tasks: authorized, total_size: total_size}
+      updated = %{result | tasks: authorized, total_size: total_size}
+
+      # Task.Filter.apply encodes the last pre-authorization task's timestamp
+      # and ID into next_page_token; scrub it when any task on the page was
+      # denied so those fields do not leak via base64url cursors.
+      if denied > 0 do
+        Map.put(updated, :next_page_token, nil)
+      else
+        updated
+      end
     end
 
-    # A callback exit is an internal error (-32603 + ref), never agent_unavailable.
+    # A callback exit, raise, or throw is an internal error (-32603 + ref),
+    # never agent_unavailable.
     defp guarded_authorizer(authorizer, operation, task, context) do
       call_authorizer(authorizer, operation, task, context)
+    rescue
+      e -> {:authorizer_exit, internal_error({:authorizer_raise, e})}
     catch
       :exit, reason -> {:authorizer_exit, internal_error({:authorizer_exit, reason})}
+      :throw, v -> {:authorizer_exit, internal_error({:authorizer_throw, v})}
     end
 
     defp call_authorizer(fun, operation, task, context) when is_function(fun, 3) do
@@ -1194,6 +1385,12 @@ if Code.ensure_loaded?(Plug) do
       # 3-layer metadata merge: init → conn.private → JSON-RPC params
       metadata = request_metadata(params, plug_opts)
 
+      principal =
+        case AshA2A.Transport.Principal.from_metadata(metadata) do
+          :anonymous -> nil
+          key -> key
+        end
+
       configuration = if is_map(params["configuration"]), do: params["configuration"], else: %{}
       alias AshA2A.Protocol.JSONRPC.Request, as: Req
 
@@ -1211,9 +1408,10 @@ if Code.ensure_loaded?(Plug) do
         :timeline_length,
         Req.timeline_length(configuration) || Req.timeline_length(params)
       )
-      |> maybe_put(:task_id, params["id"])
+      |> maybe_put(:task_id, non_empty_id(params["id"]))
       |> maybe_put(:context_id, params["contextId"])
       |> maybe_put(:metadata, if(metadata == %{}, do: nil, else: metadata))
+      |> maybe_put(:principal, principal)
     end
 
     defp merge_unless_nil(base, nil), do: base

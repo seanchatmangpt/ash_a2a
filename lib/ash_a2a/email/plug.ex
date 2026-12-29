@@ -245,29 +245,50 @@ if Code.ensure_loaded?(Plug) do
     end
 
     # The DKIM verifier (`AshA2A.Email.Dkim.verifier/1`) vouches for the raw message in
-    # `"content"` / `"raw"`, but the sender, the reply text and the ids below are read from
-    # the other envelope fields. When the envelope carries the raw message, those fields
-    # must be exactly what the message says, or a valid signature on one mail would
-    # authenticate another mail's claimed sender, text and tokens.
+    # `"content"` / `"raw"` (or inside an SES SNS `"Message"` JSON payload's `"content"`),
+    # but the sender, the reply text and the ids below are read from the other envelope
+    # fields. When the envelope carries the raw message, those fields must be exactly what
+    # the message says, or a valid signature on one mail would authenticate another mail's
+    # claimed sender, text and tokens.
     defp signed_content_bound(body, %Inbound{} = inbound) do
-      raw =
-        Enum.find_value(["content", :content, "raw", :raw], fn k ->
-          case Map.get(body, k) do
-            v when is_binary(v) -> v
+      case extract_signed_raw(body) do
+        nil ->
+          :ok
+
+        raw when is_binary(raw) ->
+          case Inbound.parse(raw) do
+            {:ok, signed} ->
+              if signed.from == inbound.from and signed.in_reply_to == inbound.in_reply_to and
+                   signed.message_id == inbound.message_id and
+                   Inbound.reply_text(signed) == Inbound.reply_text(inbound),
+                 do: :ok,
+                 else: {:halt, 401, :webhook_unauthorized}
+
+            {:error, _reason} ->
+              {:halt, 401, :webhook_unauthorized}
+          end
+      end
+    end
+
+    defp extract_signed_raw(body) do
+      Enum.find_value(["content", :content, "raw", :raw], fn k ->
+        case Map.get(body, k) do
+          v when is_binary(v) -> v
+          _ -> nil
+        end
+      end) || extract_sns_content(body)
+    end
+
+    defp extract_sns_content(body) do
+      case Map.get(body, "Message") || Map.get(body, :Message) do
+        msg when is_binary(msg) ->
+          case Jason.decode(msg) do
+            {:ok, %{"content" => c}} when is_binary(c) -> c
             _ -> nil
           end
-        end)
 
-      with raw when is_binary(raw) <- raw,
-           {:ok, signed} <- Inbound.parse(raw) do
-        if signed.from == inbound.from and signed.in_reply_to == inbound.in_reply_to and
-             signed.message_id == inbound.message_id and
-             Inbound.reply_text(signed) == Inbound.reply_text(inbound),
-           do: :ok,
-           else: {:halt, 401, :webhook_unauthorized}
-      else
-        nil -> :ok
-        _ -> {:halt, 401, :webhook_unauthorized}
+        _ ->
+          nil
       end
     end
 
@@ -422,7 +443,8 @@ if Code.ensure_loaded?(Plug) do
           {:error, reason} -> {:halt, 429, reason}
         end
       else
-        _ -> :ok
+        nil -> :ok
+        false -> :ok
       end
     end
 
@@ -606,7 +628,7 @@ if Code.ensure_loaded?(Plug) do
           case entry.(skill, Map.get(r, :input, %{}), resource, principal) do
             {:error, reason} -> {:error, reason}
             {:ok, _} = ok -> ok
-            reply -> {:ok, reply}
+            other -> {:error, {:unexpected_kernel_reply, other}}
           end
 
         {:error, reason} ->

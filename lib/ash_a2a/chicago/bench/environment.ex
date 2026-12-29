@@ -136,7 +136,7 @@ defmodule AshA2A.Chicago.Bench.Environment do
          [_, free] <- Regex.run(~r/Pages free:\s+(\d+)/, out) do
       String.to_integer(page) * String.to_integer(free)
     else
-      _ -> nil
+      nil -> nil
     end
   end
 
@@ -147,7 +147,7 @@ defmodule AshA2A.Chicago.Bench.Environment do
          [_, kb] <- Regex.run(~r/^#{key}:\s+(\d+)\s+kB/m, text) do
       String.to_integer(kb) * 1024
     else
-      _ -> nil
+      nil -> nil
     end
   end
 
@@ -175,7 +175,7 @@ defmodule AshA2A.Chicago.Bench.Environment do
          [_, pretty] <- Regex.run(~r/^PRETTY_NAME="?([^"\n]+)"?/m, text) do
       pretty
     else
-      _ -> nil
+      nil -> nil
     end
   end
 
@@ -243,7 +243,9 @@ defmodule AshA2A.Chicago.Bench.Environment do
          [device | rest] <- String.split(line) do
       {device, List.last(rest)}
     else
-      _ -> {nil, nil}
+      nil -> {nil, nil}
+      [] -> {nil, nil}
+      [_single] -> {nil, nil}
     end
   end
 
@@ -268,7 +270,7 @@ defmodule AshA2A.Chicago.Bench.Environment do
          [_, flags] <- Regex.run(~r/\(([^)]*)\)\s*$/, line) do
       flags |> String.split(",") |> List.first() |> String.trim()
     else
-      _ -> nil
+      nil -> nil
     end
   end
 
@@ -285,7 +287,7 @@ defmodule AshA2A.Chicago.Bench.Environment do
   end
 
   defp medium(:linux, device) when is_binary(device) do
-    base = device |> Path.basename() |> String.replace(~r/p?\d+$/, "")
+    base = device |> Path.basename() |> String.replace(~r/p?\d+\z/, "")
 
     case read("/sys/block/#{base}/queue/rotational") do
       "0" <> _ -> %{"solid_state" => "Yes"}
@@ -357,7 +359,8 @@ defmodule AshA2A.Chicago.Bench.Environment do
     value = :erlang.system_info(key)
     if is_atom(value), do: Atom.to_string(value), else: value
   rescue
-    _ -> nil
+    error in [ArgumentError] ->
+      %{error: :unsupported_system_info, key: key, reason: Exception.message(error)}
   end
 
   defp app_vsn(app) do

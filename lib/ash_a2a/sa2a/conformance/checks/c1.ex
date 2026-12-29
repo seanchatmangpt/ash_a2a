@@ -22,7 +22,7 @@ defmodule AshA2A.SA2A.Conformance.Checks.C1 do
   alias AshA2A.ConsequenceKernel.KeyCustody
 
   @spec checks(map()) :: [Check.t()]
-  def checks(ctx) do
+  def checks(ctx) when is_map(ctx) do
     ctx = Context.build(ctx)
 
     [
@@ -139,33 +139,49 @@ defmodule AshA2A.SA2A.Conformance.Checks.C1 do
   def canonical_at_boundaries(ctx) do
     ctx = Context.build(ctx)
 
-    verdicts =
-      Enum.map(ctx.boundary_modules, fn mod ->
-        case imports(ctx, mod) do
-          {:ok, imps} -> {mod, classify_boundary(imps, ctx.boundary_modules -- [mod])}
-          {:error, r} -> {mod, {:violation, "cannot inspect: #{inspect(r)}"}}
-        end
-      end)
+    case ctx.boundary_modules do
+      [] ->
+        {:fail, "no boundary modules configured (:boundary_modules is empty)"}
 
-    violations = for {mod, {:violation, why}} <- verdicts, do: "#{inspect(mod)}: #{why}"
+      modules when is_list(modules) ->
+        verdicts =
+          Enum.map(modules, fn mod ->
+            case imports(ctx, mod) do
+              {:ok, imps} -> {mod, classify_boundary(imps)}
+              {:error, r} -> {mod, {:violation, "cannot inspect: #{inspect(r)}"}}
+            end
+          end)
 
-    if violations == [],
-      do:
-        {:pass,
-         "#{length(verdicts)} boundary module(s) inspected in compiled form: no term_to_binary; every hashing module uses Identity.Canonical"},
-      else: {:fail, Enum.join(violations, "; ")}
+        violations = for {mod, {:violation, why}} <- verdicts, do: "#{inspect(mod)}: #{why}"
+
+        if violations == [],
+          do:
+            {:pass,
+             "#{length(verdicts)} boundary module(s) inspected in compiled form: no term_to_binary; no deprecated sha256: Identity.Canonical; every hashing module uses Identity.Canonical"},
+          else: {:fail, Enum.join(violations, "; ")}
+
+      other ->
+        {:fail, "invalid :boundary_modules: #{inspect(other)}"}
+    end
   end
 
-  defp classify_boundary(imps, peers) do
+  defp classify_boundary(imps) do
     t2b? = Enum.any?(imps, &match?({:erlang, :term_to_binary, _}, &1))
     hashes? = Enum.any?(imps, fn {m, f, _} -> m == :crypto and f in [:hash, :hash_init, :mac] end)
+    canonical? = Enum.any?(imps, fn {m, _, _} -> m == AshA2A.Identity.Canonical end)
 
-    canonical? =
-      Enum.any?(imps, fn {m, _, _} -> m == AshA2A.Identity.Canonical or m in peers end)
+    sha256_canonical? =
+      Enum.any?(imps, fn
+        {AshA2A.Identity.Canonical, :digest, 1} -> true
+        {AshA2A.Identity.Canonical.Migration, :tagged_digest, 2} -> true
+        {AshA2A.Identity.Canonical.Migration, :verify, 3} -> true
+        _ -> false
+      end)
 
     cond do
       t2b? -> {:violation, "calls :erlang.term_to_binary (non-canonical boundary digest)"}
       hashes? and not canonical? -> {:violation, "hashes with :crypto without Identity.Canonical"}
+      sha256_canonical? -> {:violation, "uses deprecated sha256: Identity.Canonical digest/verify"}
       true -> :ok
     end
   end

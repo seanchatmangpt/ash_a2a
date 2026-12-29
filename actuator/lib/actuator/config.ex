@@ -41,7 +41,9 @@ defmodule Actuator.Config do
          required_profile: profile
        }}
     else
-      _ -> {:error, :config_unavailable}
+      :error -> {:error, :config_unavailable}
+      {:error, _reason} -> {:error, :config_unavailable}
+      false -> {:error, :config_unavailable}
     end
   rescue
     _ -> {:error, :config_unavailable}
@@ -88,7 +90,9 @@ defmodule Actuator.Config do
 
         {:cont, {:ok, [rec | acc]}}
       else
-        _ -> {:halt, :error}
+        :error -> {:halt, :error}
+        false -> {:halt, :error}
+        nil -> {:halt, :error}
       end
     end)
   end
@@ -105,7 +109,8 @@ defmodule Actuator.Config do
          when is_integer(at) and is_integer(ep) and is_list(rv) <- Actuator.StrictJson.decode(raw) do
       %{refreshed_at: at, epoch: ep, revoked: MapSet.new(rv)}
     else
-      _ -> nil
+      {:ok, _other} -> nil
+      {:error, _reason} -> nil
     end
   end
 end

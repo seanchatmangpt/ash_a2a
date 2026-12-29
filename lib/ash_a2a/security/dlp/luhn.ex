@@ -11,9 +11,9 @@ defmodule AshA2A.Security.DLP.Luhn do
   being pseudonymized by mistake.
   """
 
-  @spec valid?(binary | charlist) :: boolean
+  @spec valid?(term()) :: boolean()
   def valid?(digits) when is_binary(digits) do
-    if String.valid?(digits) and digits != "" and Regex.match?(~r/^\d+$/, digits) do
+    if String.valid?(digits) and digits != "" and Regex.match?(~r/\A\d+\z/, digits) do
       charlist = String.to_charlist(digits)
       initial_double? = rem(length(charlist), 2) == 0
       rem(reverse_sum(charlist, 0, initial_double?), 10) == 0
@@ -22,7 +22,45 @@ defmodule AshA2A.Security.DLP.Luhn do
     end
   end
 
-  def valid?(digits) when is_list(digits), do: digits |> List.to_string() |> valid?()
+  def valid?(digits) when is_list(digits) do
+    case iodata_to_binary(digits) do
+      {:ok, binary} -> valid?(binary)
+      :error -> false
+    end
+  end
+
+  def valid?(_other), do: false
+
+  defp iodata_to_binary(list) do
+    case collect_iodata(list, []) do
+      {:ok, acc} -> {:ok, acc |> Enum.reverse() |> IO.iodata_to_binary()}
+      :error -> :error
+    end
+  end
+
+  defp collect_iodata([], acc), do: {:ok, acc}
+
+  defp collect_iodata([head | tail], acc) when is_list(tail) do
+    with {:ok, next_acc} <- collect_iodata_element(head, acc) do
+      collect_iodata(tail, next_acc)
+    end
+  end
+
+  defp collect_iodata(_improper, _acc), do: :error
+
+  defp collect_iodata_element(byte, acc) when is_integer(byte) and byte in 0..255 do
+    {:ok, [byte | acc]}
+  end
+
+  defp collect_iodata_element(bin, acc) when is_binary(bin) do
+    if String.valid?(bin), do: {:ok, [bin | acc]}, else: :error
+  end
+
+  defp collect_iodata_element(list, acc) when is_list(list) do
+    collect_iodata(list, acc)
+  end
+
+  defp collect_iodata_element(_other, _acc), do: :error
 
   # Standard Luhn: walking right-to-left, sum every digit; double every
   # second digit, subtracting 9 when doubling yields a two-digit number.

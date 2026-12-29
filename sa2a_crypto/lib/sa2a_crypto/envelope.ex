@@ -21,47 +21,76 @@ defmodule Sa2aCrypto.Envelope do
 
   @type t :: %__MODULE__{}
   @profiles %{"classical" => :classical, "hybrid" => :hybrid, "pqc" => :pqc}
-  @keys ~w(v alg kid profile signed_bytes_digest signature nonce not_before expires audience)
+  @field_keys [
+    v: "v",
+    alg: "alg",
+    kid: "kid",
+    profile: "profile",
+    signed_bytes_digest: "signed_bytes_digest",
+    signature: "signature",
+    nonce: "nonce",
+    not_before: "not_before",
+    expires: "expires",
+    audience: "audience"
+  ]
 
   @doc "Build from a map with atom or string keys (signature raw bytes when atom-keyed struct input)."
   @spec from_map(map()) :: {:ok, t()} | {:error, :malformed_envelope}
-  def from_map(%__MODULE__{} = e), do: {:ok, e}
+  def from_map(%__MODULE__{} = e), do: validate_envelope(e)
 
-  def from_map(m) when is_map(m) do
-    g = fn k -> Map.get(m, k, Map.get(m, String.to_atom(k))) end
-
-    with true <- Enum.all?(@keys, &(g.(&1) != nil)),
-         true <- map_size(m) == length(@keys),
-         profile when profile in [:classical, :hybrid, :pqc] <- profile(g.("profile")),
-         true <- is_integer(g.("v")),
-         true <-
-           Enum.all?(~w(alg kid signed_bytes_digest signature nonce audience), &is_binary(g.(&1))),
-         true <- is_integer(g.("not_before")) and is_integer(g.("expires")) do
-      {:ok,
-       %__MODULE__{
-         v: g.("v"),
-         alg: g.("alg"),
-         kid: g.("kid"),
-         profile: profile,
-         signed_bytes_digest: g.("signed_bytes_digest"),
-         signature: g.("signature"),
-         nonce: g.("nonce"),
-         not_before: g.("not_before"),
-         expires: g.("expires"),
-         audience: g.("audience")
-       }}
+  def from_map(m) when is_map(m) and not is_struct(m) do
+    with true <- map_size(m) == length(@field_keys),
+         {:ok, fields} <- extract_fields(m) do
+      struct!(__MODULE__, fields) |> validate_envelope()
     else
-      _ -> {:error, :malformed_envelope}
+      false -> {:error, :malformed_envelope}
+      {:error, :malformed_envelope} = err -> err
     end
   end
 
   def from_map(_), do: {:error, :malformed_envelope}
 
+  defp validate_envelope(%__MODULE__{} = e) do
+    with profile when profile in [:classical, :hybrid, :pqc] <- profile(e.profile),
+         true <- is_integer(e.v) and e.v >= 1,
+         true <-
+           Enum.all?(
+             [e.alg, e.kid, e.signed_bytes_digest, e.signature, e.nonce, e.audience],
+             &(is_binary(&1) and byte_size(&1) > 0)
+           ),
+         true <- is_integer(e.not_before) and is_integer(e.expires) and e.expires > e.not_before do
+      {:ok, %{e | profile: profile}}
+    else
+      false -> {:error, :malformed_envelope}
+      :error -> {:error, :malformed_envelope}
+      {:error, _reason} -> {:error, :malformed_envelope}
+    end
+  end
+
+  defp extract_fields(m) do
+    Enum.reduce_while(@field_keys, {:ok, %{}}, fn {atom_k, str_k}, {:ok, acc} ->
+      case fetch_field(m, str_k, atom_k) do
+        {:ok, val} -> {:cont, {:ok, Map.put(acc, atom_k, val)}}
+        {:error, _} = err -> {:halt, err}
+      end
+    end)
+  end
+
+  defp fetch_field(m, str_k, atom_k) do
+    case {Map.fetch(m, str_k), Map.fetch(m, atom_k)} do
+      {{:ok, val}, :error} when not is_nil(val) -> {:ok, val}
+      {:error, {:ok, val}} when not is_nil(val) -> {:ok, val}
+      _ -> {:error, :malformed_envelope}
+    end
+  end
+
   defp profile(p) when p in [:classical, :hybrid, :pqc], do: p
   defp profile(p) when is_binary(p), do: Map.get(@profiles, p)
   defp profile(_), do: nil
 
-  @spec encode(t()) :: {:ok, binary()} | {:error, :malformed_envelope}
+  @spec encode(t()) ::
+          {:ok, binary()}
+          | {:error, :malformed_envelope | {:malformed_envelope, module(), String.t()}}
   def encode(%__MODULE__{} = e) do
     {:ok,
      Jcs.encode(%{
@@ -77,7 +106,8 @@ defmodule Sa2aCrypto.Envelope do
        "audience" => e.audience
      })}
   rescue
-    _ -> {:error, :malformed_envelope}
+    exception ->
+      {:error, {:malformed_envelope, exception.__struct__, Exception.message(exception)}}
   end
 
   def encode(_), do: {:error, :malformed_envelope}
@@ -90,7 +120,15 @@ defmodule Sa2aCrypto.Envelope do
          {:ok, sig} <- b64(e.signature) do
       {:ok, %{e | signature: sig}}
     else
-      _ -> {:error, :malformed_envelope}
+      {:ok, term} when not is_map(term) ->
+        {:error, :malformed_envelope}
+
+      {:error, reason}
+      when reason in [:malformed_json, :duplicate_key, :non_canonical, :malformed_envelope] ->
+        {:error, :malformed_envelope}
+
+      :error ->
+        {:error, :malformed_envelope}
     end
   end
 
@@ -102,7 +140,8 @@ defmodule Sa2aCrypto.Envelope do
          true <- Base.url_encode64(bin, padding: false) == s do
       {:ok, bin}
     else
-      _ -> :error
+      :error -> :error
+      false -> :error
     end
   end
 

@@ -82,6 +82,8 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
   require Logger
 
   alias AshA2A.Telemetry.DispatchEvent
+  alias AshA2A.Telemetry.OcelConsumer
+  alias AshA2A.Telemetry.Redact
 
   @typedoc "Accepted broadcaster options (module doc)."
   @type opts :: [{atom(), term()}]
@@ -89,6 +91,7 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
   @default_platform :splunk_hec
   @default_max_buffer 10_000
   @default_flush_interval_ms 5_000
+  @sensitive_keys [:token, :api_key]
 
   @subscribed_events [
     {[:ash_a2a, :dispatch, :stop], :dispatch_stop},
@@ -119,23 +122,17 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
   """
   @spec attach!(atom()) :: :ok
   def attach!(name \\ __MODULE__) do
-    Enum.each(@subscribed_events, fn {event, kind} ->
-      case :telemetry.attach({name, kind}, event, &__MODULE__.handle_event/4, {name, kind}) do
-        :ok -> :ok
-        {:error, :already_exists} -> :ok
-      end
-    end)
-
-    :ok
+    @subscribed_events
+    |> Enum.map(fn {event, kind} -> {{name, kind}, event, {name, kind}} end)
+    |> OcelConsumer.attach!(&__MODULE__.handle_event/4)
   end
 
   @doc "Detaches the broadcaster's telemetry handlers."
   @spec detach(atom()) :: :ok | {:error, :not_found}
   def detach(name \\ __MODULE__) do
-    results =
-      Enum.map(@subscribed_events, fn {_event, kind} -> :telemetry.detach({name, kind}) end)
-
-    if :ok in results, do: :ok, else: {:error, :not_found}
+    @subscribed_events
+    |> Enum.map(fn {_event, kind} -> {name, kind} end)
+    |> OcelConsumer.detach()
   end
 
   @doc """
@@ -180,7 +177,28 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
     # Cheap and non-raising: conversion happens inside the broadcaster, never
     # in the emitter. `GenServer.cast/2` never backpressures the caller.
     # `event_time` is captured HERE (emission), not in the GenServer flush.
-    GenServer.cast(name, {:event, kind, measurements, metadata, DispatchEvent.now()})
+    case OcelConsumer.protect(fn ->
+           GenServer.cast(name, {:event, kind, measurements, metadata, DispatchEvent.now()})
+         end) do
+      {:ok, _} ->
+        :ok
+
+      {:raised, error} ->
+        Logger.warning(
+          "AshA2A.Telemetry.OcelBroadcaster: handle_event failed for #{inspect(kind)} " <>
+            "(#{inspect(Redact.error_summary(error))})"
+        )
+
+        :ok
+
+      {:caught, catch_kind, reason} ->
+        Logger.warning(
+          "AshA2A.Telemetry.OcelBroadcaster: handle_event exited for #{inspect(kind)} " <>
+            "(#{inspect({catch_kind, Redact.error_summary(reason)})})"
+        )
+
+        :ok
+    end
   end
 
   # -- GenServer -----------------------------------------------------------------
@@ -192,7 +210,7 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
     state = %{
       name: name,
       sinks: resolve_sinks(opts),
-      siem_opts: Keyword.get(opts, :siem_opts, []),
+      siem_opts: normalise_siem_opts(Keyword.get(opts, :siem_opts, [])),
       max_buffer: normalise_max_buffer(Keyword.get(opts, :max_buffer, @default_max_buffer)),
       flush_interval_ms: Keyword.get(opts, :flush_interval_ms, @default_flush_interval_ms),
       queue: :queue.new(),
@@ -209,7 +227,7 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
 
     :ok = attach!(name)
 
-    if state.sinks != [] and is_integer(state.flush_interval_ms) do
+    if state.sinks != [] and is_integer(state.flush_interval_ms) and state.flush_interval_ms > 0 do
       {:ok, schedule(state)}
     else
       {:ok, state}
@@ -218,6 +236,18 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
 
   @impl GenServer
   def terminate(_reason, %{name: name}), do: detach(name)
+
+  @impl GenServer
+  def format_status(%{state: state} = status) when is_map(state) do
+    redacted_state =
+      state
+      |> Map.update(:sinks, [], &mask_sinks/1)
+      |> Map.update(:siem_opts, [], &mask_sensitive_keys/1)
+
+    %{status | state: redacted_state}
+  end
+
+  def format_status(status), do: status
 
   @impl GenServer
   def handle_call(:buffer_count, _from, state), do: {:reply, pending_total(state), state}
@@ -247,8 +277,8 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
 
   def handle_cast({:event, kind, measurements, metadata, time}, state) do
     case safe_to_ocel_event(kind, measurements, metadata, time) do
-      nil -> {:noreply, count_unconvertible(state, kind)}
-      event -> {:noreply, buffer(event, state)}
+      {:ok, event} -> {:noreply, buffer(event, state)}
+      {:error, :conversion_failed} -> {:noreply, count_unconvertible(state, kind)}
     end
   end
 
@@ -268,6 +298,7 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
         Process.demonitor(ref, [:flush])
         state = %{state | in_flight: in_flight}
         state = handle_delivery_result(result, platform, idx, batch, state)
+        state = maybe_flush_retry(result, idx, state)
         {:noreply, maybe_reply_waiters(state)}
 
       {nil, _in_flight} ->
@@ -282,7 +313,7 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
 
         state =
           handle_delivery_result(
-            {:error, {:siem_task_down, platform, reason}},
+            {:error, {:siem_task_down, platform, Redact.error_summary(reason)}},
             platform,
             idx,
             batch,
@@ -348,6 +379,30 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
   defp normalise_max_buffer(n) when is_integer(n), do: max(1, n)
   defp normalise_max_buffer(_other), do: @default_max_buffer
 
+  defp normalise_siem_opts(opts) when is_list(opts) do
+    if Keyword.keyword?(opts), do: opts, else: []
+  end
+
+  defp normalise_siem_opts(_other), do: []
+
+  defp mask_sinks(sinks) when is_list(sinks) do
+    Enum.map(sinks, fn
+      {platform, config} when is_list(config) -> {platform, mask_sensitive_keys(config)}
+      other -> other
+    end)
+  end
+
+  defp mask_sinks(other), do: other
+
+  defp mask_sensitive_keys(opts) when is_list(opts) do
+    Enum.map(opts, fn
+      {key, _val} when key in @sensitive_keys -> {key, :redacted}
+      other -> other
+    end)
+  end
+
+  defp mask_sensitive_keys(other), do: other
+
   # -- delivery ----------------------------------------------------------------------
 
   defp deliver(_events, %{sinks: []} = state), do: state
@@ -382,12 +437,18 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
     ref =
       case spawn_delivery_task(fn ->
              result =
-               try do
-                 AshA2A.Telemetry.SIEM.deliver(platform, batch, config)
-               rescue
-                 error -> {:error, {:siem_delivery_raised, platform, error}}
-               catch
-                 kind, reason -> {:error, {:siem_delivery_exit, platform, {kind, reason}}}
+               case OcelConsumer.protect(fn ->
+                      AshA2A.Telemetry.SIEM.deliver(platform, batch, config)
+                    end) do
+                 {:ok, delivery_result} ->
+                   delivery_result
+
+                 {:raised, error} ->
+                   {:error, {:siem_delivery_raised, platform, Redact.error_summary(error)}}
+
+                 {:caught, kind, reason} ->
+                   {:error,
+                    {:siem_delivery_exit, platform, {kind, Redact.error_summary(reason)}}}
                end
 
              send(broadcaster, {:siem_flush_result, idx, platform, batch, result})
@@ -395,7 +456,7 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
         {:ok, ref} ->
           ref
 
-        :error ->
+        {:error, reason} ->
           # No supervised task available: never spawn unsupervised. Report a
           # typed failure to ourselves so the batch re-enters the retry buffer.
           ref = make_ref()
@@ -403,7 +464,7 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
           send(
             broadcaster,
             {:siem_flush_result, idx, platform, batch,
-             {:error, {:siem_task_supervisor_unavailable, platform}}}
+             {:error, {:siem_task_supervisor_unavailable, platform, reason}}}
           )
 
           ref
@@ -418,36 +479,72 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
   defp spawn_delivery_task(fun) do
     sup = Application.get_env(:ash_a2a, :ocel_task_supervisor, AshA2A.Telemetry.TaskSupervisor)
 
-    case Process.whereis(sup) do
-      pid when is_pid(pid) ->
-        case Task.Supervisor.start_child(sup, fun) do
-          {:ok, task_pid} -> {:ok, Process.monitor(task_pid)}
-          _other -> :error
-        end
-
-      nil ->
-        :error
+    if sup_alive?(sup) do
+      case Task.Supervisor.start_child(sup, fun) do
+        {:ok, task_pid} -> {:ok, Process.monitor(task_pid)}
+        {:error, reason} -> {:error, Redact.error_summary(reason)}
+        other -> {:error, Redact.error_summary(other)}
+      end
+    else
+      {:error, :supervisor_unavailable}
     end
   catch
-    # The supervisor can die between whereis/1 and start_child/2; that must
-    # surface as the typed unavailable path, never an exit in the GenServer.
-    :exit, _reason -> :error
+    # The supervisor can die between sup_alive?/1 and start_child/2; that must
+    # surface as the typed failure path, never an exit in the GenServer.
+    kind, reason -> {:error, {kind, Redact.error_summary(reason)}}
   end
+
+  defp sup_alive?(sup) when is_pid(sup), do: Process.alive?(sup)
+  defp sup_alive?(nil), do: false
+  defp sup_alive?(sup) when is_atom(sup), do: is_pid(Process.whereis(sup))
+  defp sup_alive?(_other), do: false
 
   defp handle_delivery_result({:ok, _report}, _platform, _idx, _batch, state) do
     state
   end
 
   defp handle_delivery_result({:error, _typed} = failure, platform, idx, batch, state) do
+    redacted_failure = redact_failure(failure)
+
     Logger.warning(
       "AshA2A.Telemetry.OcelBroadcaster: SIEM flush to #{inspect(platform)} failed " <>
-        "(#{inspect(failure)}); #{length(batch)} event(s) kept in that sink's retry buffer, drop-oldest bounded"
+        "(#{inspect(redacted_failure)}); #{length(batch)} event(s) kept in that sink's retry buffer, drop-oldest bounded"
     )
 
-    emit_flush_failed(failure, state)
+    emit_flush_failed(redacted_failure, state)
     pending = batch ++ Map.get(state.retry, idx, [])
     retain(pending, idx, state)
   end
+
+  defp handle_delivery_result(other, platform, idx, batch, state) do
+    handle_delivery_result(
+      {:error, {:siem_unexpected_reply, platform, Redact.error_summary(other)}},
+      platform,
+      idx,
+      batch,
+      state
+    )
+  end
+
+  defp maybe_flush_retry({:ok, _report}, idx, %{flush_waiters: waiters} = state)
+       when waiters != [] do
+    case Map.get(state.retry, idx, []) do
+      [] ->
+        state
+
+      pending ->
+        case Enum.at(state.sinks, idx) do
+          {platform, sink_config} ->
+            config = Keyword.merge(sink_config, state.siem_opts)
+            start_sink_delivery(platform, config, idx, pending, state)
+
+          nil ->
+            state
+        end
+    end
+  end
+
+  defp maybe_flush_retry(_result, _idx, state), do: state
 
   defp maybe_reply_waiters(%{in_flight: in_flight, flush_waiters: waiters} = state)
        when map_size(in_flight) == 0 and waiters != [] do
@@ -460,9 +557,45 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
   defp emit_flush_failed(failure, %{name: name}) do
     :telemetry.execute([:ash_a2a, :ocel_broadcaster, :flush_failed], %{count: 1}, %{
       broadcaster: name,
-      reason: failure
+      reason: redact_failure(failure)
     })
   end
+
+  defp redact_failure({:error, {tag, platform, detail}})
+       when is_atom(tag) and is_atom(platform) do
+    {:error, {tag, platform, redact_detail(detail)}}
+  end
+
+  defp redact_failure({:error, {tag, platform}}) when is_atom(tag) and is_atom(platform) do
+    {:error, {tag, platform}}
+  end
+
+  defp redact_failure({:error, reason}) do
+    {:error, Redact.error_summary(reason)}
+  end
+
+  defp redact_failure(other) do
+    {:error, Redact.error_summary(other)}
+  end
+
+  defp redact_detail(%{kind: _} = summary) do
+    if safe_summary_map?(summary), do: summary, else: Redact.error_summary(summary)
+  end
+
+  defp redact_detail({kind, %{kind: _} = summary}) when is_atom(kind) do
+    {kind, redact_detail(summary)}
+  end
+
+  defp redact_detail(detail), do: Redact.error_summary(detail)
+
+  defp safe_summary_map?(%{kind: _} = summary)
+       when map_size(summary) <= 2 and not is_map_key(summary, :__exception__) do
+    Enum.all?(summary, fn {key, value} ->
+      key in [:kind, :exception, :shape] and is_atom(value)
+    end)
+  end
+
+  defp safe_summary_map?(_summary), do: false
 
   # Keep the failed batch (oldest-first) in the sink's retry buffer, bounded
   # by the same drop-oldest policy as the intake queue.
@@ -479,7 +612,8 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
     %{state | retry: Map.put(state.retry, idx, Enum.drop(batch, overflow))}
   end
 
-  defp schedule(%{flush_interval_ms: interval} = state) when is_integer(interval) do
+  defp schedule(%{flush_interval_ms: interval} = state)
+       when is_integer(interval) and interval > 0 do
     Process.send_after(self(), :flush, interval)
     state
   end
@@ -488,12 +622,40 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
 
   # -- OCEL v2 conversion (shared builder: AshA2A.Telemetry.DispatchEvent) --------------
 
-  # Never raises into the GenServer: a raising projection is an unconvertible
-  # event (counted), not a crash.
+  # Never raises or exits into the GenServer: a failing projection is an
+  # unconvertible event (counted), not a crash.
   defp safe_to_ocel_event(kind, measurements, metadata, time) do
-    to_ocel_event(kind, measurements, metadata, time)
-  rescue
-    _ -> nil
+    case OcelConsumer.protect(fn -> to_ocel_event(kind, measurements, metadata, time) end) do
+      {:ok, nil} ->
+        {:error, :conversion_failed}
+
+      {:ok, %{} = event} ->
+        {:ok, event}
+
+      {:ok, other} ->
+        Logger.warning(
+          "AshA2A.Telemetry.OcelBroadcaster: OCEL conversion returned non-map for #{inspect(kind)} " <>
+            "(#{inspect(Redact.term_shape(other))})"
+        )
+
+        {:error, :conversion_failed}
+
+      {:raised, error} ->
+        Logger.warning(
+          "AshA2A.Telemetry.OcelBroadcaster: OCEL conversion failed for #{inspect(kind)} " <>
+            "(#{inspect(Redact.error_summary(error))})"
+        )
+
+        {:error, :conversion_failed}
+
+      {:caught, catch_kind, reason} ->
+        Logger.warning(
+          "AshA2A.Telemetry.OcelBroadcaster: OCEL conversion exited for #{inspect(kind)} " <>
+            "(#{inspect({catch_kind, Redact.error_summary(reason)})})"
+        )
+
+        {:error, :conversion_failed}
+    end
   end
 
   defp to_ocel_event(kind, _measurements, %{receipt: %AshA2A.Receipt{} = receipt}, _time)
@@ -517,16 +679,38 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
 
   defp resolve_sinks(opts) do
     endpoints = opts |> Keyword.get(:endpoints, []) |> List.wrap()
-    default_platform = Keyword.get(opts, :platform, @default_platform)
+
+    default_platform =
+      case Keyword.get(opts, :platform, @default_platform) do
+        platform when is_atom(platform) and not is_nil(platform) and not is_boolean(platform) ->
+          platform
+
+        _other ->
+          @default_platform
+      end
 
     Enum.flat_map(endpoints, fn
-      {platform, config} when is_atom(platform) and is_list(config) ->
-        [{platform, config}]
+      {platform, config} = spec
+      when is_atom(platform) and not is_nil(platform) and not is_boolean(platform) and
+             is_list(config) ->
+        if Keyword.keyword?(config) do
+          [{platform, config}]
+        else
+          unrecognised_sink(spec)
+        end
 
       spec when is_list(spec) and spec != [] ->
-        case Keyword.fetch(spec, :platform) do
-          {:ok, platform} -> [{platform, Keyword.delete(spec, :platform)}]
-          :error -> unrecognised_sink(spec)
+        if Keyword.keyword?(spec) do
+          case Keyword.fetch(spec, :platform) do
+            {:ok, platform}
+            when is_atom(platform) and not is_nil(platform) and not is_boolean(platform) ->
+              [{platform, Keyword.delete(spec, :platform)}]
+
+            _other ->
+              unrecognised_sink(spec)
+          end
+        else
+          unrecognised_sink(spec)
         end
 
       endpoint when is_binary(endpoint) and endpoint != "" ->
@@ -538,8 +722,15 @@ defmodule AshA2A.Telemetry.OcelBroadcaster do
   end
 
   defp unrecognised_sink(spec) do
+    detail =
+      if Keyword.keyword?(spec) do
+        %{shape: :keyword, keys: Keyword.keys(spec)}
+      else
+        %{shape: Redact.term_shape(spec)}
+      end
+
     Logger.warning(
-      "AshA2A.Telemetry.OcelBroadcaster: ignoring unrecognised SIEM sink spec #{inspect(spec)}"
+      "AshA2A.Telemetry.OcelBroadcaster: ignoring unrecognised SIEM sink spec (#{inspect(detail)})"
     )
 
     []

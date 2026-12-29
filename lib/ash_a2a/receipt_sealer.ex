@@ -7,10 +7,9 @@ defmodule AshA2A.ReceiptSealer do
   Adds a digest (and optionally a signature) to a receipt, stored additively at
   `receipt.metadata[:seal]`.
 
-  The digest alg is always labelled honestly: `"blake3"` only when the
-  in-process vendored graphlaw engine (`AshA2A.Semantic.GraphLawBridge`) is
-  available and returned the value, otherwise `"sha256"` (OTP `:crypto`). No
-  `b3sum` shell-out. Opt out of blake3 with `digest_alg: :sha256`.
+  Defaults to OTP `:crypto` `:sha512` (`"alg" => "sha512"`, `"digest" => "sha512:" <> hex`).
+  Legacy callers that explicitly pass `digest_alg: :sha256` receive unprefixed
+  64-hex-char SHA-256 (`"alg" => "sha256"`).
 
   The hashed input is the lowercase hex of the deterministic external term
   encoding of the receipt with any prior `:seal` removed (`"input_encoding"`
@@ -18,12 +17,10 @@ defmodule AshA2A.ReceiptSealer do
 
   ## Options
 
-    * `:digest_alg` -- `:auto` (default) or `:sha256`.
-    * `:bridge` -- module with `available?/0`-style `available?/1` and
-      `blake3_hex/2` (default `AshA2A.Semantic.GraphLawBridge`).
+    * `:digest_alg` -- `:sha512` (default; `:auto` aliases `:sha512`) or `:sha256`.
     * `:signer` -- `%{alg: suite_atom, public_key: binary, sign: (binary -> {:ok, sig} | any)}`
-      where `alg` is a `AshA2A.C2.CryptoVerifier` suite (e.g. `:ml_dsa_65`). The
-      signature over the digest hex is attached only after
+      where `alg` is a `AshA2A.C2.CryptoVerifier` suite (e.g. `:ml_dsa_87`). The
+      signature over the digest value is attached only after
       `AshA2A.C2.CryptoVerifier.verify/4` returns `true`; otherwise
       `seal.signature_refused` carries the typed reason.
   """
@@ -31,26 +28,26 @@ defmodule AshA2A.ReceiptSealer do
   alias AshA2A.C2.CryptoVerifier
   alias AshA2A.Receipt
 
-  @default_bridge AshA2A.Semantic.GraphLawBridge
-
   @spec seal(Receipt.t(), keyword()) :: Receipt.t()
   def seal(%Receipt{} = receipt, opts \\ []) do
-    {alg, hex} = digest(receipt, opts)
+    {alg, digest_value} = digest(receipt, opts)
 
-    base = %{"digest" => hex, "alg" => alg, "input_encoding" => "hex"}
-    seal = Map.merge(base, signature_fields(Keyword.get(opts, :signer), hex))
+    base = %{"digest" => digest_value, "alg" => alg, "input_encoding" => "hex"}
+    seal = Map.merge(base, signature_fields(Keyword.get(opts, :signer), digest_value))
 
     %{receipt | metadata: Map.put(receipt.metadata || %{}, :seal, seal)}
   end
 
-  @doc "Returns `{alg_label, hex_digest}` for the receipt (any prior seal excluded)."
+  @doc "Returns `{alg_label, digest_value}` for the receipt (any prior seal excluded)."
   @spec digest(Receipt.t(), keyword()) :: {String.t(), String.t()}
   def digest(%Receipt{} = receipt, opts \\ []) do
     input = input(receipt)
 
-    case Keyword.get(opts, :digest_alg, :auto) do
+    case Keyword.get(opts, :digest_alg, :sha512) do
+      :sha512 -> sha512(input)
+      :auto -> sha512(input)
       :sha256 -> sha256(input)
-      _auto -> blake3_or_sha256(input, Keyword.get(opts, :bridge, @default_bridge))
+      other -> raise ArgumentError, "unsupported digest_alg: #{inspect(other)}"
     end
   end
 
@@ -62,33 +59,12 @@ defmodule AshA2A.ReceiptSealer do
     |> Base.encode16(case: :lower)
   end
 
+  defp sha512(input) do
+    hex = :crypto.hash(:sha512, input) |> Base.encode16(case: :lower)
+    {"sha512", "sha512:" <> hex}
+  end
+
   defp sha256(input), do: {"sha256", :crypto.hash(:sha256, input) |> Base.encode16(case: :lower)}
-
-  defp blake3_or_sha256(input, bridge) do
-    with true <- bridge_available?(bridge),
-         {:ok, hex} when is_binary(hex) <- safe_blake3(bridge, input) do
-      {"blake3", String.downcase(hex)}
-    else
-      _ -> sha256(input)
-    end
-  end
-
-  defp bridge_available?(bridge) do
-    Code.ensure_loaded?(bridge) and function_exported?(bridge, :available?, 1) and
-      bridge.available?([])
-  rescue
-    _ -> false
-  catch
-    _, _ -> false
-  end
-
-  defp safe_blake3(bridge, input) do
-    bridge.blake3_hex(input, [])
-  rescue
-    _ -> :error
-  catch
-    _, _ -> :error
-  end
 
   defp signature_fields(nil, _hex), do: %{}
 

@@ -57,7 +57,6 @@ defmodule AshA2A.Genesis.DigestCanonTest do
   @mix_ni @prefix <> String.duplicate("AAAB", 21) <> "AA"
 
   @hand_vectors [
-    {:zeros, @zeros_raw, @zeros_hex, @zeros_b64, @zeros_ni},
     {:ff, @ff_raw, @ff_hex, @ff_b64, @ff_ni},
     {:mix, @mix_raw, @mix_hex, @mix_b64, @mix_ni}
   ]
@@ -213,6 +212,12 @@ defmodule AshA2A.Genesis.DigestCanonTest do
       assert {:error, {:malformed_digest, _}} = DigestCanon.decode(@zeros_raw)
     end
 
+    test "all-zero sentinel digests are refused in all textual forms (Red Witness)" do
+      assert {:error, {:malformed_digest, _}} = DigestCanon.decode(@zeros_hex)
+      assert {:error, {:malformed_digest, _}} = DigestCanon.decode(@zeros_b64)
+      assert {:error, {:malformed_digest, _}} = DigestCanon.decode(@zeros_ni)
+    end
+
     test "each refusal carries the offending value" do
       assert {:error, {:malformed_digest, "zz"}} = DigestCanon.decode("zz")
       assert {:error, {:malformed_digest, 7}} = DigestCanon.decode(7)
@@ -347,7 +352,7 @@ defmodule AshA2A.Genesis.IngressTest do
 
   describe "quarantine/1 + record/2 + held/1 (0xE801 through the ingress)" do
     test "certified output admits through the ingress" do
-      proof = String.duplicate("ab", 64)
+      proof = "sha512:" <> String.duplicate("ab", 64)
 
       assert {:admit, %{earl_outcome: :passed, proof_digest: ^proof}} =
                Ingress.quarantine(%{earl_outcome: :passed, proof_digest: proof})
@@ -366,7 +371,7 @@ defmodule AshA2A.Genesis.IngressTest do
     end
 
     test "record holds exactly the refused outputs; admitted outputs are never held" do
-      proof = String.duplicate("ab", 64)
+      proof = "sha512:" <> String.duplicate("ab", 64)
       certified = %{earl_outcome: :passed, proof_digest: proof}
       uncertified = %{earl_outcome: :untested}
 
@@ -389,7 +394,7 @@ defmodule AshA2A.Genesis.IngressTest do
     end
 
     test "a promoted output leaves quarantine (nothing vanishes without a trace)" do
-      proof = String.duplicate("ab", 64)
+      proof = "sha512:" <> String.duplicate("ab", 64)
       uncertified = %{earl_outcome: :untested}
 
       registry =
@@ -840,8 +845,8 @@ defmodule AshA2A.GenesisHeuristicQuarantineTest do
 
   alias AshA2A.Genesis.HeuristicQuarantine
 
-  @proof String.duplicate("ab", 64)
-  @proof_b String.duplicate("cd", 64)
+  @proof "sha512:" <> String.duplicate("ab", 64)
+  @proof_b "sha512:" <> String.duplicate("cd", 64)
 
   describe "admit/1 -- certification gate (0xE801)" do
     test "a certified output (:passed + well-formed 128-char lowercase hex proof) admits" do
@@ -1150,6 +1155,27 @@ defmodule AshA2A.WaveR1ConformanceTest do
       assert {:error, :"0xE846"} == Ingress.check_a2a_guard(Map.put(valid, :protocol_version, "0.9.9"))
       assert {:error, :"0xE846"} == Ingress.check_a2a_guard(Map.put(valid, :protocol_version, "invalid"))
     end
+
+    test "0xE846 (A2A guard gap): valid TTL and future expiry pass; zero/negative TTL or expired attestation refuses" do
+      {:ok, att_digest} = DigestCanon.encode_canon(:crypto.hash(:sha512, "peer-attestation:v1"))
+      now = System.system_time(:millisecond)
+
+      valid = %{
+        peer_id: "peer-alpha",
+        attested: true,
+        attestation_digest: att_digest,
+        protocol_version: "1.0.0",
+        ttl_ms: 5_000,
+        expires_at_ms: now + 5_000
+      }
+
+      assert :ok == Ingress.check_a2a_guard(valid, "1.0.0")
+
+      # Red Witnesses: zero TTL, negative TTL, expired attestation
+      assert {:error, :"0xE846"} == Ingress.check_a2a_guard(Map.put(valid, :ttl_ms, 0), "1.0.0")
+      assert {:error, :"0xE846"} == Ingress.check_a2a_guard(Map.put(valid, :ttl_ms, -10), "1.0.0")
+      assert {:error, :"0xE846"} == Ingress.check_a2a_guard(Map.put(valid, :expires_at_ms, now - 1), "1.0.0")
+    end
   end
 
   describe "WAVE_R2 R2-C2: RFC-CONFIGSEC-0001 MerkleLoader (RW-8, RW-9, RW-10)" do
@@ -1275,6 +1301,8 @@ defmodule AshA2A.WaveR1ConformanceTest do
       assert {:error, :"0xE898"} ==
                V27Membrane.admit_call(%{
                  protocol: "a2a/0.3.0",
+                 method: "tasks/create",
+                 gleif_elf: "8888",
                  powl2_step: :step_a,
                  enabled_frontier: [:step_a],
                  idempotency_key: idem
@@ -1283,6 +1311,8 @@ defmodule AshA2A.WaveR1ConformanceTest do
       assert {:error, :"0xE898"} ==
                V27Membrane.admit_call(%{
                  protocol: "mcp/2025-11-25",
+                 method: "tasks/create",
+                 gleif_elf: "8888",
                  powl2_step: :step_a,
                  enabled_frontier: [:step_a],
                  idempotency_key: idem
@@ -1290,7 +1320,9 @@ defmodule AshA2A.WaveR1ConformanceTest do
 
       assert {:error, :"0xE898"} ==
                V27Membrane.admit_call(%{
+                 protocol: "mcp/2026-07-28",
                  method: "notifications/progress",
+                 gleif_elf: "8888",
                  powl2_step: :step_a,
                  enabled_frontier: [:step_a],
                  idempotency_key: idem
@@ -1298,6 +1330,9 @@ defmodule AshA2A.WaveR1ConformanceTest do
 
       assert {:error, :"0xE898"} ==
                V27Membrane.admit_call(%{
+                 protocol: "mcp/2026-07-28",
+                 method: "tasks/create",
+                 gleif_elf: "8888",
                  uses_pubsub_notifier: true,
                  powl2_step: :step_a,
                  enabled_frontier: [:step_a],
@@ -1311,6 +1346,9 @@ defmodule AshA2A.WaveR1ConformanceTest do
       # Out-of-order frontier bypass
       assert {:error, :"0xE898"} ==
                V27Membrane.admit_call(%{
+                 protocol: "mcp/2026-07-28",
+                 method: "tasks/create",
+                 gleif_elf: "8888",
                  powl2_step: :step_b,
                  enabled_frontier: [:step_a],
                  idempotency_key: idem,
@@ -1320,6 +1358,9 @@ defmodule AshA2A.WaveR1ConformanceTest do
       # Admitted frontier call + same-key divergent payload -> 0xE896
       assert {:ok, _res, store} =
                V27Membrane.admit_call(%{
+                 protocol: "mcp/2026-07-28",
+                 method: "tasks/create",
+                 gleif_elf: "8888",
                  powl2_step: :step_a,
                  enabled_frontier: [:step_a],
                  idempotency_key: idem,
@@ -1329,6 +1370,9 @@ defmodule AshA2A.WaveR1ConformanceTest do
       assert {:error, :"0xE896"} ==
                V27Membrane.admit_call(
                  %{
+                   protocol: "mcp/2026-07-28",
+                   method: "tasks/create",
+                   gleif_elf: "8888",
                    powl2_step: :step_a,
                    enabled_frontier: [:step_a],
                    idempotency_key: idem,
@@ -1341,8 +1385,11 @@ defmodule AshA2A.WaveR1ConformanceTest do
     test "RW-A2A-04 (0xE549 / 0xE885) & GW-GALL-C0 / RW-GALL-C0 Leg 6 membrane admission" do
       idem = "ni:///sha-512;" <> String.duplicate("c", 86)
 
-      assert {:error, :"0xE549"} ==
+      assert {:error, :pccf_len_vault_spill} ==
                V27Membrane.admit_call(%{
+                 protocol: "mcp/2026-07-28",
+                 method: "tasks/create",
+                 gleif_elf: "8888",
                  powl2_step: :art14_approve,
                  enabled_frontier: [:art14_approve],
                  idempotency_key: idem,
@@ -1351,6 +1398,8 @@ defmodule AshA2A.WaveR1ConformanceTest do
 
       assert {:error, :"0xE885"} ==
                V27Membrane.admit_call(%{
+                 protocol: "mcp/2026-07-28",
+                 method: "tasks/create",
                  powl2_step: :art14_approve,
                  enabled_frontier: [:art14_approve],
                  idempotency_key: idem,

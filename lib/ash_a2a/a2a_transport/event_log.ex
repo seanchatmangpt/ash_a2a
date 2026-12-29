@@ -76,12 +76,20 @@ defmodule AshA2A.A2ATransport.EventLog.Dets do
   def open(opts) do
     dir = Keyword.fetch!(opts, :dir)
     File.mkdir_p!(dir)
-    file = dir |> Path.join(Keyword.get(opts, :file, "events.dets")) |> String.to_charlist()
-    # Deterministic per-file name from a bounded set (no atom minted per open).
-    name = :"ash_a2a_event_log_#{:erlang.phash2(file, 256)}"
+    path = Path.join(dir, Keyword.get(opts, :file, "events.dets"))
+    file = String.to_charlist(path)
+    # Non-atom tuple key avoids dynamic atom creation and hash collisions across files.
+    name = {__MODULE__, Path.expand(path)}
     :dets.open_file(name, file: file, type: :set)
   rescue
-    e -> {:error, e}
+    e ->
+      require Logger
+
+      Logger.warning(
+        "ash_a2a event log open failed (#{inspect(e.__struct__)}): #{Exception.message(e)}"
+      )
+
+      {:error, :event_log_open_failed}
   end
 
   # DETS failures are returned, never raised: a MatchError here would crash the

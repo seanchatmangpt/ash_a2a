@@ -1008,11 +1008,19 @@ defmodule AshA2A.Protocol.Agent do
 
     result =
       Enum.reduce_while(List.wrap(message.reference_task_ids), {:ok, []}, fn ref_id, {:ok, acc} ->
-        with {:ok, ref} <- AshA2A.Protocol.Agent.State.get_task(state, ref_id),
-             true <- is_nil(principal) or AshA2A.Transport.Runtime.owned_by?(ref, principal) do
-          {:cont, {:ok, [ref | acc]}}
-        else
-          _ -> {:halt, {:error, :not_found}}
+        case AshA2A.Protocol.Agent.State.get_task(state, ref_id) do
+          {:ok, ref} ->
+            if is_nil(principal) or AshA2A.Transport.Runtime.owned_by?(ref, principal) do
+              {:cont, {:ok, [ref | acc]}}
+            else
+              {:halt, {:error, :not_found}}
+            end
+
+          {:error, :not_found} ->
+            {:halt, {:error, :not_found}}
+
+          {:error, _reason} ->
+            {:halt, {:error, :not_found}}
         end
       end)
 

@@ -77,7 +77,7 @@ defmodule AshA2A.Chicago.Fixtures.RootManifestMeta do
         attributes: fn _m, meta -> Map.take(meta, [:kind, :outcome, :reason, :consumer]) end
       ),
       Mapping.new!(
-        event: RootManifest.verify_event(),
+        event: RootManifest.verification_event(),
         activity: "semantic.root_manifest.verify",
         source: __MODULE__,
         objects: fn _m, meta -> [{"root_manifest", meta[:manifest_digest], "manifest"}] end,
@@ -623,5 +623,5 @@ defmodule AshA2A.Chicago.Fixtures.RootManifestMeta.SubstituteOcelValidator do
   end
 
   @doc "Delegates to the real independent validator."
-  def validate_file(path), do: AshA2A.Chicago.Ocel.Validator.validate_file(path)
+  defdelegate validate_file(path), to: AshA2A.Chicago.Ocel.Validator
 end

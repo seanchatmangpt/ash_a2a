@@ -156,17 +156,52 @@ defmodule AshA2A.Protocol.Task.Filter do
   end
 
   defp decode_cursor(token) do
-    with [payload, sig] <- String.split(token, ".", parts: 2),
-         {:ok, sig_raw} <- Base.url_decode64(sig, padding: false),
-         expected = mac(payload),
-         true <- byte_size(sig_raw) == byte_size(expected),
-         true <- :crypto.hash_equals(sig_raw, expected),
-         {:ok, raw} <- Base.url_decode64(payload, padding: false),
-         [ts, id] when id != "" <- String.split(raw, ":", parts: 2),
-         {ts_int, ""} <- Integer.parse(ts) do
-      {:ok, {ts_int, id}}
-    else
-      _ -> :error
+    case String.split(token, ".", parts: 2) do
+      [payload, sig] -> verify_and_decode_cursor(payload, sig)
+      [_missing_sig] -> :error
+    end
+  end
+
+  defp verify_and_decode_cursor(payload, sig) do
+    expected = mac(payload)
+
+    case Base.url_decode64(sig, padding: false) do
+      {:ok, sig_raw} when byte_size(sig_raw) == byte_size(expected) ->
+        if :crypto.hash_equals(sig_raw, expected) do
+          decode_cursor_payload(payload)
+        else
+          :error
+        end
+
+      {:ok, _wrong_length_sig} ->
+        :error
+
+      :error ->
+        :error
+    end
+  end
+
+  defp decode_cursor_payload(payload) do
+    case Base.url_decode64(payload, padding: false) do
+      {:ok, raw} -> parse_cursor_payload(raw)
+      :error -> :error
+    end
+  end
+
+  defp parse_cursor_payload(raw) do
+    case String.split(raw, ":", parts: 2) do
+      [ts, id] when id != "" ->
+        case Integer.parse(ts) do
+          {ts_int, ""} -> {:ok, {ts_int, id}}
+          {_ts_int, _trailing} -> :error
+          :error -> :error
+        end
+
+      [_ts, ""] ->
+        :error
+
+      [_missing_id] ->
+        :error
     end
   end
 

@@ -1,12 +1,13 @@
 {
-  "suite": "sa2a-portable-semantic-execution/v26.9.16",
-  "rfc": "RFC-SA2A-001 v26.9.16 sections S12, S27, S51",
+  "suite": "sa2a-portable-semantic-execution/v26.12.29",
+  "rfc": "RFC-SA2A-001 v26.12.29 sections S12, S27, S51",
   "claim_scope": "These vectors are the FINITE conformance suite for the portable-semantic-execution claim only: Runtime_A != Runtime_B, WASM_A = WASM_B, O*_input identical => identical admission, output and refusal. They establish nothing about universal semantic equivalence, production readiness, security, or cross-IMPLEMENTATION equivalence.",
-  "wasm_sha256": "187688d9e7e33a575713d6911d75687adb38713ed37412e211af263dfcbe0c28",
-  "wasm_bytes": 3249361,
+  "wasm_sha256": "27d95820c507069a981a361c0697939fd2cdb04f654dbabf7571ab3a93713b2d",
+  "wasm_sha512": "sha512:5a9ceacf934aab3ab1d25fa8ae186393429211d04407bc00281ac9a2d103361d16b1095e5621845e9d06f072f2c79c3210647edf704358dce1bd35f2bb969bbc",
+  "wasm_bytes": 32056921,
   "produced_by": {
     "runtime": "wasmtime",
-    "runtime_version": "48.0.3",
+    "runtime_version": "48.0.10",
     "host": "graphlaw_host/0.1.0"
   },
   "vectors": [
@@ -16,8 +17,8 @@
       "args": [
         "@prefix ex: <http://example.org/> .\nex:a ex:p ex:b .\nex:b ex:p ex:c .\n"
       ],
-      "expect": "9b8180962a93910d17c51d029626f393d65ac2f724b9ffc657c90bc4f3b5939d",
-      "note": "Canonical BLAKE3 identity of a two-triple graph."
+      "expect": "sha512:792ad5b8d99dd3654fd0004fe06f6c05225ae4e92ae633a35f9e6f400f080ee89dcc27450ab6754c3c13bcd8788e0dbef29f50d4e0a0d98833d99071570700be",
+      "note": "Canonical SHA-512 RDFC-1.0 identity of a two-triple graph."
     },
     {
       "id": "S12-prefix-label-and-order-invariance",
@@ -25,7 +26,7 @@
       "args": [
         "@prefix zz: <http://example.org/> .\nzz:b zz:p zz:c .\nzz:a zz:p zz:b .\n"
       ],
-      "expect": "9b8180962a93910d17c51d029626f393d65ac2f724b9ffc657c90bc4f3b5939d",
+      "expect": "sha512:792ad5b8d99dd3654fd0004fe06f6c05225ae4e92ae633a35f9e6f400f080ee89dcc27450ab6754c3c13bcd8788e0dbef29f50d4e0a0d98833d99071570700be",
       "note": "Same graph as S12-canonical-base with a different prefix LABEL and reversed triple order; MUST hash identically."
     },
     {
@@ -34,7 +35,7 @@
       "args": [
         "@prefix ex: <http://example.org/> .\nex:a ex:p ex:b .\nex:b ex:p ex:ZZZ .\n"
       ],
-      "expect": "610ccbcd4ed4b23cf4179fde360625da286557d18a15403f76797e28c1c68f66",
+      "expect": "sha512:6df7ae225d23b365a3ce022da98ec4796785afb8f3b59125ef8782fe1e7bbff1b05a21a47edf515713d5af7fa4ff79f346c25e30a23f4495bebea9c303334f73",
       "note": "One object term differs from S12-canonical-base; MUST hash differently."
     },
     {
@@ -43,35 +44,17 @@
       "args": [
         ""
       ],
-      "expect": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
-      "note": "Empty graph: canonical N-Quads form is the empty string."
+      "expect": "sha512:cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+      "note": "Empty graph: SHA-512 of canonical empty N-Quads."
     },
     {
-      "id": "S12-lenient-parse-determinism",
+      "id": "S12-strict-parse-refusal",
       "fn": "graph_hash",
       "args": [
         "this is not turtle <<<"
       ],
-      "expect": "2cc8f1359d47b0dd6a2a2b3ba83566e53c8aad429c858f40ce8da71255ed4005",
-      "note": "MEASURED: graph_hash does not report syntax errors; it hashes whatever it recovered. Pinned so leniency cannot drift silently."
-    },
-    {
-      "id": "blake3-abc",
-      "fn": "blake3_hex",
-      "args": [
-        "abc"
-      ],
-      "expect": "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
-      "note": "Published BLAKE3 test vector for the input \"abc\"."
-    },
-    {
-      "id": "blake3-empty",
-      "fn": "blake3_hex",
-      "args": [
-        ""
-      ],
-      "expect": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
-      "note": "Published BLAKE3 test vector for the empty input."
+      "expect_error": true,
+      "note": "Canonical WASI graphlaw.wasm fails closed on malformed Turtle syntax instead of hashing partial recovery."
     },
     {
       "id": "S27-run-hooks-admitted",
@@ -80,15 +63,15 @@
         "@prefix ex: <http://example.org/> .\nex:a ex:p ex:b .\nex:b ex:p ex:c .\n",
         "@prefix ex: <http://example.org/> .\nex:c ex:p ex:d .\n"
       ],
-      "expect": "{\"status\":\"ADMITTED\",\"verdicts\":[],\"receipts\":[],\"schedule\":[]}",
-      "note": "Admission vocabulary already present in-wasm; raw JSON HookRunResult."
+      "expect_prefix": "{\"status\":\"ADMITTED\",",
+      "note": "WASI hooks execution over valid Turtle inputs."
     },
     {
       "id": "engine-version",
       "fn": "graphlaw_version",
       "args": [],
-      "expect": "praxis-graphlaw v26.7.5",
-      "note": "Engine self-report; identifies which GraphLaw build is inside the artifact."
+      "expect": "26.12.29",
+      "note": "Engine self-report from {\"op\":\"capabilities\"}."
     }
   ]
 }

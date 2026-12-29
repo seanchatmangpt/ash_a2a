@@ -284,7 +284,7 @@ defmodule AshA2A.Chicago.Courts.TwoPortGate do
     reply =
       try do
         Context.stimulus(ctx, f, fn ->
-          {pub, priv} = :crypto.generate_key(:eddsa, :ed25519)
+          {pub, priv} = :crypto.generate_key(:mldsa87, [])
           lease = tampered_lease(command, kind, priv)
 
           case TwoPortGate.evaluate(command, lease, lease_public_key: pub) do
@@ -324,7 +324,7 @@ defmodule AshA2A.Chicago.Courts.TwoPortGate do
 
   # 006
   defp valid_lease_control(ctx, f) do
-    {pub, priv} = :crypto.generate_key(:eddsa, :ed25519)
+    {pub, priv} = :crypto.generate_key(:mldsa87, [])
     command = gate_command()
 
     reply =
@@ -353,7 +353,7 @@ defmodule AshA2A.Chicago.Courts.TwoPortGate do
         authority = H.granted_authority(broker, principal)
         command = H.command(label, authority: authority, principal: principal)
 
-        {pub, priv} = :crypto.generate_key(:eddsa, :ed25519)
+        {pub, priv} = :crypto.generate_key(:mldsa87, [])
 
         lease =
           command
@@ -410,7 +410,7 @@ defmodule AshA2A.Chicago.Courts.TwoPortGate do
 
   # 009
   defp branchless_witness(ctx, f) do
-    {pub, priv} = :crypto.generate_key(:eddsa, :ed25519)
+    {pub, priv} = :crypto.generate_key(:mldsa87, [])
     command = gate_command()
 
     hook = fn name, failed? -> send(self(), {:conjunct, name, failed?}) end
@@ -429,7 +429,7 @@ defmodule AshA2A.Chicago.Courts.TwoPortGate do
 
         admitted_calls = drain.()
 
-        {pub2, priv2} = :crypto.generate_key(:eddsa, :ed25519)
+        {pub2, priv2} = :crypto.generate_key(:mldsa87, [])
 
         broken = tampered_lease(command, :all, priv2)
 

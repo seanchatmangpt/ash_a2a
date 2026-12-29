@@ -2,7 +2,8 @@ defmodule AshA2A.Receipts.Verifier do
   @moduledoc false
 
   @verified ~w(ALIVE VERIFIED CONFORMANT PASS)
-  @hash_re ~r/`([^`\s]+)`\s+sha256[:=]([0-9a-fA-F]{64})/
+  @hash_re ~r/`([^`\s]+)`\s+sha512[:=]([0-9a-f]{128})/
+  @zero_sha512_hex String.duplicate("0", 128)
   @test_re ~r/`(test\/[^`\s]+_test\.exs)`/
   @doc_re ~r/`([^`\s]+\.md)`/
 
@@ -15,7 +16,7 @@ defmodule AshA2A.Receipts.Verifier do
 
   @type legacy_entry :: %{
           path: String.t(),
-          sha256: String.t(),
+          sha512: String.t(),
           code: atom(),
           reason: String.t()
         }
@@ -50,12 +51,19 @@ defmodule AshA2A.Receipts.Verifier do
         |> apply_legacy(path, text, opts)
 
       {:error, reason} ->
-        [finding(:error, :receipt_unreadable, path, inspect(reason))]
+        [
+          finding(
+            :error,
+            :receipt_unreadable,
+            path,
+            inspect(reason, limit: 5, printable_limit: 64)
+          )
+        ]
     end
   end
 
   @doc """
-  Reads a legacy allowlist JSON file (`{"entries": [{"path", "sha256", "code",
+  Reads a legacy allowlist JSON file (`{"entries": [{"path", "sha512", "code",
   "reason"}]}`). Never raises: a missing file is `{:ok, []}`; bad JSON is
   `{:error, {:invalid_json, error}}`; a document without a list under
   `"entries"` is `{:error, :missing_entries}`; any other read failure is
@@ -99,9 +107,9 @@ defmodule AshA2A.Receipts.Verifier do
     end
   end
 
-  defp parse_entry(%{"path" => p, "sha256" => s, "code" => c, "reason" => r})
+  defp parse_entry(%{"path" => p, "sha512" => s, "code" => c, "reason" => r})
        when is_binary(p) and is_binary(s) and is_binary(c) and is_binary(r) do
-    {:ok, %{path: p, sha256: String.downcase(s), code: String.to_existing_atom(c), reason: r}}
+    {:ok, %{path: p, sha512: String.downcase(s), code: String.to_existing_atom(c), reason: r}}
   rescue
     ArgumentError -> :error
   end
@@ -112,18 +120,22 @@ defmodule AshA2A.Receipts.Verifier do
     legacy = Keyword.get(opts, :legacy, [])
     root = Keyword.get_lazy(opts, :root, &File.cwd!/0)
     rel = Path.relative_to(Path.expand(path), Path.expand(root))
-    actual = :crypto.hash(:sha256, text) |> Base.encode16(case: :lower)
+    actual = :crypto.hash(:sha512, text) |> Base.encode16(case: :lower)
 
     Enum.map(findings, fn f ->
       entry =
-        Enum.find(legacy, &(&1.path == rel and &1.code == f.code and &1.sha256 == actual))
+        Enum.find(
+          legacy,
+          &(&1.path == rel and &1.code == f.code and
+              hash_equals?(Map.get(&1, :sha512), actual))
+        )
 
       if f.severity == :error and entry do
         finding(
           :warning,
           :legacy_exempt,
           f.receipt,
-          "#{f.code} exempt (legacy, sha256 #{actual}): #{entry.reason}"
+          "#{f.code} exempt (legacy, sha512 #{actual}): #{entry.reason}"
         )
       else
         f
@@ -149,7 +161,7 @@ defmodule AshA2A.Receipts.Verifier do
 
   defp standing(lines) do
     Enum.find_value(lines, fn line ->
-      case Regex.run(~r/^\s*\**Standing\**:\s*\**\s*([A-Za-z_]+)/, line) do
+      case Regex.run(~r/^\s*\**Standing\**:\s*\**\s*([A-Za-z0-9_-]+|\S+)/, line) do
         [_, word] -> String.upcase(word)
         _ -> nil
       end
@@ -163,14 +175,23 @@ defmodule AshA2A.Receipts.Verifier do
   end
 
   defp hash_findings(text, receipt, root) do
-    for [_, path, hex] <- Regex.scan(@hash_re, text) do
+    for [_, path, hex] <- Regex.scan(@hash_re, text),
+        finding = verify_hash_entry(path, hex, receipt, root),
+        not is_nil(finding),
+        do: finding
+  end
+
+  defp verify_hash_entry(path, hex, receipt, root) do
+    if hash_equals?(hex, @zero_sha512_hex) do
+      finding(:error, :hash_zero, receipt, "#{path}: all-zero sha512 digest rejected")
+    else
       full = Path.expand(path, root)
 
       case File.read(full) do
         {:ok, bin} ->
-          actual = :crypto.hash(:sha256, bin) |> Base.encode16(case: :lower)
+          actual = :crypto.hash(:sha512, bin) |> Base.encode16(case: :lower)
 
-          if actual == String.downcase(hex) do
+          if hash_equals?(actual, hex) do
             nil
           else
             finding(:error, :hash_mismatch, receipt, "#{path}: claimed #{hex}, actual #{actual}")
@@ -180,8 +201,12 @@ defmodule AshA2A.Receipts.Verifier do
           finding(:error, :hash_file_missing, receipt, "#{path}: cannot read hashed file")
       end
     end
-    |> Enum.reject(&is_nil/1)
   end
+
+  defp hash_equals?(a, b) when is_binary(a) and is_binary(b) and byte_size(a) == byte_size(b),
+    do: :crypto.hash_equals(a, b)
+
+  defp hash_equals?(_a, _b), do: false
 
   defp commit_findings(lines, receipt, commit_exists) do
     lines
@@ -227,16 +252,6 @@ defmodule AshA2A.Receipts.Verifier do
         is_nil(standing) ->
           [finding(:warning, :standing_missing, receipt, "no Standing: line")]
 
-        standing in @verified and present == [] ->
-          [
-            finding(
-              :error,
-              :verified_without_run_log,
-              receipt,
-              "standing #{standing} claimed without an attached run log"
-            )
-          ]
-
         standing == "UNVERIFIED" and present != [] ->
           [
             finding(
@@ -247,8 +262,31 @@ defmodule AshA2A.Receipts.Verifier do
             )
           ]
 
-        true ->
+        standing == "UNVERIFIED" ->
           []
+
+        standing in @verified and present == [] ->
+          [
+            finding(
+              :error,
+              :verified_without_run_log,
+              receipt,
+              "standing #{standing} claimed without an attached run log"
+            )
+          ]
+
+        standing in @verified ->
+          []
+
+        true ->
+          [
+            finding(
+              :error,
+              :standing_unrecognized,
+              receipt,
+              "unrecognized standing #{standing}"
+            )
+          ]
       end
 
     missing_logs ++ claim
@@ -291,8 +329,8 @@ defmodule AshA2A.Receipts.Verifier do
       {:ok, text} ->
         Regex.match?(~r/^\s*\**(Status|Standing)\**:\s*\**\s*UNVERIFIED\b/mi, text)
 
-      _ ->
-        false
+      {:error, _} ->
+        true
     end
   end
 end

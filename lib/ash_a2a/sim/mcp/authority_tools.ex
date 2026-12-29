@@ -286,7 +286,9 @@ if Code.ensure_loaded?(Bandit) do
              Enum.find(grants, &(&1.capability_id == capability_id)) do
         DateTime.to_iso8601(at)
       else
-        _ -> nil
+        :error -> nil
+        nil -> nil
+        %{expires_at: nil} -> nil
       end
     end
 

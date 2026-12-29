@@ -29,6 +29,7 @@ defmodule AshA2A.A2ATransport.Ownership do
   alias AshA2A.Transport.{Principal, Runtime}
 
   @internal_keys ["a2a.auth", "ash_a2a.owner", :stream]
+  @envelope_keys ["task", "statusUpdate", "artifactUpdate", "messageUpdate"]
 
   @doc "Principal key of the verified caller on `conn` (`:anonymous` when none)."
   @spec caller(Plug.Conn.t()) :: Principal.key()
@@ -64,7 +65,8 @@ defmodule AshA2A.A2ATransport.Ownership do
          true <- Runtime.owned_by?(task, principal) do
       {:ok, task}
     else
-      _ -> {:error, :not_found}
+      false -> {:error, :not_found}
+      {:error, _reason} -> {:error, :not_found}
     end
   catch
     :exit, _ -> {:error, :unavailable}
@@ -102,29 +104,51 @@ defmodule AshA2A.A2ATransport.Ownership do
 
   @doc """
   Removes verified auth, owner key and stream ref from a task's metadata --
-  and from every history message's metadata (EV10-F1: caller-supplied
+  from `status.message.metadata`, from `artifacts`, and from every
+  history/timeline message's metadata (EV10-F1: caller-supplied
   `message.metadata` rides into the stored history and must not be echoed).
   """
   @spec strip_task(AshA2A.Protocol.Task.t()) :: AshA2A.Protocol.Task.t()
   def strip_task(%AshA2A.Protocol.Task{} = task) do
     task
     |> drop_from()
+    |> drop_from_status()
+    |> drop_from_artifacts()
     |> drop_from_history()
     |> drop_from_timeline()
   end
 
   def strip_task(task), do: task
 
-  @doc "Removes the same keys from an already-encoded (wire) task map."
+  @doc """
+  Removes the same keys from an already-encoded (wire) task or stream-response
+  envelope (`"task"`, `"statusUpdate"`, `"artifactUpdate"`, `"messageUpdate"`),
+  including nested `status.message.metadata`, `artifact.metadata`,
+  `artifacts[*].metadata`, and `message.metadata`.
+  """
   @spec strip_wire(map()) :: map()
   def strip_wire(%{} = wire) do
     wire
+    |> strip_wire_envelope()
     |> drop_wire_metadata()
+    |> drop_wire_status()
+    |> drop_wire_message()
+    |> drop_wire_artifact()
+    |> drop_wire_artifacts()
     |> drop_wire_history()
     |> drop_wire_timeline()
   end
 
   def strip_wire(wire), do: wire
+
+  defp strip_wire_envelope(wire) do
+    Enum.reduce(@envelope_keys, wire, fn key, acc ->
+      case acc do
+        %{^key => %{} = inner} -> %{acc | key => strip_wire(inner)}
+        _ -> acc
+      end
+    end)
+  end
 
   # The v1.1 timeline mirrors history messages; its entries echo the same
   # caller-supplied message metadata and must be scrubbed identically.
@@ -151,6 +175,16 @@ defmodule AshA2A.A2ATransport.Ownership do
 
   defp drop_from(task), do: task
 
+  defp drop_from_status(%{status: %{message: %{} = message} = status} = task),
+    do: %{task | status: %{status | message: strip_message(message)}}
+
+  defp drop_from_status(task), do: task
+
+  defp drop_from_artifacts(%{artifacts: artifacts} = task) when is_list(artifacts),
+    do: %{task | artifacts: Enum.map(artifacts, &strip_metadata/1)}
+
+  defp drop_from_artifacts(task), do: task
+
   defp drop_from_history(%{history: history} = task) when is_list(history),
     do: %{task | history: Enum.map(history, &strip_message/1)}
 
@@ -168,27 +202,62 @@ defmodule AshA2A.A2ATransport.Ownership do
 
   defp drop_wire_metadata(wire), do: wire
 
+  defp drop_wire_status(%{"status" => %{"message" => %{} = message} = status} = wire),
+    do: %{wire | "status" => %{status | "message" => strip_message(message)}}
+
+  defp drop_wire_status(wire), do: wire
+
+  defp drop_wire_message(%{"message" => %{} = message} = wire),
+    do: %{wire | "message" => strip_message(message)}
+
+  defp drop_wire_message(wire), do: wire
+
+  defp drop_wire_artifact(%{"artifact" => %{} = artifact} = wire),
+    do: %{wire | "artifact" => drop_wire_metadata(artifact)}
+
+  defp drop_wire_artifact(wire), do: wire
+
+  defp drop_wire_artifacts(%{"artifacts" => artifacts} = wire) when is_list(artifacts),
+    do: %{wire | "artifacts" => Enum.map(artifacts, &drop_wire_metadata/1)}
+
+  defp drop_wire_artifacts(wire), do: wire
+
   defp drop_wire_history(%{"history" => history} = wire) when is_list(history),
     do: %{wire | "history" => Enum.map(history, &strip_message/1)}
 
   defp drop_wire_history(wire), do: wire
 
-  defp strip_message(%{metadata: metadata} = message) when is_map(metadata),
-    do: %{message | metadata: Map.drop(metadata, @internal_keys)}
+  defp strip_message(message), do: strip_metadata(message)
 
-  defp strip_message(%{"metadata" => %{} = metadata} = message),
-    do: %{message | "metadata" => Map.drop(metadata, @internal_keys)}
+  defp strip_metadata(%{metadata: metadata} = item) when is_map(metadata),
+    do: %{item | metadata: Map.drop(metadata, @internal_keys)}
 
-  defp strip_message(message), do: message
+  defp strip_metadata(%{"metadata" => %{} = metadata} = item),
+    do: %{item | "metadata" => Map.drop(metadata, @internal_keys)}
+
+  defp strip_metadata(item), do: item
 
   @doc """
-  Drops the caller-forgeable internal keys from a JSON-RPC `params.metadata`
-  so a caller can neither overwrite the verified `"a2a.auth"` nor claim an
-  owner.
+  Drops the caller-forgeable internal keys from JSON-RPC `params.metadata` and
+  `params.message.metadata` so a caller can neither overwrite the verified
+  `"a2a.auth"` nor claim an owner.
   """
   @spec sanitize_params(map()) :: map()
-  def sanitize_params(%{"metadata" => %{} = metadata} = params),
-    do: %{params | "metadata" => Map.drop(metadata, @internal_keys)}
+  def sanitize_params(%{} = params) do
+    params
+    |> drop_param_metadata()
+    |> drop_param_message_metadata()
+  end
 
   def sanitize_params(params), do: params
+
+  defp drop_param_metadata(%{"metadata" => %{} = metadata} = params),
+    do: %{params | "metadata" => Map.drop(metadata, @internal_keys)}
+
+  defp drop_param_metadata(params), do: params
+
+  defp drop_param_message_metadata(%{"message" => %{} = message} = params),
+    do: %{params | "message" => strip_message(message)}
+
+  defp drop_param_message_metadata(params), do: params
 end

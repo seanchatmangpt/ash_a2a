@@ -81,14 +81,16 @@ defmodule AshA2A.Courts.HiltGraphDigestCourtTest do
       wo = order(cmd, graph_digest: nil)
       assert %WorkOrder{graph_digest: nil} = wo
 
-      assert {:error, _} = WorkOrder.admit_command(wo, WorkOrder.bind_command(wo, cmd))
+      assert {:error, :graph_digest_missing} =
+               WorkOrder.admit_command(wo, WorkOrder.bind_command(wo, cmd))
     end
 
     test "nil subject digest is refused" do
       cmd = command(subject(nil), "nil-subject")
       wo = order(cmd, graph_digest: @ga)
 
-      assert {:error, _} = WorkOrder.admit_command(wo, WorkOrder.bind_command(wo, cmd))
+      assert {:error, :graph_digest_missing} =
+               WorkOrder.admit_command(wo, WorkOrder.bind_command(wo, cmd))
     end
 
     test "both digests nil is refused" do
@@ -96,7 +98,8 @@ defmodule AshA2A.Courts.HiltGraphDigestCourtTest do
       wo = order(cmd, [])
       assert %WorkOrder{graph_digest: nil} = wo
 
-      assert {:error, _} = WorkOrder.admit_command(wo, WorkOrder.bind_command(wo, cmd))
+      assert {:error, :graph_digest_missing} =
+               WorkOrder.admit_command(wo, WorkOrder.bind_command(wo, cmd))
     end
   end
 

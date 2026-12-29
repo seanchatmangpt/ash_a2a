@@ -78,18 +78,32 @@ defmodule AshA2A.C2.ActuatorClient.Framed do
          ) do
       {:ok, s} ->
         try do
-          with :ok <- Transport.send(s, frame),
-               {:ok, resp} <- Transport.recv(s, 0, timeout),
-               {:ok, %{} = m} <- Jason.decode(resp) do
-            {:ok, m}
-          else
-            _ -> {:error, :actuator_transport_refused}
+          case Transport.send(s, frame) do
+            :ok ->
+              recv_and_decode(s, timeout)
+
+            {:error, _reason} ->
+              {:error, :actuator_transport_refused}
           end
         after
           Transport.close(s)
         end
 
-      {:error, _} ->
+      {:error, _reason} ->
+        {:error, :actuator_transport_refused}
+    end
+  end
+
+  defp recv_and_decode(s, timeout) do
+    case Transport.recv(s, 0, timeout) do
+      {:ok, resp} ->
+        case Jason.decode(resp) do
+          {:ok, %{} = m} -> {:ok, m}
+          {:ok, _non_map} -> {:error, :actuator_transport_refused}
+          {:error, _reason} -> {:error, :actuator_transport_refused}
+        end
+
+      {:error, _reason} ->
         {:error, :actuator_transport_refused}
     end
   end

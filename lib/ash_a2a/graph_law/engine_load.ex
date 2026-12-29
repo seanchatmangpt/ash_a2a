@@ -56,18 +56,13 @@ defmodule AshA2A.GraphLaw.EngineLoad do
   `missing_imports`).
   """
 
-  @import_module "./praxis_graphlaw_wasm_bg.js"
-  @pinned [
-    "#{@import_module}::__wbg_getRandomValues_3f44b700395062e5",
-    "#{@import_module}::__wbindgen_object_drop_ref"
-  ]
-
   @manifest_path Path.expand("../../../priv/graphlaw/MANIFEST.json", __DIR__)
   @external_resource @manifest_path
-  @pinned_sha256 @manifest_path
-                 |> File.read!()
-                 |> JSON.decode!()
-                 |> get_in(["artifact", "sha256"])
+  @manifest @manifest_path |> File.read!() |> JSON.decode!()
+  @pinned get_in(@manifest, ["host_abi", "imports"]) |> Enum.sort()
+  @pinned_sha256 get_in(@manifest, ["artifact", "sha256"])
+  @pinned_sha512 get_in(@manifest, ["artifact", "sha512"])
+  @required_exports ["memory", "gl_alloc", "gl_call", "gl_free"]
 
   @start [:ash_a2a, :graphlaw, :engine, :load, :start]
   @stop [:ash_a2a, :graphlaw, :engine, :load, :stop]
@@ -81,11 +76,22 @@ defmodule AshA2A.GraphLaw.EngineLoad do
     }
 
   @doc """
-  The SHA-256 of `priv/graphlaw/praxis_graphlaw.wasm` pinned by
+  The SHA-256 of `priv/graphlaw/graphlaw.wasm` pinned by
   `priv/graphlaw/MANIFEST.json` (`artifact.sha256`), read at compile time.
   """
   @spec pinned_sha256() :: String.t()
   def pinned_sha256, do: @pinned_sha256
+
+  @doc """
+  The SHA-512 of `priv/graphlaw/graphlaw.wasm` pinned by
+  `priv/graphlaw/MANIFEST.json` (`artifact.sha512`), read at compile time.
+  """
+  @spec pinned_sha512() :: String.t()
+  def pinned_sha512, do: @pinned_sha512
+
+  @doc "Required WASI ABI v1 exports."
+  @spec required_exports() :: [String.t()]
+  def required_exports, do: @required_exports
 
   # `:unpinned` is admitted only when runtime config says so
   # (`config :ash_a2a, :graphlaw_allow_unpinned, true`), read per call so it
@@ -149,17 +155,13 @@ defmodule AshA2A.GraphLaw.EngineLoad do
     base = %{host: host, wasm_sha256: digest}
     fuel? = Keyword.get(opts, :fuel?, false)
 
-    :telemetry.execute(
-      @start,
-      %{system_time: System.system_time()},
-      Map.put(base, :bytes, byte_size(bytes))
-    )
+    emit_start(base, byte_size(bytes))
 
     result = cached_compile(digest, bytes, fuel?, expected_sha256(opts))
 
     case result do
       {:ok, entry} ->
-        emit_stop(base, {:ok, entry.module, entry.import_names})
+        emit_stop(base, {:ok, entry.module, entry.import_names, entry.export_names})
         {:ok, Map.put(entry, :wasm_sha256, digest)}
 
       {:error, error} = err ->
@@ -211,8 +213,8 @@ defmodule AshA2A.GraphLaw.EngineLoad do
 
     with {:ok, engine} <- engine_new(config),
          {:ok, store} <- Wasmex.Store.new(nil, engine),
-         {:ok, module, names} <- compile_and_check(store, bytes) do
-      {:ok, %{engine: engine, module: module, import_names: names}}
+         {:ok, module, names, export_names} <- compile_and_check(store, bytes) do
+      {:ok, %{engine: engine, module: module, import_names: names, export_names: export_names}}
     end
   end
 
@@ -227,7 +229,12 @@ defmodule AshA2A.GraphLaw.EngineLoad do
     case Wasmex.Module.compile(store, bytes) do
       {:ok, module} ->
         names = import_names(Wasmex.Module.imports(module))
-        with :ok <- check_surface(names), do: {:ok, module, names}
+        export_names = Wasmex.Module.exports(module) |> Map.keys() |> Enum.sort()
+
+        with :ok <- check_surface(names),
+             :ok <- check_exports(export_names) do
+          {:ok, module, names, export_names}
+        end
 
       {:error, reason} ->
         {:error, %{code: :graphlaw_wasm_invalid, reason: inspect(reason, limit: 5)}}
@@ -254,27 +261,21 @@ defmodule AshA2A.GraphLaw.EngineLoad do
     digest = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
     base = %{host: host, wasm_sha256: digest}
 
-    :telemetry.execute(
-      @start,
-      %{system_time: System.system_time()},
-      Map.put(base, :bytes, byte_size(bytes))
-    )
+    emit_start(base, byte_size(bytes))
 
     result = compile_and_check(store, bytes)
 
     emit_stop(base, result)
 
     case result do
-      {:ok, module, _names} -> {:ok, module}
+      {:ok, module, _names, _exports} -> {:ok, module}
       {:error, _} = error -> error
     end
   end
 
   @doc """
   `:ok` when `names` is a subset of the pinned surface (a module may import
-  fewer than both pinned host functions -- one that never calls into a
-  degenerate host still instantiates), else a typed refusal naming every
-  entry `names` has that the pinned surface doesn't.
+  fewer functions than offered, never a foreign one), else a typed refusal.
   """
   @spec check_surface([String.t()]) :: :ok | {:error, map()}
   def check_surface(names) when is_list(names) do
@@ -294,6 +295,24 @@ defmodule AshA2A.GraphLaw.EngineLoad do
     end
   end
 
+  @spec check_exports([String.t()]) :: :ok | {:error, map()}
+  def check_exports(export_names) when is_list(export_names) do
+    missing = @required_exports -- export_names
+
+    if missing == [] do
+      :ok
+    else
+      {:error,
+       %{
+         code: :graphlaw_import_surface_mismatch,
+         expected: @required_exports,
+         actual: export_names,
+         unexpected: [],
+         missing: missing
+       }}
+    end
+  end
+
   @doc "`\"module::name\"` strings from `Wasmex.Module.imports/1`, sorted."
   @spec import_names(map()) :: [String.t()]
   def import_names(imports) when is_map(imports) do
@@ -304,7 +323,15 @@ defmodule AshA2A.GraphLaw.EngineLoad do
     |> Enum.sort()
   end
 
-  defp emit_stop(base, {:ok, _module, names}) do
+  defp emit_start(base, byte_len) do
+    :telemetry.execute(
+      @start,
+      %{system_time: System.system_time()},
+      Map.put(base, :bytes, byte_len)
+    )
+  end
+
+  defp emit_stop(base, {:ok, _module, names, _exports}) do
     :telemetry.execute(
       @stop,
       %{system_time: System.system_time()},

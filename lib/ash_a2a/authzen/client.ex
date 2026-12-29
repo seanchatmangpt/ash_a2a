@@ -18,7 +18,7 @@ defmodule AshA2A.AuthZEN.Client do
   alias AshA2A.AuthZEN.{DecisionPool, Metadata, Types, Wire}
 
   @enforce_keys [:metadata, :transport]
-  defstruct [:metadata, :transport, cache_ttl: 60_000, timeout: 5_000]
+  defstruct [:metadata, :transport, cache_ttl: 0, timeout: 5_000]
 
   @type t :: %__MODULE__{}
 
@@ -36,7 +36,7 @@ defmodule AshA2A.AuthZEN.Client do
   @spec new(Metadata.t(), keyword()) :: t()
   def new(%Metadata{} = metadata, opts \\ []) do
     timeout = Keyword.get(opts, :timeout, 5_000)
-    cache_ttl = Keyword.get(opts, :cache_ttl, 60_000)
+    cache_ttl = Keyword.get(opts, :cache_ttl, 0)
 
     transport = Keyword.get(opts, :transport) || default_transport(timeout)
 
@@ -50,6 +50,7 @@ defmodule AshA2A.AuthZEN.Client do
   defp default_transport(timeout) do
     fn endpoint, body ->
       with {:ok, payload} <- encode_json(body),
+           :ok <- ensure_pool_started(),
            {:ok, _status, response} <-
              DecisionPool.post(endpoint, payload, @headers, receive_timeout: timeout),
            {:ok, raw} <- decode_json(response) do
@@ -92,7 +93,7 @@ defmodule AshA2A.AuthZEN.Client do
 
   Options:
 
-    * `:cache_ttl` — per-call TTL override in ms (`0` forces a PDP re-consult)
+    * `:cache_ttl` — per-call TTL override in ms (defaults to `0`, forcing a PDP re-consult)
     * `:bypass_cache` — `true` skips both the cache read and the write
 
   Fail-closed refusals: `{:error, :pdp_unreachable}` (PDP down/timeout), `{:error,
@@ -107,7 +108,7 @@ defmodule AshA2A.AuthZEN.Client do
     ttl = Keyword.get(opts, :cache_ttl, client.cache_ttl)
 
     with {:ok, wire} <- wire_request(subject, action, resource, context),
-         :ok <- DecisionPool.ensure_started([]),
+         :ok <- ensure_pool_started(),
          {:ok, encoded} <- encode_json(wire),
          {:ok, decision} <- resolve(client, endpoint, encoded, ttl, opts) do
       {:ok, decision}
@@ -116,6 +117,14 @@ defmodule AshA2A.AuthZEN.Client do
 
   def evaluate(_client, _subject, _action, _resource, _context, _opts) do
     {:error, :invalid_request}
+  end
+
+  defp ensure_pool_started do
+    case DecisionPool.ensure_started([]) do
+      :ok -> :ok
+      {:error, _reason} -> {:error, :pdp_unreachable}
+      _other -> {:error, :pdp_unreachable}
+    end
   end
 
   defp wire_request(subject, action, resource, context) do
@@ -139,14 +148,17 @@ defmodule AshA2A.AuthZEN.Client do
   defp as_action(_), do: {:error, :invalid_action}
 
   defp resolve(client, endpoint, encoded, ttl, opts) do
-    if Keyword.get(opts, :bypass_cache, false) do
-      fetch(client, endpoint, encoded, ttl)
+    bypass? = Keyword.get(opts, :bypass_cache, false)
+
+    if bypass? or not is_integer(ttl) or ttl <= 0 do
+      write_ttl = if bypass?, do: 0, else: ttl
+      fetch(client, endpoint, encoded, write_ttl)
     else
       # Monotonic clock for TTL expiry: a wall-clock step (NTP correction, VM
       # pause) can never resurrect expired entries, so a PDP outage degrades
       # to the typed fetch refusal — never an indefinite cached serve.
       case DecisionPool.cache_get(endpoint, encoded, System.monotonic_time(:millisecond)) do
-        {:ok, decision} -> {:ok, decision}
+        {:ok, decision} -> verify_cached_source(decision, client.metadata)
         _miss_or_expired -> fetch(client, endpoint, encoded, ttl)
       end
     end
@@ -156,10 +168,9 @@ defmodule AshA2A.AuthZEN.Client do
     with {:ok, _status, body} <-
            DecisionPool.post(endpoint, encoded, @headers, receive_timeout: client.timeout),
          {:ok, raw} <- decode_json(body),
-         {:ok, decision} <- Wire.decode_decision(raw) do
-      decision =
-        %{decision | source: client.metadata.policy_decision_point}
-        |> stamp_observed_at()
+         {:ok, decision} <- Wire.decode_decision(raw),
+         {:ok, decision} <- verify_and_stamp_source(decision, client.metadata) do
+      decision = stamp_observed_at(decision)
 
       DecisionPool.cache_put(
         endpoint,
@@ -202,11 +213,50 @@ defmodule AshA2A.AuthZEN.Client do
   defp stamp_observed_at(%Types.Decision{} = decision), do: decision
 
   defp decode_and_stamp(metadata, raw) when is_map(raw) do
-    case Wire.decode_decision(raw) do
-      {:ok, decision} -> {:ok, %{decision | source: metadata.policy_decision_point}}
-      error -> error
+    with {:ok, decision} <- Wire.decode_decision(raw) do
+      verify_and_stamp_source(decision, metadata)
     end
   end
 
   defp decode_and_stamp(_metadata, _raw), do: {:error, :invalid_decision}
+
+  defp verify_and_stamp_source(
+         %Types.Decision{source: source} = decision,
+         %Metadata{policy_decision_point: pdp}
+       ) do
+    cond do
+      not is_nil(source) and source !== pdp ->
+        {:error, :pdp_mixup}
+
+      not valid_pdp?(pdp) ->
+        {:error, :invalid_policy_decision_point}
+
+      is_nil(source) ->
+        {:ok, %{decision | source: pdp}}
+
+      true ->
+        {:ok, decision}
+    end
+  end
+
+  defp verify_cached_source(
+         %Types.Decision{source: source} = decision,
+         %Metadata{policy_decision_point: pdp}
+       ) do
+    cond do
+      not valid_pdp?(pdp) ->
+        {:error, :invalid_policy_decision_point}
+
+      source === pdp ->
+        {:ok, decision}
+
+      true ->
+        {:error, :pdp_mixup}
+    end
+  end
+
+  defp verify_cached_source(_decision, _metadata), do: {:error, :invalid_decision}
+
+  defp valid_pdp?(pdp) when is_binary(pdp), do: String.starts_with?(pdp, "https://")
+  defp valid_pdp?(_), do: false
 end

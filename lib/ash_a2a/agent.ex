@@ -110,7 +110,10 @@ defmodule AshA2A.Agent do
     :require_authenticated_caller,
     :public_skills,
     :observe_generic_actions,
-    :strict_observe_generic_actions
+    :strict_observe_generic_actions,
+    :kill_switch_class,
+    :kill_switch,
+    :estimated_tokens
   ]
 
   # Bound on the caller-supplied `metadata["context"]` map (SEC-11), measured
@@ -366,13 +369,10 @@ defmodule AshA2A.Agent do
   #     (`CommandBus.admit/2` also refuses `:unknown` independently, for any
   #     caller reaching it directly -- this is defense in depth, not the
   #     only enforcement point.)
-  #   * A skill/action lookup failure resolves to `:observe` here (falls
-  #     through to a direct `Dispatcher.dispatch/6` call) so an unknown or
-  #     misconfigured skill still surfaces through `dispatch/5`'s own
-  #     existing, tagged `{:error, {:skill_lookup, _}}`/
-  #     `{:error, {:action_resolution, _}}` shapes unchanged, rather than
-  #     this function inventing a second, differently shaped error for the
-  #     same failure.
+  #   * A skill lookup failure returns `{:error, {:skill_lookup, reason}}`
+  #     directly (with `route: :refused`, after preserving `:unauthenticated`
+  #     precedence via `authenticated/3`) rather than routing through
+  #     `:observe` / `AshA2A.Dispatcher.dispatch_observe/6`.
   # v26.9.14: the explicit semantic-compilation A2A surface. Two independent
   # gates, both real capability truth or real caller-supplied signal --
   # never a content sniff of unstructured text, never a fallback for an
@@ -413,8 +413,16 @@ defmodule AshA2A.Agent do
       if semantic_request?(resource_or_domain, message) do
         emit_route(resource_or_domain, %{route: :semantic})
 
-        with :ok <- authenticated(auth_identity, nil, opts) do
-          dispatch_semantic(resource_or_domain, message, continuation_principal(auth_identity))
+        with :ok <- authenticated(auth_identity, nil, opts),
+             :ok <- check_kill_switch(opts),
+             {:ok, finops_ctx} <- finops_gate(message, opts) do
+          reply =
+            dispatch_semantic(resource_or_domain, message, continuation_principal(auth_identity))
+
+          case settle_finops(finops_ctx, reply) do
+            :ok -> reply
+            {:error, _refusal} = refusal -> refusal
+          end
         end
       else
         message = merge_turn_history(message, history)
@@ -443,7 +451,8 @@ defmodule AshA2A.Agent do
            AshA2A.Info.skill(resource_or_domain, skill_name) do
       :message
     else
-      _ -> :task
+      {:ok, %AshA2A.Skill{}} -> :task
+      {:error, _reason} -> :task
     end
   rescue
     _ -> :task
@@ -949,25 +958,32 @@ defmodule AshA2A.Agent do
           route: route_for(consequence)
         })
 
+        forwarded_opts =
+          Keyword.take(opts, [:kill_switch_class, :kill_switch, :estimated_tokens])
+
         case consequence do
           :observe ->
             with :ok <- authenticated(auth_identity, skill_name, opts),
-                 :ok <- observe_declaration_admitted(resource_or_domain, skill_name, opts) do
+                 :ok <- observe_declaration_admitted(resource_or_domain, skill_name, opts),
+                 :ok <- check_kill_switch(opts) do
               AshA2A.Dispatcher.dispatch_observe(
                 skill_name,
                 message,
                 resource_or_domain,
                 history,
-                auth_identity
+                auth_identity,
+                forwarded_opts
               )
             end
 
           consequence when consequence in [:change, :external_do] ->
             command = build_command(resource_or_domain, skill_name, message, auth_identity)
 
-            case AshA2A.CommandBus.run(command, message, resource_or_domain,
-                   history: history,
-                   auth_identity: auth_identity
+            case AshA2A.CommandBus.run(
+                   command,
+                   message,
+                   resource_or_domain,
+                   [history: history, auth_identity: auth_identity] ++ forwarded_opts
                  ) do
               {:ok, %AshA2A.Receipt{reply: reply}} -> reply
               {:error, reason} -> {:error, reason}
@@ -975,12 +991,93 @@ defmodule AshA2A.Agent do
 
           :unknown ->
             {:error, %{code: :consequence_unclassified, capability_id: to_string(skill_name)}}
+
+          {:error, {:skill_lookup, _reason}} = lookup_error ->
+            with :ok <- authenticated(auth_identity, skill_name, opts) do
+              lookup_error
+            end
         end
 
       {:error, reason} ->
         {:error, reason}
     end
   end
+
+  defp check_kill_switch(opts) do
+    gate_opts = Keyword.take(opts, [:kill_switch_class, :kill_switch])
+
+    case AshA2A.CommandBus.admit_gates(nil, gate_opts) do
+      :ok -> :ok
+      {:error, _} = err -> err
+    end
+  end
+
+  defp finops_gate(%AshA2A.Protocol.Message{metadata: metadata}, opts) do
+    case Application.get_env(:ash_a2a, :finops) do
+      v when v in [nil, false] ->
+        {:ok, nil}
+
+      conf ->
+        store = finops_store(conf)
+        estimate = Keyword.get(opts, :estimated_tokens, 0)
+
+        case AshA2A.FinOps.BudgetEnforcer.authorize(store, metadata, estimated_tokens: estimate) do
+          {:ok, chargeback_tag} -> {:ok, {store, chargeback_tag}}
+          {:error, _refusal} = refusal -> refusal
+        end
+    end
+  end
+
+  defp settle_finops(nil, _reply), do: :ok
+
+  defp settle_finops({store, tag}, reply) do
+    actual_tokens =
+      case extract_actual_tokens(reply) do
+        n when is_integer(n) and n >= 0 -> n
+        nil -> fallback_tokens(tag)
+      end
+
+    case AshA2A.FinOps.BudgetEnforcer.settle(store, tag, actual_tokens) do
+      :ok -> :ok
+      {:ok, _reservation} -> :ok
+      {:error, _refusal} = refusal -> refusal
+    end
+  end
+
+  defp fallback_tokens(%{requested: requested}) when is_integer(requested) and requested >= 0,
+    do: requested
+
+  defp fallback_tokens(_tag), do: 0
+
+  defp extract_actual_tokens({:reply, parts}) when is_list(parts) do
+    Enum.find_value(parts, &part_actual_tokens/1)
+  end
+
+  defp extract_actual_tokens(_reply), do: nil
+
+  defp part_actual_tokens(%AshA2A.Protocol.Part.Data{data: data, metadata: meta}) do
+    map_actual_tokens(data) || map_actual_tokens(meta)
+  end
+
+  defp part_actual_tokens(%{metadata: meta}), do: map_actual_tokens(meta)
+  defp part_actual_tokens(_part), do: nil
+
+  defp map_actual_tokens(map) when is_map(map) do
+    case AshA2A.MetadataKey.fetch(map, :actual_tokens) do
+      {:ok, n} when is_integer(n) and n >= 0 -> n
+      _ -> nil
+    end
+  end
+
+  defp map_actual_tokens(_other), do: nil
+
+  defp finops_store(conf) when is_list(conf),
+    do: Keyword.get(conf, :budget_store, AshA2A.FinOps.BudgetStore)
+
+  defp finops_store(conf) when is_map(conf),
+    do: Map.get(conf, :budget_store, AshA2A.FinOps.BudgetStore)
+
+  defp finops_store(_conf), do: AshA2A.FinOps.BudgetStore
 
   # `[:ash_a2a, :agent, :dispatch]`: the A2A task handler's routing decision,
   # emitted at the handler boundary itself (RFC-SA2A-002 §12 attempt evidence
@@ -997,7 +1094,6 @@ defmodule AshA2A.Agent do
   defp route_for(consequence) when consequence in [:change, :external_do], do: :command_bus
   defp route_for(_consequence), do: :refused
 
-  @spec consequence(module(), AshA2A.Dispatcher.skill_name()) :: AshA2A.Skill.consequence()
   # RFC-SA2A-004 S21: a generic `:action` declared `consequence: :observe` is
   # an author assertion Ash cannot verify (its body may have side effects), so
   # it is not silently dispatched as side-effect-free: it must be named in
@@ -1009,7 +1105,11 @@ defmodule AshA2A.Agent do
          false <- explicit_observe_action?(skill_name, opts) do
       {:error, %{code: :consequence_unclassified}}
     else
-      _ -> :ok
+      {:ok, %AshA2A.Skill{}} -> :ok
+      {:error, _reason} -> :ok
+      nil -> :ok
+      %{type: type} when type != :action -> :ok
+      true -> :ok
     end
   end
 
@@ -1032,15 +1132,17 @@ defmodule AshA2A.Agent do
       |> Enum.any?(&(to_string(&1) == to_string(skill_name)))
   end
 
+  @spec consequence(module(), AshA2A.Dispatcher.skill_name()) ::
+          AshA2A.Skill.consequence() | {:error, {:skill_lookup, term()}}
   defp consequence(resource_or_domain, skill_name) do
     case AshA2A.Info.skill(resource_or_domain, skill_name) do
       {:ok, %AshA2A.Skill{consequence: consequence}} when not is_nil(consequence) -> consequence
       # SEC-05: a resolved skill with no consequence is unclassified and
       # refused closed, never treated as a read.
       {:ok, %AshA2A.Skill{}} -> :unknown
-      # Lookup failure: routed to the dispatcher, whose typed
-      # `{:skill_lookup, _}` refusal is the canonical error for it.
-      _ -> :observe
+      # Lookup failure: refused directly without routing through `:observe` /
+      # `Dispatcher.dispatch_observe/6`.
+      {:error, reason} -> {:error, {:skill_lookup, reason}}
     end
   end
 
@@ -1181,10 +1283,10 @@ defmodule AshA2A.Agent do
   # agent-card-declared id) -- only the caller-supplied bare selector case
   # changes, and only by becoming precise. An unresolvable selector falls
   # back to its own string unchanged: `consequence/2` (called earlier in
-  # `dispatch_skill/4`, from the identical `AshA2A.Info.skill/2` lookup)
-  # already routes a truly unknown skill to `:observe`, so this branch is a
-  # defensive mirror of that lookup, never the live path for a genuinely
-  # unknown capability reaching a `:change`/`:external_do` dispatch.
+  # `dispatch_skill/5`, from the identical `AshA2A.Info.skill/2` lookup)
+  # already refuses a truly unknown skill before reaching here, so this
+  # branch is a defensive mirror of that lookup, never the live path for a
+  # genuinely unknown capability reaching a `:change`/`:external_do` dispatch.
   @spec resolve_capability_id(module(), AshA2A.Dispatcher.skill_name()) :: String.t()
   defp resolve_capability_id(resource_or_domain, skill_name) do
     case AshA2A.Info.skill(resource_or_domain, skill_name) do
@@ -1409,7 +1511,8 @@ defmodule AshA2A.Agent do
            AshA2A.Info.skill(resource_or_domain, skill_name) do
       invoke_on_cancel_hook(on_cancel, resource_or_domain, exec_context, task_id, context_id)
     else
-      _no_hook -> :ok
+      {:ok, %{}} -> :ok
+      {:error, _reason} -> :ok
     end
   end
 

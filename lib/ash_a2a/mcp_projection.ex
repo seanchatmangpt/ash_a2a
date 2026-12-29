@@ -24,7 +24,7 @@ defmodule AshA2A.McpProjection do
       end)
 
     # Memoized per domain list; invalidated by an untruncated SHA-512 digest (0xE820).
-    digest = :crypto.hash(:sha512, :erlang.term_to_binary({naming_style(), skills}))
+    digest = :crypto.hash(:sha512, :erlang.term_to_binary({naming_style(), skills}, [:deterministic]))
     key = {__MODULE__, :tools, domains}
 
     case :persistent_term.get(key, nil) do
@@ -60,12 +60,14 @@ defmodule AshA2A.McpProjection do
   end
 
   @spec lookup(module() | [module()], String.t()) :: {:ok, map()} | :error
-  def lookup(domain_or_domains, tool_name) do
-    case Enum.find(tools(domain_or_domains), &(&1.name == tool_name)) do
-      nil -> :error
-      tool -> {:ok, tool}
+  def lookup(domain_or_domains, tool_name) when is_binary(tool_name) do
+    case Enum.filter(tools(domain_or_domains), &(&1.name == tool_name)) do
+      [tool] -> {:ok, tool}
+      _ -> :error
     end
   end
+
+  def lookup(_domain_or_domains, _tool_name), do: :error
 
   @doc "Sanitises a capability id to `[A-Za-z0-9_-]`, max 64 chars.
 
@@ -74,13 +76,22 @@ defmodule AshA2A.McpProjection do
   "
   @spec sanitize_name(String.t()) :: String.t()
   def sanitize_name(id) do
-    id |> to_string() |> String.replace(~r/[^A-Za-z0-9_-]/, "_") |> String.slice(0, @max_name)
+    raw = to_string(id)
+
+    case raw |> String.replace(~r/[^A-Za-z0-9_-]/, "_") |> String.slice(0, @max_name) do
+      "" -> "tool_" <> short_hash(raw)
+      sanitized -> sanitized
+    end
   end
 
-  defp index(domain) do
-    case AshA2A.Info.released_capability_index(domain) do
-      nil -> AshA2A.Info.capability_index(domain) || []
-      list -> list
+  defp index(domain) when is_atom(domain) do
+    case AshA2A.Info.released_capability_index_result(domain) do
+      {:ok, skills} ->
+        skills
+
+      {:error, reason} ->
+        raise ArgumentError,
+              "#{inspect(domain)} has no released AshA2A capability index: #{inspect(reason)}"
     end
   end
 
@@ -97,9 +108,9 @@ defmodule AshA2A.McpProjection do
       |> Map.new(fn {id, ds} -> {id, length(ds)} end)
 
     seeds =
-      Map.new(keys, fn {domain, id} = key ->
+      Map.new(keys, fn {domain, id} = key when is_atom(domain) ->
         if domains_per_id[id] > 1,
-          do: {key, {Map.get(bases, key, sanitize_name(id)), id <> "|" <> inspect(domain)}},
+          do: {key, {Map.get(bases, key, sanitize_name(id)), id <> "|" <> Atom.to_string(domain)}},
           else: {key, {Map.get(bases, key, sanitize_name(id)), nil}}
       end)
 
@@ -120,15 +131,20 @@ defmodule AshA2A.McpProjection do
 
       if counts[name] > 1 do
         {_base, salt} = seeds[key]
-        {key, String.slice(name, 0, @max_name - 9) <> "_" <> short_hash(salt || id)}
+        {key, String.slice(name, 0, @max_name - 9) <> "_" <> short_hash({name, salt || id})}
       else
         {key, name}
       end
     end)
   end
 
-  defp short_hash(id),
-    do: :crypto.hash(:sha256, id) |> Base.encode16(case: :lower) |> binary_part(0, 8)
+  defp short_hash(term) when is_binary(term) do
+    :crypto.hash(:sha512, term) |> Base.encode16(case: :lower) |> binary_part(0, 8)
+  end
+
+  defp short_hash(term) do
+    term |> :erlang.term_to_binary([:deterministic]) |> short_hash()
+  end
 
   # Destructive when the backing Ash action is a destroy, or the class is
   # consequential/unclassified (cannot be proven non-destructive).
@@ -136,13 +152,12 @@ defmodule AshA2A.McpProjection do
     hints = ConsequenceClass.hints(skill)
 
     type =
-      try do
+      if is_atom(skill.resource) and not is_nil(skill.resource) and
+           Ash.Resource.Info.resource?(skill.resource) do
         case Ash.Resource.Info.action(skill.resource, skill.action) do
           %{type: type} -> type
           _ -> nil
         end
-      rescue
-        _ -> nil
       end
 
     type == :destroy or hints.consequential
@@ -152,15 +167,26 @@ defmodule AshA2A.McpProjection do
     {input, note} =
       case Schema.for_skill(skill, skill.resource) do
         {:ok, schema} -> {schema, nil}
-        {:error, _} -> {%{"type" => "object", "additionalProperties" => true}, "x-unserializable"}
+        {:error, _} -> {%{"type" => "object", "additionalProperties" => false}, "x-unserializable"}
       end
 
     hints = ConsequenceClass.hints(skill)
-    base = skill.description || "#{skill.id}"
+    base = strip_control_chars(skill.description || "#{skill.id}")
+
+    raw_title =
+      if skill.name in [nil, ""],
+        do: skill.action || skill.id || name,
+        else: skill.name
+
+    title =
+      case strip_control_chars(raw_title) do
+        "" -> strip_control_chars(skill.action || skill.id || name)
+        cleaned -> cleaned
+      end
 
     %{
       name: name,
-      title: to_string(skill.name || skill.action),
+      title: title,
       description: if(note, do: "#{base} (#{note}: input schema not representable)", else: base),
       inputSchema: input,
       outputSchema: Schema.output_for_skill(skill, skill.resource),
@@ -169,12 +195,18 @@ defmodule AshA2A.McpProjection do
         "idempotentHint" => hints.idempotent,
         "consequentialHint" => hints.consequential,
         "untrustedContentHint" => hints.untrusted,
-        "destructiveHint" => not hints.read_only and destroy?(skill),
+        "destructiveHint" => destroy?(skill),
         "openWorldHint" => hints.untrusted or hints.consequential
       },
       skill_id: skill.id,
       domain: domain,
-      consequence: skill.consequence
+      consequence: ConsequenceClass.normalize(skill.consequence)
     }
+  end
+
+  defp strip_control_chars(value) do
+    value
+    |> to_string()
+    |> String.replace(~r/[\x00-\x1F\x7F]/u, "")
   end
 end

@@ -29,7 +29,9 @@ defmodule AshA2A.Semantic.InterchangeContract do
   ]
 
   @sha40 ~r/\A[0-9a-f]{40}\z/
-  @digest ~r/\A(?:sha256|blake3):[0-9a-f]{64}\z/
+  @digest ~r/\A(?:sha512:[0-9a-f]{128}|sha256:[0-9a-f]{64})\z/
+  @zero_sha256 "sha256:" <> String.duplicate("0", 64)
+  @zero_sha512 "sha512:" <> String.duplicate("0", 128)
 
   def new(attrs) when is_map(attrs) do
     with {:ok, repo} <- text(attrs, :source_repository),
@@ -116,7 +118,8 @@ defmodule AshA2A.Semantic.InterchangeContract do
   defp digest(attrs, key) do
     with {:ok, v} <- text(attrs, key),
          true <-
-           Regex.match?(@digest, v) || {:error, {:semantic_interchange_digest_required, key}},
+           (Regex.match?(@digest, v) and v not in [@zero_sha256, @zero_sha512]) ||
+             {:error, {:semantic_interchange_digest_required, key}},
          do: {:ok, v}
   end
 

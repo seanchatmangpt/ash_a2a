@@ -30,6 +30,10 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
   @meta_max :__max_tasks__
   @meta_seq :__seq__
   @seq_key :__task_seq__
+  @meta_push {__MODULE__, :push_table}
+  @meta_seq_tid {__MODULE__, :seq_table}
+  @meta_row_count 2
+  @reserved_keys [@meta_push, @meta_seq_tid]
 
   @default_max_tasks 100_000
   @max_push_configs 100
@@ -86,7 +90,7 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
   """
   @spec put_checked(atom(), AshA2A.Protocol.Task.t()) ::
           {:ok, :written | :unchanged}
-          | {:error, :stale_generation | :terminal_immutable | :unavailable}
+          | {:error, :stale_generation | :terminal_immutable | :unavailable | :reserved_key}
   def put_checked(table, %AshA2A.Protocol.Task{} = task), do: do_put(table, task)
 
   @impl AshA2A.Protocol.TaskStore
@@ -115,6 +119,9 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
   # evicted) is a create and succeeds as `:written`, because the store keeps
   # no tombstones. Callers holding a task they may have deleted must not
   # re-put it after a delete.
+  defp do_put(_table, %AshA2A.Protocol.Task{id: id}) when id in @reserved_keys,
+    do: {:error, :reserved_key}
+
   defp do_put(table, %AshA2A.Protocol.Task{} = task) do
     case :ets.lookup(table, task.id) do
       [] ->
@@ -227,6 +234,9 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
   end
 
   @impl AshA2A.Protocol.TaskStore
+  def delete(_table, task_id) when task_id in @reserved_keys,
+    do: {:error, :reserved_key}
+
   def delete(table, task_id) do
     :ets.delete(table, task_id)
     drop_task_metadata(table, task_id)
@@ -236,11 +246,16 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
   end
 
   @impl AshA2A.Protocol.TaskStore
-  def list(table, context_id) do
-    {:ok, snapshot(table, fn task -> task.context_id == context_id end)}
+  def list(table, context_id) when is_binary(context_id) and context_id != "" do
+    {:ok,
+     snapshot(table, fn task ->
+       is_binary(task.context_id) and task.context_id === context_id
+     end)}
   rescue
     ArgumentError -> {:error, :unavailable}
   end
+
+  def list(_table, _context_id), do: {:ok, []}
 
   @impl AshA2A.Protocol.TaskStore
   def list_all(table, opts \\ []) do
@@ -346,11 +361,12 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
   def init({name, max_tasks}) do
     # Public tables are written by many agent/transport processes directly,
     # so enable write_concurrency alongside read_concurrency.
-    opts = [:named_table, :public, :set, read_concurrency: true, write_concurrency: true]
-    table = :ets.new(name, opts)
-    push = :ets.new(push_table(name), opts)
+    public_set_opts = [:public, :set, read_concurrency: true, write_concurrency: true]
+    table = :ets.new(name, [:named_table | public_set_opts])
+    push = :ets.new(:ash_a2a_task_store_push, public_set_opts)
     # Insertion order index: seq => task_id, ordered so the oldest is O(log n).
-    :ets.new(seq_table(name), [:named_table, :public, :ordered_set])
+    seq = :ets.new(:ash_a2a_task_store_seq, [:public, :ordered_set])
+    :ets.insert(table, [{@meta_push, push}, {@meta_seq_tid, seq}])
     :ets.insert(push, {@meta_max, max_tasks})
     :ets.insert(push, {@meta_seq, 0})
     {:ok, table}
@@ -414,7 +430,7 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
   end
 
   defp evict_over(table, seqs, max, keep_id) do
-    if :ets.info(table, :size) > max do
+    if (:ets.info(table, :size) - @meta_row_count) > max do
       case oldest_terminal(table, keep_id) do
         {id, seq} ->
           # Terminal tasks (completed/failed/canceled/rejected) go first.
@@ -460,7 +476,7 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
   end
 
   defp evict_oldest(table, seqs, max, keep_id) do
-    if :ets.info(table, :size) > max do
+    if (:ets.info(table, :size) - @meta_row_count) > max do
       case :ets.first(seqs) do
         :"$end_of_table" ->
           :ok
@@ -473,9 +489,13 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
               :ok
 
             [{^seq, id}] ->
-              # A ghost entry (task already gone) just drops; a live one is evicted.
-              :ets.delete(table, id)
-              drop_task_metadata(table, id, seq)
+              # Only evict if this seq still owns `id`; a stale seq entry
+              # (already deleted or superseded by a concurrent re-create) just drops.
+              if :ets.lookup(push_table(table), {@seq_key, id}) == [{{@seq_key, id}, seq}] do
+                :ets.delete(table, id)
+                drop_task_metadata(table, id, seq)
+              end
+
               evict_over(table, seqs, max, keep_id)
 
             [] ->
@@ -499,6 +519,6 @@ defmodule AshA2A.Protocol.TaskStore.ETS do
     :ok
   end
 
-  defp push_table(name), do: :"#{name}_push"
-  defp seq_table(name), do: :"#{name}_seq"
+  defp push_table(table), do: :ets.lookup_element(table, @meta_push, 2)
+  defp seq_table(table), do: :ets.lookup_element(table, @meta_seq_tid, 2)
 end

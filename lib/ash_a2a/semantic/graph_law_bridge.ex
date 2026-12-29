@@ -82,8 +82,8 @@ defmodule AshA2A.Semantic.GraphLawBridge do
   @spec available?(keyword()) :: boolean()
   def available?(opts \\ []) do
     in_beam_host?(opts) or
-      (find_node(opts) != nil and File.exists?(wasm_path(opts)) and
-         File.exists?(shim_path()))
+      (find_node(opts) != nil and regular_file?(wasm_path(opts)) and
+         regular_file?(shim_path()))
   end
 
   @doc """
@@ -100,10 +100,10 @@ defmodule AshA2A.Semantic.GraphLawBridge do
       find_node(opts) == nil ->
         {:unavailable, %{code: :graphlaw_node_not_found, node_path: node_path(opts)}}
 
-      not File.exists?(wasm_path(opts)) ->
+      not regular_file?(wasm_path(opts)) ->
         {:unavailable, %{code: :graphlaw_wasm_not_found, wasm_path: wasm_path(opts)}}
 
-      not File.exists?(shim_path()) ->
+      not regular_file?(shim_path()) ->
         {:unavailable, %{code: :graphlaw_shim_not_found, shim_path: shim_path()}}
 
       true ->
@@ -158,11 +158,6 @@ defmodule AshA2A.Semantic.GraphLawBridge do
   def graph_hash(document, opts \\ []) when is_binary(document),
     do: call_one("graph_hash", [document], opts)
 
-  @doc "Real `blake3_hex/1` of an arbitrary string, straight from the engine."
-  @spec blake3_hex(binary(), keyword()) :: {:ok, String.t()} | {:error, map()}
-  def blake3_hex(value, opts \\ []) when is_binary(value),
-    do: call_one("blake3_hex", [value], opts)
-
   @doc """
   Real `run_hooks(base_ttl, event_ttl)`, JSON-decoded via
   `AshA2A.Semantic.Serialize.from_json/1`.
@@ -213,7 +208,7 @@ defmodule AshA2A.Semantic.GraphLawBridge do
   end
 
   @doc """
-  Batched call: `[{"graph_hash", [doc]}, {"blake3_hex", ["abc"]}]`. Returns
+  Batched call: `[{"graph_hash", [doc]}, {"graphlaw_version", []}]`. Returns
   `{:ok, [String.t()]}` (raw engine strings) in the same order.
 
   On the `:node_shim` host this is one real wasm instantiation. On the
@@ -222,27 +217,94 @@ defmodule AshA2A.Semantic.GraphLawBridge do
   """
   @spec call_many([{String.t(), [binary()]}], keyword()) :: {:ok, [String.t()]} | {:error, map()}
   def call_many(calls, opts \\ []) when is_list(calls) do
-    case host(opts) do
-      {:unavailable, reason} -> {:error, reason}
-      :in_beam -> in_beam_call_many(calls)
-      :node_shim -> run_shim(calls, opts)
+    with :ok <- ensure_proper_calls(calls),
+         :ok <- reject_prohibited_fns(calls),
+         :ok <- validate_known_calls(calls) do
+      case host(opts) do
+        {:unavailable, reason} -> {:error, reason}
+        :in_beam -> in_beam_call_many(calls)
+        :node_shim -> node_shim_call_many(calls, opts)
+      end
     end
   end
 
-  @known ~w(graphlaw_version graph_hash blake3_hex run_hooks validate_all)
+  @known ~w(graphlaw_version graph_hash run_hooks validate_all)
+  @prohibited_fns ~w(blake3_hex)
 
-  defp in_beam_call_many(calls) do
-    case Enum.find(calls, fn {fun, _args} -> fun not in @known end) do
-      {fun, args} ->
-        {:error, %{code: :graphlaw_unknown_function, fn: fun, arity: length(args)}}
+  defp ensure_proper_calls(calls) do
+    if proper_list?(calls) do
+      :ok
+    else
+      {:error, %{code: :graphlaw_malformed_call, entry: calls}}
+    end
+  end
+
+  defp reject_prohibited_fns(calls) do
+    case Enum.find(calls, fn
+           {fun, _args} when is_binary(fun) or is_atom(fun) ->
+             to_string(fun) in @prohibited_fns
+
+           _other ->
+             false
+         end) do
+      {fun, args} when is_list(args) ->
+        if proper_list?(args) do
+          {:error,
+           %{
+             code: :"0xE820",
+             fn: fun,
+             arity: length(args),
+             detail: "prohibited hash algorithm (0xE820)"
+           }}
+        else
+          {:error, %{code: :"0xE820", fn: fun, detail: "prohibited hash algorithm (0xE820)"}}
+        end
+
+      {fun, _args} ->
+        {:error, %{code: :"0xE820", fn: fun, detail: "prohibited hash algorithm (0xE820)"}}
 
       nil ->
-        case AshA2A.GraphLaw.WasmexHost.raw_many(calls) do
-          {:ok, results} -> {:ok, results}
-          {:error, {:invalid_encoding, offset}} -> {:error, invalid_encoding(offset)}
-          {:error, _} = error -> error
-        end
+        :ok
     end
+  end
+
+  defp validate_known_calls(calls) do
+    Enum.reduce_while(calls, :ok, fn
+      {fun, args} = entry, :ok when is_binary(fun) ->
+        cond do
+          not proper_binary_list?(args) ->
+            {:halt, {:error, %{code: :graphlaw_malformed_call, entry: entry}}}
+
+          fun in @known ->
+            {:cont, :ok}
+
+          true ->
+            {:halt, {:error, %{code: :graphlaw_unknown_function, fn: fun, arity: length(args)}}}
+        end
+
+      malformed, :ok ->
+        {:halt, {:error, %{code: :graphlaw_malformed_call, entry: malformed}}}
+    end)
+  end
+
+  defp proper_list?([]), do: true
+  defp proper_list?([_ | rest]), do: proper_list?(rest)
+  defp proper_list?(_), do: false
+
+  defp proper_binary_list?([]), do: true
+  defp proper_binary_list?([arg | rest]) when is_binary(arg), do: proper_binary_list?(rest)
+  defp proper_binary_list?(_), do: false
+
+  defp in_beam_call_many(calls) do
+    case AshA2A.GraphLaw.WasmexHost.raw_many(calls) do
+      {:ok, results} -> {:ok, results}
+      {:error, {:invalid_encoding, offset}} -> {:error, invalid_encoding(offset)}
+      {:error, _} = error -> error
+    end
+  end
+
+  defp node_shim_call_many(calls, opts) do
+    run_shim(calls, opts)
   end
 
   defp invalid_encoding(offset),
@@ -280,7 +342,11 @@ defmodule AshA2A.Semantic.GraphLawBridge do
         end
 
       {:error, reason, _path} ->
-        {:error, %{code: :graphlaw_request_unwritable, detail: inspect(reason)}}
+        {:error,
+         %{
+           code: :graphlaw_request_unwritable,
+           detail: inspect(reason, limit: 10, printable_limit: 256)
+         }}
     end
   end
 
@@ -302,10 +368,14 @@ defmodule AshA2A.Semantic.GraphLawBridge do
     end
   end
 
-  defp decode_shim(stdout, exit_code) do
+  defp decode_shim(stdout, 0) do
     case JSON.decode(stdout) do
-      {:ok, %{"ok" => true, "results" => results}} when is_list(results) ->
-        {:ok, results}
+      {:ok, %{"ok" => true, "results" => results} = payload} when is_list(results) ->
+        if Enum.all?(results, &is_binary/1) do
+          {:ok, results}
+        else
+          {:error, %{code: :graphlaw_unexpected_host_payload, detail: payload}}
+        end
 
       {:ok, %{"ok" => false, "error" => detail}} ->
         {:error, %{code: :graphlaw_host_error, detail: detail}}
@@ -315,8 +385,36 @@ defmodule AshA2A.Semantic.GraphLawBridge do
 
       {:error, reason} ->
         {:error,
-         %{code: :graphlaw_non_json_stdout, reason: reason, stdout: stdout, exit_code: exit_code}}
+         %{code: :graphlaw_non_json_stdout, reason: reason, stdout: stdout, exit_code: 0}}
     end
+  end
+
+  defp decode_shim(stdout, exit_code) when exit_code != 0 do
+    truncated_stdout =
+      if is_binary(stdout) do
+        String.slice(stdout, 0, 500)
+      else
+        inspect(stdout, limit: 10, printable_limit: 256)
+      end
+
+    detail =
+      if is_binary(stdout) do
+        case JSON.decode(stdout) do
+          {:ok, %{"error" => error}} -> error
+          {:ok, other} -> other
+          {:error, _reason} -> truncated_stdout
+        end
+      else
+        truncated_stdout
+      end
+
+    {:error,
+     %{
+       code: :graphlaw_host_error,
+       exit_code: exit_code,
+       detail: detail,
+       stdout: truncated_stdout
+     }}
   end
 
   # An explicit `:wasm_path` opt means the caller cares WHICH wasm bytes
@@ -363,10 +461,17 @@ defmodule AshA2A.Semantic.GraphLawBridge do
     end
   end
 
+  # Reject symlinks and non-regular entries so wasm/shim checks fail closed.
+  defp regular_file?(path) do
+    match?({:ok, %File.Stat{type: :regular}}, File.lstat(path))
+  end
+
   @doc false
   def __sa2a_refusal_codes__,
     do: %{
       invalid_encoding: :refused_structure,
-      graphlaw_unknown_function: :blocked_resource
+      graphlaw_malformed_call: :refused_structure,
+      graphlaw_unknown_function: :blocked_resource,
+      "0xE820": :refused_profile
     }
 end

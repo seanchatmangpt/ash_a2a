@@ -2260,11 +2260,13 @@ if Code.ensure_loaded?(Req) do
         |> Req.Response.get_header("content-type")
         |> Enum.any?(&(&1 =~ ~r{^application/(.+\+)?json}i))
 
-      with true <- json?,
-           {:ok, decoded} <- Jason.decode(body) do
-        decoded
+      if json? do
+        case Jason.decode(body) do
+          {:ok, decoded} -> decoded
+          {:error, %Jason.DecodeError{}} -> body
+        end
       else
-        _ -> body
+        body
       end
     end
 
@@ -2489,14 +2491,26 @@ if Code.ensure_loaded?(Req) do
       ]
     end
 
-    defp cancel_stream(response) do
+    defp cancel_stream(%Req.Response{body: %Req.Response.Async{cancel_fun: fun}} = response)
+         when is_function(fun, 1) do
       Req.cancel_async_response(response)
       :ok
     rescue
-      _ -> :ok
+      FunctionClauseError -> :ok
+      ArgumentError -> :ok
+      MatchError -> :ok
     catch
-      _, _ -> :ok
+      :exit, :noproc -> :ok
+      :exit, :normal -> :ok
+      :exit, :shutdown -> :ok
+      :exit, {:shutdown, _} -> :ok
+      :exit, {:noproc, _} -> :ok
+      :exit, {:normal, _} -> :ok
+      :exit, {{:shutdown, _}, _} -> :ok
+      :exit, {:timeout, _} -> :ok
     end
+
+    defp cancel_stream(_response), do: :ok
 
     # A dropped event is invisible to the caller, so it has to be loud here:
     # an encoder/decoder disagreement silently truncated every stream until

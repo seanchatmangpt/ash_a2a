@@ -498,15 +498,11 @@ defmodule AshA2A.Semantic.Allocator do
   end
 
   defp validate_issuer({:host, _}), do: :ok
+  defp validate_issuer(%Authority{source: source}) when source != :model, do: :ok
 
-  defp validate_issuer(%Authority{source: :model}) do
-    {:error,
-     %{code: :model_issued_budget_refused, detail: "a model may not issue its own budget"}}
-  end
-
-  defp validate_issuer(%Authority{}), do: :ok
-
-  defp validate_issuer({:model, _}) do
+  defp validate_issuer(issuer)
+       when is_struct(issuer, Authority)
+       when is_tuple(issuer) and tuple_size(issuer) == 2 and elem(issuer, 0) == :model do
     {:error,
      %{code: :model_issued_budget_refused, detail: "a model may not issue its own budget"}}
   end
@@ -545,7 +541,7 @@ defmodule AshA2A.Semantic.Allocator do
 
   defp fingerprint(%Budget{} = budget) do
     {budget.limits, budget.minimums, budget.consumed, budget.issued_by}
-    |> :erlang.term_to_binary()
+    |> :erlang.term_to_binary([:deterministic])
     |> then(&:crypto.hash(:sha256, &1))
     |> Base.encode16(case: :lower)
   end

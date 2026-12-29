@@ -627,7 +627,7 @@ defmodule AshA2A.Chicago.Courts.RealCollaborators do
   end
 
   defp stub_wasm_path(ctx, f, work_dir) do
-    stub = Path.join([work_dir, "stub_engine", "praxis_graphlaw.wasm"])
+    stub = Path.join([work_dir, "stub_engine", "graphlaw.wasm"])
     File.mkdir_p!(Path.dirname(stub))
     # A valid, empty WebAssembly module: real wasm bytes, not GraphLaw.
     File.write!(stub, <<0, ?a, ?s, ?m, 1, 0, 0, 0>>)
@@ -652,7 +652,7 @@ defmodule AshA2A.Chicago.Courts.RealCollaborators do
   end
 
   defp tampered_graphlaw(ctx, f, work_dir) do
-    tampered = Path.join([work_dir, "tampered_engine", "praxis_graphlaw.wasm"])
+    tampered = Path.join([work_dir, "tampered_engine", "graphlaw.wasm"])
     File.mkdir_p!(Path.dirname(tampered))
     # The real GraphLaw bytes plus one custom section (id 0, name "chicago",
     # payload "tamper"): still a valid module that executes identically.

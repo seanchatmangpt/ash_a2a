@@ -26,8 +26,8 @@ defmodule AshA2A.SA2A.Conformance.Checks.C2 do
   alias AshA2A.SA2A.Conformance.{Check, Context}
 
   @spec checks(map()) :: [Check.t()]
-  def checks(ctx) do
-    ctx = Context.build(ctx)
+  def checks(ctx) when is_map(ctx) do
+    ctx = if map_size(ctx) == 0, do: Context.build(%{}), else: Context.build(ctx)
 
     [
       Check.run(
@@ -99,22 +99,25 @@ defmodule AshA2A.SA2A.Conformance.Checks.C2 do
 
   defp run_probe(verifier) do
     signer = Fx.signer("probe-custodian")
+    hybrid_signer = Fx.signer("hybrid-custodian", alg: "EdDSA+ML-DSA-87")
     stranger = Fx.signer("stranger-custodian")
     effect = Fx.effect()
     other_effect = Fx.effect(%{n: 2})
-    vctx = Fx.verify_ctx([signer])
+    vctx = Fx.verify_ctx([signer, hybrid_signer])
     cert = &Fx.certificate(effect, &1)
     good = Fx.sign(effect, signer)
 
     garbage = [
-      {"64 random bytes over a registered kid",
-       %{good | signature: :crypto.strong_rand_bytes(64)}},
+      {"#{byte_size(good.signature)} random bytes over a registered kid",
+       %{good | signature: :crypto.strong_rand_bytes(byte_size(good.signature))}},
       {"wrong-size signature", %{good | signature: <<1, 2, 3>>}},
       {"empty signature", %{good | signature: <<>>}},
       {"legacy algorithm-atom entry with garbage bytes",
-       %{signer: "s", algorithm: :eddsa, signature: :crypto.strong_rand_bytes(64)}},
+       %{signer: "s", alg: :eddsa, signature: :crypto.strong_rand_bytes(64)}},
       {"valid signature by an unregistered key", Fx.sign(effect, stranger)},
-      {"valid signature over a different effect", Fx.sign(other_effect, signer)}
+      {"valid signature over a different effect", Fx.sign(other_effect, signer)},
+      {"valid 0x0015 (EdDSA+ML-DSA-87) signature by a registered key under 0x0014",
+       Fx.sign(effect, hybrid_signer)}
     ]
 
     with :ok <- mediation_admits?(effect, cert.([good]), vctx) do
@@ -133,7 +136,7 @@ defmodule AshA2A.SA2A.Conformance.Checks.C2 do
 
         positive == :ok ->
           {:pass,
-           "#{length(garbage)} bad signatures (garbage, wrong-size, unregistered key, wrong effect) and an unsigned certificate refused; a real Ed25519 signature accepted"}
+           "#{length(garbage)} bad signatures (garbage, wrong-size, unregistered key, wrong effect) and an unsigned certificate refused; a real #{signer.alg} (0x0014) signature accepted"}
 
         true ->
           {:unverified,
@@ -158,36 +161,162 @@ defmodule AshA2A.SA2A.Conformance.Checks.C2 do
   def crypto_verifier_primitives(ctx) do
     ctx = Context.build(ctx)
     v = ctx.crypto_verifier
-    {pub, priv} = :crypto.generate_key(:eddsa, :ed25519)
+
+    if :mldsa87 in :crypto.supports(:public_keys) do
+      run_crypto_verifier_primitives(v)
+    else
+      {:fail,
+       ":mldsa87 is absent from :crypto.supports(:public_keys); cannot verify 0x0014 ML-DSA-87 or 0x0015 EdDSA+ML-DSA-87"}
+    end
+  end
+
+  defp run_crypto_verifier_primitives(v) do
     msg = "sa2a conformance message"
-    sig = :crypto.sign(:eddsa, :none, msg, [priv, :ed25519])
+    {ed_pub, ed_priv} = :crypto.generate_key(:eddsa, :ed25519)
+    ed_sig = :crypto.sign(:eddsa, :none, msg, [ed_priv, :ed25519])
+
+    {pq_pub, pq_priv} = :crypto.generate_key(:mldsa87, [])
+    pq_sig = :crypto.sign(:mldsa87, :none, msg, pq_priv)
+
+    hybrid_pub = {ed_pub, pq_pub}
+    hybrid_sig = <<byte_size(ed_sig)::32, ed_sig::binary, pq_sig::binary>>
 
     results = %{
-      good: safe(fn -> v.verify(:eddsa, msg, sig, pub) end),
-      tampered: safe(fn -> v.verify(:eddsa, msg <> "x", sig, pub) end),
-      garbage: safe(fn -> v.verify(:eddsa, msg, :crypto.strong_rand_bytes(64), pub) end),
-      short_key: safe(fn -> v.verify(:eddsa, msg, sig, <<1, 2, 3>>) end),
-      short_sig: safe(fn -> v.verify(:eddsa, msg, <<1>>, pub) end),
-      ml_dsa: safe(fn -> v.verify(:ml_dsa, msg, sig, pub) end)
+      eddsa_0x0014: safe(fn -> v.verify(:eddsa, msg, ed_sig, ed_pub) end),
+      es256_0x0014: safe(fn -> v.verify(:es256, msg, ed_sig, ed_pub) end),
+      ml_dsa_0x0014: safe(fn -> v.verify(:ml_dsa, msg, pq_sig, pq_pub) end),
+      slh_dsa_0x0014: safe(fn -> v.verify(:slh_dsa_sha2_128f, msg, pq_sig, pq_pub) end),
+      hybrid_0x0014: safe(fn -> v.verify("EdDSA+ML-DSA-87", msg, hybrid_sig, hybrid_pub) end),
+      hybrid_0x0014_explicit:
+        safe(fn -> v.verify("EdDSA+ML-DSA-87", msg, hybrid_sig, hybrid_pub, 0x0014) end),
+      mldsa87_0x0014_good: safe(fn -> v.verify(:ml_dsa_87, msg, pq_sig, pq_pub) end),
+      mldsa87_0x0014_tampered: safe(fn -> v.verify(:ml_dsa_87, msg <> "x", pq_sig, pq_pub) end),
+      mldsa87_0x0014_garbage:
+        safe(fn ->
+          v.verify(:ml_dsa_87, msg, :crypto.strong_rand_bytes(byte_size(pq_sig)), pq_pub)
+        end),
+      mldsa87_0x0014_short_key: safe(fn -> v.verify(:ml_dsa_87, msg, pq_sig, <<1, 2, 3>>) end),
+      mldsa87_0x0014_short_sig: safe(fn -> v.verify(:ml_dsa_87, msg, <<1>>, pq_pub) end),
+      eddsa_0x0015: safe(fn -> v.verify(:eddsa, msg, ed_sig, ed_pub, 0x0015) end),
+      es256_0x0015: safe(fn -> v.verify(:es256, msg, ed_sig, ed_pub, 0x0015) end),
+      hybrid_65_0x0015:
+        safe(fn -> v.verify("EdDSA+ML-DSA-65", msg, hybrid_sig, hybrid_pub, 0x0015) end),
+      hybrid_0x0015_good:
+        safe(fn -> v.verify("EdDSA+ML-DSA-87", msg, hybrid_sig, hybrid_pub, 0x0015) end),
+      hybrid_0x0015_tampered:
+        safe(fn -> v.verify("EdDSA+ML-DSA-87", msg <> "x", hybrid_sig, hybrid_pub, 0x0015) end),
+      hybrid_0x0015_garbage_classical:
+        safe(fn ->
+          bad_sig =
+            <<byte_size(ed_sig)::32, :crypto.strong_rand_bytes(64)::binary, pq_sig::binary>>
+
+          v.verify("EdDSA+ML-DSA-87", msg, bad_sig, hybrid_pub, 0x0015)
+        end),
+      hybrid_0x0015_garbage_pq:
+        safe(fn ->
+          bad_sig =
+            <<byte_size(ed_sig)::32, ed_sig::binary,
+              :crypto.strong_rand_bytes(byte_size(pq_sig))::binary>>
+
+          v.verify("EdDSA+ML-DSA-87", msg, bad_sig, hybrid_pub, 0x0015)
+        end),
+      hybrid_0x0015_short_key:
+        safe(fn -> v.verify("EdDSA+ML-DSA-87", msg, hybrid_sig, <<1, 2, 3>>, 0x0015) end),
+      hybrid_0x0015_short_sig:
+        safe(fn -> v.verify("EdDSA+ML-DSA-87", msg, <<1>>, hybrid_pub, 0x0015) end),
+      classical_good: safe(fn -> v.verify(:eddsa, msg, ed_sig, ed_pub, :classical) end),
+      classical_tampered:
+        safe(fn -> v.verify(:eddsa, msg <> "x", ed_sig, ed_pub, :classical) end),
+      classical_garbage:
+        safe(fn ->
+          v.verify(:eddsa, msg, :crypto.strong_rand_bytes(64), ed_pub, :classical)
+        end),
+      classical_short_key:
+        safe(fn -> v.verify(:eddsa, msg, ed_sig, <<1, 2, 3>>, :classical) end),
+      classical_short_sig: safe(fn -> v.verify(:eddsa, msg, <<1>>, ed_pub, :classical) end),
+      bad_profile: safe(fn -> v.verify(:eddsa, msg, ed_sig, ed_pub, 0xFFFF) end)
     }
 
     refused? = fn r -> r in [false] or match?({:error, _}, r) end
+    refused_0xE820? = fn r -> match?({:error, {:"0xE820", _}}, r) end
+
+    refused_0x0014_keys = [
+      :eddsa_0x0014,
+      :es256_0x0014,
+      :ml_dsa_0x0014,
+      :slh_dsa_0x0014,
+      :hybrid_0x0014,
+      :hybrid_0x0014_explicit
+    ]
+
+    mldsa87_neg_keys = [
+      :mldsa87_0x0014_tampered,
+      :mldsa87_0x0014_garbage,
+      :mldsa87_0x0014_short_key,
+      :mldsa87_0x0014_short_sig
+    ]
+
+    refused_0x0015_keys = [:eddsa_0x0015, :es256_0x0015, :hybrid_65_0x0015]
+
+    hybrid_neg_keys = [
+      :hybrid_0x0015_tampered,
+      :hybrid_0x0015_garbage_classical,
+      :hybrid_0x0015_garbage_pq,
+      :hybrid_0x0015_short_key,
+      :hybrid_0x0015_short_sig
+    ]
+
+    classical_neg_keys = [
+      :classical_tampered,
+      :classical_garbage,
+      :classical_short_key,
+      :classical_short_sig
+    ]
 
     cond do
-      results.good != true ->
-        {:fail, "real Ed25519 signature not verified: #{inspect(results.good)}"}
-
-      not Enum.all?([:tampered, :garbage, :short_key, :short_sig], &refused?.(results[&1])) ->
+      not all_match?(results, refused_0x0014_keys, refused_0xE820?) ->
         {:fail,
-         "invalid inputs not refused: #{inspect(Map.take(results, [:tampered, :garbage, :short_key, :short_sig]))}"}
+         "default 0x0014 (cnsa2-nss) did not fail closed with 0xE820: #{inspect(Map.take(results, refused_0x0014_keys))}"}
 
-      not match?({:error, _}, results.ml_dsa) ->
-        {:fail, "ML-DSA did not fail closed with a typed refusal: #{inspect(results.ml_dsa)}"}
+      results.mldsa87_0x0014_good != true ->
+        {:fail,
+         "0x0014 ML-DSA-87 signature not verified: #{inspect(results.mldsa87_0x0014_good)}"}
+
+      not all_match?(results, mldsa87_neg_keys, refused?) ->
+        {:fail,
+         "0x0014 ML-DSA-87 invalid inputs not refused: #{inspect(Map.take(results, mldsa87_neg_keys))}"}
+
+      not all_match?(results, refused_0x0015_keys, refused_0xE820?) ->
+        {:fail,
+         "0x0015 (eu-nato-pqc2-hybrid) did not fail closed with 0xE820: #{inspect(Map.take(results, refused_0x0015_keys))}"}
+
+      results.hybrid_0x0015_good != true ->
+        {:fail,
+         "0x0015 EdDSA+ML-DSA-87 signature not verified: #{inspect(results.hybrid_0x0015_good)}"}
+
+      not all_match?(results, hybrid_neg_keys, refused?) ->
+        {:fail,
+         "0x0015 EdDSA+ML-DSA-87 invalid inputs not refused: #{inspect(Map.take(results, hybrid_neg_keys))}"}
+
+      results.classical_good != true ->
+        {:fail, ":classical Ed25519 signature not verified: #{inspect(results.classical_good)}"}
+
+      not all_match?(results, classical_neg_keys, refused?) ->
+        {:fail,
+         ":classical invalid inputs not refused: #{inspect(Map.take(results, classical_neg_keys))}"}
+
+      not refused_0xE820?.(results.bad_profile) ->
+        {:fail,
+         "unknown profile 0xFFFF did not fail closed with 0xE820: #{inspect(results.bad_profile)}"}
 
       true ->
         {:pass,
-         "Ed25519 verifies real signature, refuses tampered/garbage/wrong-size (no raise); ML-DSA fails closed with #{inspect(results.ml_dsa)}"}
+         "0x0014 verifies real ML-DSA-87, refuses tampered/garbage/wrong-size, and refuses :eddsa/:es256/:ml_dsa/:slh_dsa_sha2_128f with 0xE820 (#{inspect(results.slh_dsa_0x0014)}); 0x0015 verifies real EdDSA+ML-DSA-87, refuses tampered/garbage/wrong-size, and refuses :eddsa/:es256/\"EdDSA+ML-DSA-65\" with 0xE820 (#{inspect(results.hybrid_65_0x0015)}); :classical Ed25519 verifies real signature and refuses tampered/garbage/wrong-size (no raise); 0xFFFF fails closed with 0xE820"}
     end
+  end
+
+  defp all_match?(results, keys, pred) do
+    Enum.all?(keys, &pred.(Map.fetch!(results, &1)))
   end
 
   defp safe(fun) do
@@ -275,7 +404,8 @@ defmodule AshA2A.SA2A.Conformance.Checks.C2 do
     offending =
       Enum.filter(info.deps, fn dep ->
         name = if is_tuple(dep), do: elem(dep, 0), else: dep
-        opts = dep |> Tuple.to_list() |> Enum.filter(&Keyword.keyword?/1) |> List.flatten()
+        dep_elems = if is_tuple(dep), do: Tuple.to_list(dep), else: []
+        opts = dep_elems |> Enum.filter(&Keyword.keyword?/1) |> List.flatten()
 
         path_dep =
           case opts[:path] do
@@ -310,7 +440,7 @@ defmodule AshA2A.SA2A.Conformance.Checks.C2 do
     found =
       scan(ctx.app_env, [:ash_a2a]) ++
         for {name, val} <- ctx.env,
-            name =~ ~r/\A(SA2A|ASH_A2A)_.*(SIGNING|PRIVATE)[A-Z_]*KEY/,
+            name =~ ~r/\A(SA2A|ASH_A2A)_.*(SIGNING|PRIVATE|SECRET)[A-Z_]*(KEY|SEED)/,
             val not in [nil, ""],
             do: "env var #{name} set"
 
@@ -333,6 +463,8 @@ defmodule AshA2A.SA2A.Conformance.Checks.C2 do
       do: scan_pairs(term, path),
       else: term |> Enum.with_index() |> Enum.flat_map(fn {v, i} -> scan(v, [i | path]) end)
   end
+
+  defp scan(term, path) when is_struct(term), do: scan(Map.from_struct(term), path)
 
   defp scan(%{} = term, path) when not is_struct(term) do
     jwk =

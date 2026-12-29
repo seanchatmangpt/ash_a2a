@@ -24,14 +24,19 @@ defmodule AshA2A.Actuation.Engine do
     4. authority — a pluggable `authorizer` fun gates dispatch; default
        **DenyAll** (`deny_all/2`). `pep_authorizer/1` adapts
        `AshA2A.Authority.PEP.assert_standing/4` (actor = `ticket.issued_by`,
-       scope = `ticket.action_iri`). Any non-`{:ok, grant}` return (or raise)
-       is a typed `{:refused, :unauthorized}`.
+       scope = `ticket.action_iri`). Non-`{:ok, grant}` returns (or
+       raise/throw/exit) are logged and refused with the failure reason
+       preserved rather than swallowed into bare `:unauthorized`.
     5. dispatch — `AshA2A.Actuation.Adapter.execute`; raise/throw/exit or a
        non-conforming return → `{:refused, {:adapter_error, _}}`.
     6. settlement — receipt recorded in the ledger. A settlement refusal after
        dispatch is `{:refused, {:settlement_failed, reason, :effect_ran}}`.
 
   `settle/3` re-verifies ticket integrity and is pure: returns a NEW ledger.
+  Because `ledger` is a pure in-memory map, concurrent `submit/3` calls given the
+  same `ledger` snapshot are non-atomic and can double-actuate unless callers
+  serialize access and thread the returned `ledger'`. `settle/3` keeps its
+  3-arity signature for caller compatibility and therefore records `nonce: nil`.
 
   ## Examples
 
@@ -50,6 +55,8 @@ defmodule AshA2A.Actuation.Engine do
   alias AshA2A.Actuation.Ticket
   alias AshA2A.Attestation.Gate
   alias AshA2A.Authority.PEP
+
+  require Logger
 
   defmodule Settlement do
     @moduledoc """
@@ -78,6 +85,7 @@ defmodule AshA2A.Actuation.Engine do
            :tampered_ticket
            | :unattested
            | :unauthorized
+           | {:unauthorized, term()}
            | :already_settled
            | :replayed_nonce
            | :stale
@@ -100,13 +108,27 @@ defmodule AshA2A.Actuation.Engine do
   `pep_opts` (e.g. `source: MySource`) go to the PEP; the PEP default source
   refuses everything.
   """
-  @spec pep_authorizer(keyword()) :: (Ticket.t(), map() ->
-                                        {:ok, map()} | {:refused, :unauthorized})
+  @spec pep_authorizer(keyword()) ::
+          (Ticket.t(), map() -> {:ok, map()} | {:refused, {:unauthorized, term()}})
   def pep_authorizer(pep_opts \\ []) do
     fn %Ticket{} = ticket, ctx ->
       case PEP.assert_standing(ticket.issued_by, ticket.action_iri, ctx, pep_opts) do
-        :ok -> {:ok, %{role: :pep, actor: ticket.issued_by, scope: ticket.action_iri}}
-        _ -> {:refused, :unauthorized}
+        :ok ->
+          {:ok, %{role: :pep, actor: ticket.issued_by, scope: ticket.action_iri}}
+
+        {:refused, :insufficient_authority, detail} ->
+          Logger.warning(
+            "Actuation.Engine PEP refused actor=#{inspect(ticket.issued_by, limit: 5, printable_limit: 64)} action=#{inspect(ticket.action_iri, limit: 5, printable_limit: 64)} detail=#{inspect(detail, limit: 5, printable_limit: 64)}"
+          )
+
+          {:refused, {:unauthorized, {:insufficient_authority, detail}}}
+
+        other ->
+          Logger.warning(
+            "Actuation.Engine PEP unexpected return actor=#{inspect(ticket.issued_by, limit: 5, printable_limit: 64)} action=#{inspect(ticket.action_iri, limit: 5, printable_limit: 64)} return=#{inspect(other, limit: 5, printable_limit: 64)}"
+          )
+
+          {:refused, {:unauthorized, {:unexpected_pep_return, other}}}
       end
     end
   end
@@ -161,6 +183,10 @@ defmodule AshA2A.Actuation.Engine do
   Record an adapter receipt against a ticket in the (pure, in-memory)
   ledger. Re-verifies ticket integrity; double settlement for the same
   ticket id is refused.
+
+  Because `ledger` is a pure map, `settle/3` does not synchronize concurrent
+  updates across shared snapshots. It preserves its 3-arity signature for
+  caller compatibility and records `nonce: nil` (no nonce-replay binding).
   """
   @spec settle(ledger(), Ticket.t(), map()) ::
           {:ok, ledger()} | {:refused, :already_settled | :tampered_ticket}
@@ -255,12 +281,19 @@ defmodule AshA2A.Actuation.Engine do
   end
 
   defp integrity(ticket) do
-    if Ticket.Mint.digest(ticket) == ticket.id, do: :ok, else: {:refused, :tampered_ticket}
+    expected = Ticket.Mint.digest(ticket)
+    actual = ticket.id
+
+    if is_binary(expected) and is_binary(actual) and byte_size(expected) == byte_size(actual) and
+         :crypto.hash_equals(expected, actual),
+       do: :ok,
+       else: {:refused, :tampered_ticket}
   end
 
   defp attestation(actor_context, opts) do
     case Map.get(actor_context, :attestation) do
-      {device_token, nonce} when is_binary(device_token) and is_binary(nonce) ->
+      {device_token, nonce}
+      when is_binary(device_token) and device_token != "" and is_binary(nonce) and nonce != "" ->
         with {:ok, claims} <- Gate.verify_enclave({device_token, nonce}, opts),
              :ok <- Gate.verify_freshness(claims, Keyword.take(opts, [:max_staleness_sec, :now])) do
           {:ok, claims, nonce}
@@ -281,13 +314,51 @@ defmodule AshA2A.Actuation.Engine do
 
   defp authorize(authorizer, ticket, ctx) do
     case authorizer.(ticket, ctx) do
-      {:ok, grant} -> {:ok, grant}
-      _ -> {:refused, :unauthorized}
+      {:ok, grant} ->
+        {:ok, grant}
+
+      {:refused, reason} = refused ->
+        Logger.warning(
+          "Actuation.Engine authorization refused ticket_id=#{inspect(ticket.id)} reason=#{inspect(reason, limit: 5, printable_limit: 64)}"
+        )
+
+        refused
+
+      {:refused, reason, detail} ->
+        Logger.warning(
+          "Actuation.Engine authorization refused ticket_id=#{inspect(ticket.id)} reason=#{inspect(reason, limit: 5, printable_limit: 64)} detail=#{inspect(detail, limit: 5, printable_limit: 64)}"
+        )
+
+        {:refused, {:unauthorized, {reason, detail}}}
+
+      {:error, reason} ->
+        Logger.warning(
+          "Actuation.Engine authorizer error ticket_id=#{inspect(ticket.id)} reason=#{inspect(reason, limit: 5, printable_limit: 64)}"
+        )
+
+        {:refused, {:unauthorized, reason}}
+
+      other ->
+        Logger.warning(
+          "Actuation.Engine authorizer unexpected return ticket_id=#{inspect(ticket.id)} return=#{inspect(other, limit: 5, printable_limit: 64)}"
+        )
+
+        {:refused, {:unauthorized, {:invalid_return, other}}}
     end
   rescue
-    _ -> {:refused, :unauthorized}
+    e ->
+      Logger.warning(
+        "Actuation.Engine authorizer raised ticket_id=#{inspect(ticket.id)} error=#{inspect(e.__struct__)} message=#{inspect(Exception.message(e), limit: 5, printable_limit: 128)}"
+      )
+
+      {:refused, {:unauthorized, {:raised, e}}}
   catch
-    _, _ -> {:refused, :unauthorized}
+    kind, reason ->
+      Logger.warning(
+        "Actuation.Engine authorizer caught ticket_id=#{inspect(ticket.id)} kind=#{inspect(kind)} reason=#{inspect(reason, limit: 5, printable_limit: 64)}"
+      )
+
+      {:refused, {:unauthorized, {kind, reason}}}
   end
 
   defp dispatch(adapter, ticket, ctx) do

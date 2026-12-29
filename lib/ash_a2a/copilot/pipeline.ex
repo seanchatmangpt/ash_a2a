@@ -34,10 +34,11 @@ defmodule AshA2A.Copilot.Pipeline do
   `authority_source: AshA2A.Authority.Source.AllowAll` (tests) or a real
   `AshA2A.Authority.Source` implementation (production) to enforce it.
 
-  The actor is `intent[:actor_id]` (optional key); when `:authority_source`
-  is configured but `intent` carries no `:actor_id`, the hop refuses with
-  reason `:missing_actor_id` — a configured PEP never silently admits an
-  unidentified principal.
+  The actor is the attested `claims["actor_id"]` from the verified sensor frame
+  (never untrusted `intent[:actor_id]`); when `:authority_source` is configured
+  but the verified claims carry no `"actor_id"`, the hop refuses with reason
+  `:missing_actor_id` — a configured PEP never silently admits an unidentified
+  principal.
 
   ## Bridge observation feed (Z7 seam join)
 
@@ -154,16 +155,19 @@ defmodule AshA2A.Copilot.Pipeline do
       detail}` becomes `{:refuse, %{code: :authority, reason: detail}}`.
     * `:attention_broker` — an `AshA2A.Attention.Broker` module or
       `{module, broker_opts}` (lane G5; broker_opts may carry `:level` and
-      `:now` defaults, overridden by `:proposal_level` / `:now`).
+      `:now` defaults in milliseconds, overridden by `:proposal_level`,
+      `:broker_now`, or `:now` scaled to milliseconds).
       When set, escalate-class refuses (CEO repeat-challenge
       `:escalate_multisig`, GPM-floor-class refuses) open a broker proposal
       and return `{:escalated, %{proposal_id, card}}` instead. When absent,
       refuses pass through unchanged.
+    * `:broker_now` — optional unix milliseconds for broker proposals
+      (overrides `:now * 1000` and `broker_opts[:now]`).
     * `:coo_triage` — optional COO triage payload folded into the
       escalation card by `Broker.build_card/3`.
     * `:proposal_level` — broker autonomy level for escalated proposals
-      (default `:consent_by_silence`; use `:supervised` to forbid
-      silence-consent execution).
+      (default `:supervised` to forbid silence-consent execution; pass
+      `:consent_by_silence` explicitly to opt in).
     * `:ceo_mod` — CEO module or 2-arity fun (court instrumentation).
 
   The former `:coordinator_id` option was removed: `check/3` requires
@@ -184,26 +188,27 @@ defmodule AshA2A.Copilot.Pipeline do
   # Strain-key binding (F8/A3): with `:coordinator_binding` (a map
   # `actor_id => coordinator_id` or a 1-arity fun `actor_id -> coordinator_id | nil`)
   # the intent's declared `coordinator_id` must equal the attested actor's bound
-  # coordinator, else a typed refusal (no observation folded). Absent binding is an
-  # observable skip: telemetry `[:ash_a2a, :copilot, :stage_skipped]`.
+  # coordinator, else a typed refusal (no observation folded). Missing or
+  # non-map `:sensor_frame` fails closed with `:missing_sensor_frame`.
   defp binding_check(intent, opts) do
-    attested = attested_actor(intent, opts)
+    binding = Keyword.get(opts, :coordinator_binding)
 
-    case {Keyword.get(opts, :coordinator_binding), attested} do
-      {nil, nil} ->
-        skip(:coordinator_binding, intent)
-        :ok
+    case Map.get(intent, :sensor_frame) do
+      frame when is_map(frame) ->
+        case attestation_check(frame, opts) do
+          {:ok, %{"actor_id" => actor}} when not is_nil(actor) and actor != "" ->
+            bound = if(binding == nil, do: actor, else: lookup_binding(binding, actor))
+            check_bound(intent, actor, bound)
 
-      {nil, actor} ->
-        # Default-on: the attested actor IS the strain key unless a binding says otherwise.
-        check_bound(intent, actor, actor)
+          {:ok, _claims_without_actor} ->
+            check_bound(intent, nil, nil)
 
-      {binding, actor} ->
-        check_bound(
-          intent,
-          actor,
-          if(actor == nil, do: nil, else: lookup_binding(binding, actor))
-        )
+          {:refused, _} = refused ->
+            {:refuse, %{code: :attestation, reason: refused}}
+        end
+
+      _missing_or_non_map ->
+        {:refuse, %{code: :attestation, reason: {:refused, :missing_sensor_frame}}}
     end
   end
 
@@ -219,17 +224,9 @@ defmodule AshA2A.Copilot.Pipeline do
     end
   end
 
-  # Attested actor = `"actor_id"` claim inside the verified (signed) sensor frame.
-  # The caller-supplied `intent.actor_id` is never consulted for binding.
-  defp attested_actor(intent, opts) do
-    case attestation_check(Map.get(intent, :sensor_frame), opts) do
-      {:ok, %{"actor_id" => actor}} when not is_nil(actor) -> actor
-      _ -> nil
-    end
-  end
-
   defp lookup_binding(fun, actor) when is_function(fun, 1), do: fun.(actor)
   defp lookup_binding(%{} = map, actor), do: Map.get(map, actor)
+  defp lookup_binding(_other, _actor), do: nil
 
   defp skip(stage, intent) do
     :telemetry.execute([:ash_a2a, :copilot, :stage_skipped], %{count: 1}, %{
@@ -243,7 +240,8 @@ defmodule AshA2A.Copilot.Pipeline do
          %{ceo: ceo, mesh: _mesh} = state,
          opts
        )
-       when is_number(nte) and is_number(offer) and nte != 0 and not is_nil(coordinator_id) do
+       when is_number(nte) and is_number(offer) and nte > 0 and offer >= 0 and
+              not is_nil(trade) and not is_nil(coordinator_id) do
     ceo_mod = Keyword.get(opts, :ceo_mod, CEO)
 
     {ceo1, ceo_verdict} =
@@ -275,9 +273,12 @@ defmodule AshA2A.Copilot.Pipeline do
 
     cond do
       missing != [] -> {:missing_keys, missing}
+      is_nil(intent.trade) -> :trade_nil
       not is_number(intent.nte) -> :nte_not_a_number
       intent.nte == 0 -> :nte_zero
+      intent.nte < 0 -> :nte_not_positive
       not is_number(intent.offer) -> :offer_not_a_number
+      intent.offer < 0 -> :offer_negative
       is_nil(intent.coordinator_id) -> :coordinator_id_nil
       true -> :malformed
     end
@@ -309,11 +310,10 @@ defmodule AshA2A.Copilot.Pipeline do
 
   defp admit_path(intent, state, opts) do
     with {:prior, :ok} <- {:prior, mechanical_prior(intent, opts)},
-         {:strain, {:admit, id}} <-
-           {:strain, COO.handle_inbound(state.mesh, %{coordinator_id: intent.coordinator_id})},
+         {:strain, {:admit, id}} <- {:strain, check_strain(state.mesh, intent.coordinator_id)},
          {:attestation, {:ok, claims}} <-
            {:attestation, attestation_check(Map.get(intent, :sensor_frame), opts)},
-         {:authority, :ok} <- {:authority, authority_check(intent, opts)} do
+         {:authority, :ok} <- {:authority, authority_check(intent, claims, opts)} do
       {%{state | bridge: record(state, id, :ticket_assigned)},
        {:ok,
         %{
@@ -334,6 +334,9 @@ defmodule AshA2A.Copilot.Pipeline do
       {:strain, {:shed, _} = shed} ->
         {state, shed}
 
+      {:strain, {:unknown_coordinator, id}} ->
+        {state, {:refuse, %{code: :unknown_coordinator, reason: {:unknown_coordinator, id}}}}
+
       {:attestation, {:refused, _} = refused} ->
         {%{state | bridge: record(state, intent.coordinator_id, :error_reported)},
          {:refuse, %{code: :attestation, reason: refused}}}
@@ -344,20 +347,30 @@ defmodule AshA2A.Copilot.Pipeline do
     end
   end
 
+  defp check_strain(mesh, coordinator_id) when is_map(mesh) do
+    if Map.has_key?(mesh, coordinator_id) do
+      COO.handle_inbound(mesh, %{coordinator_id: coordinator_id})
+    else
+      {:unknown_coordinator, coordinator_id}
+    end
+  end
+
+  defp check_strain(_mesh, coordinator_id), do: {:unknown_coordinator, coordinator_id}
+
   # Authority hop (lane G4) — the LAST gate before final admit. Active only
   # when `:authority_source` is configured; absence is a documented skip
   # (PEP's DenyAll default would refuse every existing caller otherwise).
-  defp authority_check(intent, opts) do
+  defp authority_check(intent, claims, opts) do
     case Keyword.get(opts, :authority_source) do
       nil ->
         skip(:authority_source, intent)
         :ok
 
       source ->
-        actor_id = Map.get(intent, :actor_id)
+        actor_id = Map.get(claims, "actor_id")
 
         cond do
-          is_nil(actor_id) ->
+          is_nil(actor_id) or actor_id == "" ->
             {:refused, :insufficient_authority,
              %{reason: :missing_actor_id, action: "a2a:copilot.check"}}
 
@@ -444,9 +457,9 @@ defmodule AshA2A.Copilot.Pipeline do
   # `{:escalated, %{proposal_id, card}}` instead of the bare refuse.
   #
   # Unconfigured → typed refuse, unchanged, no broker call (documented skip).
-  # No clock sampling (broker `:now` comes from opts, default 0);
-  # `consent_by_silence/4` stays at the caller's cadence — this module only
-  # creates proposals, it never resolves them.
+  # Broker `:now` comes from `opts` / `bopts`, defaulting to
+  # `System.system_time(:millisecond)`; `consent_by_silence/4` stays at the
+  # caller's cadence — this module only creates proposals, it never resolves them.
 
   @gpm_floor_codes [:gpm_floor, :gpm_breach, :monkey_math]
 
@@ -473,16 +486,31 @@ defmodule AshA2A.Copilot.Pipeline do
         card = broker.build_card(challenge_payload, triage, gpm_floor_breach: gpm_breach?)
 
         level =
-          Keyword.get(opts, :proposal_level, Keyword.get(bopts, :level, :consent_by_silence))
+          Keyword.get(opts, :proposal_level, Keyword.get(bopts, :level, :supervised))
 
-        now = Keyword.get(opts, :now, Keyword.get(bopts, :now, 0))
+        now =
+          case Keyword.fetch(opts, :broker_now) do
+            {:ok, n} ->
+              n
 
-        case broker.propose(intent.coordinator_id, card, level: level, now: now) do
-          {:ok, proposal} ->
-            {:escalated, %{proposal_id: proposal.id, card: proposal.card, proposal: proposal}}
+            :error ->
+              case Keyword.fetch(opts, :now) do
+                {:ok, n} when is_integer(n) -> n * 1000
+                {:ok, invalid} -> invalid
+                :error -> Keyword.get(bopts, :now, System.system_time(:millisecond))
+              end
+          end
 
-          {:error, reason} ->
-            {:refuse, %{code: :escalation_failed, reason: reason, original: refuse}}
+        if is_integer(now) do
+          case broker.propose(intent.coordinator_id, card, level: level, now: now) do
+            {:ok, proposal} ->
+              {:escalated, %{proposal_id: proposal.id, card: proposal.card, proposal: proposal}}
+
+            {:error, reason} ->
+              {:refuse, %{code: :escalation_failed, reason: reason, original: refuse}}
+          end
+        else
+          {:refuse, %{code: :escalation_failed, reason: :invalid_now, original: refuse}}
         end
     end
   end
@@ -514,12 +542,10 @@ defmodule AshA2A.Copilot.Pipeline do
   end
 
   defp attestation_check(%{device_token: _, nonce: _, key: _} = sensor_frame, opts) do
-    now = Keyword.get(opts, :now, System.system_time(:second))
-    staleness = Map.get(sensor_frame, :max_staleness_sec, 90)
-
-    fresh_opts = [now: now, max_staleness_sec: staleness]
-
-    with {:ok, claims} <-
+    with {:ok, now} <- fetch_now(opts),
+         {:ok, staleness} <- fetch_staleness(sensor_frame),
+         fresh_opts = [now: now, max_staleness_sec: staleness],
+         {:ok, claims} <-
            Gate.verify_enclave({sensor_frame.device_token, sensor_frame.nonce},
              key: sensor_frame.key
            ),
@@ -532,6 +558,27 @@ defmodule AshA2A.Copilot.Pipeline do
   end
 
   defp attestation_check(_missing, _opts), do: {:refused, :missing_sensor_frame}
+
+  defp fetch_now(opts) do
+    case Keyword.fetch(opts, :now) do
+      :error -> {:ok, System.system_time(:second)}
+      {:ok, now} when is_integer(now) -> {:ok, now}
+      {:ok, _invalid} -> {:refused, :invalid_now}
+    end
+  end
+
+  defp fetch_staleness(sensor_frame) do
+    case Map.fetch(sensor_frame, :max_staleness_sec) do
+      :error ->
+        {:ok, 90}
+
+      {:ok, staleness} when is_integer(staleness) and staleness > 0 and staleness <= 90 ->
+        {:ok, staleness}
+
+      {:ok, _invalid} ->
+        {:refused, :invalid_max_staleness_sec}
+    end
+  end
 
   # Only coordinators registered in the COO mesh (the admitted set) may own a
   # Bridge entry; an id absent from the mesh is never minted (F8/A3).

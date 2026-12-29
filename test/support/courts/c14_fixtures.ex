@@ -7,9 +7,9 @@ defmodule AshA2A.Courts.Fixtures.GraphLaw do
   # Data and file helpers for court 14 (GraphLaw). Pure functions over real
   # files in a caller-supplied directory; no engine behaviour is simulated.
 
-  @blake3_abc "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+  @base_sha512 "sha512:792ad5b8d99dd3654fd0004fe06f6c05225ae4e92ae633a35f9e6f400f080ee89dcc27450ab6754c3c13bcd8788e0dbef29f50d4e0a0d98833d99071570700be"
 
-  def blake3_abc, do: @blake3_abc
+  def base_sha512, do: @base_sha512
 
   def base_ttl do
     """

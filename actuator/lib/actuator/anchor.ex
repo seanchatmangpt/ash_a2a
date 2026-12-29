@@ -34,8 +34,8 @@ defmodule Actuator.Anchor do
          :ok <- :file.write(fd, body),
          :ok <- :file.sync(fd),
          :ok <- :file.close(fd),
-         :ok <- File.rename(tmp, final) do
-      sync_dir(dir)
+         :ok <- File.rename(tmp, final),
+         :ok <- sync_dir(dir) do
       :ok
     end
   end
@@ -60,7 +60,9 @@ defmodule Actuator.Anchor do
              ledger_head: m["ledger_head"]
            }}
         else
-          _ -> {:error, :anchor_corrupt}
+          {:ok, _other} -> {:error, :anchor_corrupt}
+          {:error, _reason} -> {:error, :anchor_corrupt}
+          false -> {:error, :anchor_corrupt}
         end
 
       {:error, _} ->
@@ -101,13 +103,21 @@ defmodule Actuator.Anchor do
   end
 
   defp sync_dir(dir) do
-    with {:ok, fd} <- :file.open(dir, [:read, :raw]) do
-      _ = :file.sync(fd)
-      :file.close(fd)
-    end
+    case :file.open(dir, [:read, :raw]) do
+      {:ok, fd} ->
+        sync_res = :file.sync(fd)
+        close_res = :file.close(fd)
 
-    :ok
+        case {sync_res, close_res} do
+          {:ok, :ok} -> :ok
+          {{:error, reason}, _} -> {:error, {:dir_fsync_failed, reason}}
+          {:ok, {:error, reason}} -> {:error, {:dir_fsync_failed, reason}}
+        end
+
+      {:error, reason} ->
+        {:error, {:dir_fsync_failed, reason}}
+    end
   rescue
-    _ -> :ok
+    e -> {:error, {:dir_fsync_failed, e}}
   end
 end

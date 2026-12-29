@@ -222,7 +222,7 @@ defmodule AshA2A.Trace do
       []
     end
   rescue
-    _ -> []
+    ArgumentError -> []
   end
 
   defp envelope(nil, _task_id), do: %{}
@@ -249,7 +249,16 @@ defmodule AshA2A.Trace do
       try do
         AshA2A.Protocol.JSON.encode!(task)
       rescue
-        _ -> %{}
+        _error in [
+          ArgumentError,
+          FunctionClauseError,
+          KeyError,
+          CaseClauseError,
+          MatchError,
+          Protocol.UndefinedError,
+          RuntimeError
+        ] ->
+          %{}
       end
 
     %{}

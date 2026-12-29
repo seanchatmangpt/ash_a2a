@@ -26,7 +26,8 @@ defmodule AshA2A.Genesis.ProjectionSeal do
      typed refusal.
   4. **Digest algorithm class (`0xE820`)** — `digest_alg` is `SHA-512` or
      `SHA3-512` only; the `SHA-384` / `SHA-256` / BLAKE3 classes are
-     refusals.
+     refusals. `NIST-CNSA-2.0-PQC` (`0x0014`) is strictly bound to `SHA-512`;
+     pairing it with `SHA3-512` refuses `0xE824`.
 
   Purity contract: `verify/2` is a pure function of its arguments; no
   process state, no clock, no I/O. Directly court-testable.
@@ -41,6 +42,10 @@ defmodule AshA2A.Genesis.ProjectionSeal do
 
   @crypto_profiles ["NIST-CNSA-2.0-PQC", "EU-NATO-PQC2-HYBRID"]
   @digest_algs ["SHA-512", "SHA3-512"]
+  @profile_digest_algs %{
+    "NIST-CNSA-2.0-PQC" => ["SHA-512"],
+    "EU-NATO-PQC2-HYBRID" => ["SHA-512", "SHA3-512"]
+  }
 
   @refusal_shape :"0xE811"
   @refusal_alg :"0xE820"
@@ -58,10 +63,12 @@ defmodule AshA2A.Genesis.ProjectionSeal do
   @typedoc "Typed refusal: unsupported digest algorithm class (`0xE820`)."
   @type alg_refusal :: {:error, {:"0xE820", {:unsupported_digest_alg, term()}}}
 
-  @typedoc "Typed refusal: crypto-profile exclusivity violation (`0xE824`)."
+  @typedoc "Typed refusal: crypto-profile exclusivity or binding violation (`0xE824`)."
   @type profile_refusal ::
           {:error, {:"0xE824", {:mixed_crypto_profiles, term()}}}
+          | {:error, {:"0xE824", {:duplicate_crypto_profiles, term()}}}
           | {:error, {:"0xE824", {:unknown_crypto_profile, term()}}}
+          | {:error, {:"0xE824", {:profile_digest_mismatch, {String.t(), String.t()}}}}
 
   @typedoc "Any `verify/2` refusal."
   @type refusal :: shape_refusal() | alg_refusal() | profile_refusal()
@@ -87,7 +94,7 @@ defmodule AshA2A.Genesis.ProjectionSeal do
   Examples:
 
       iex> manifest = %{
-      ...>   "source_graph_sha512" => "ni:///sha-512;" <> String.duplicate("A", 86),
+      ...>   "source_graph_sha512" => "ni:///sha-512;" <> String.duplicate("B", 85) <> "Q",
       ...>   "dcat_enabled" => false,
       ...>   "crypto_profile" => "NIST-CNSA-2.0-PQC",
       ...>   "digest_alg" => "SHA-512"
@@ -108,7 +115,7 @@ defmodule AshA2A.Genesis.ProjectionSeal do
   module: `{:error, {:"0xE811", detail}}` for a non-map input, a missing
   field, a non-canonical or pinned-mismatched `source_graph_sha512`, or a
   `dcat_enabled` that is not exactly `false`; `{:error, {:"0xE824", detail}}`
-  for a mixed, duplicated, or unknown crypto profile;
+  for a mixed, duplicated, unknown, or digest-mismatched crypto profile;
   `{:error, {:"0xE820", detail}}` for an unsupported digest algorithm.
   """
   @doc since: "26.12.15"
@@ -120,8 +127,8 @@ defmodule AshA2A.Genesis.ProjectionSeal do
          :ok <- check_source_digest(manifest),
          :ok <- check_binding(manifest, opts),
          :ok <- check_dcat_enabled(manifest),
-         :ok <- check_crypto_profile(manifest),
-         :ok <- check_digest_alg(manifest) do
+         {:ok, profile} <- check_crypto_profile(manifest),
+         :ok <- check_digest_alg(manifest, profile) do
       :ok
     end
   end
@@ -211,13 +218,16 @@ defmodule AshA2A.Genesis.ProjectionSeal do
       case normalize_profiles(value) do
         {:ok, [single]} ->
           if single in @crypto_profiles do
-            :ok
+            {:ok, single}
           else
             {:error, {@refusal_profile, {:unknown_crypto_profile, value}}}
           end
 
         {:ok, _mixed} ->
           {:error, {@refusal_profile, {:mixed_crypto_profiles, value}}}
+
+        {:error, _} = refusal ->
+          refusal
       end
     end
   end
@@ -225,29 +235,37 @@ defmodule AshA2A.Genesis.ProjectionSeal do
   defp normalize_profiles(value) when is_binary(value), do: {:ok, [value]}
 
   defp normalize_profiles(value) when is_list(value) do
-    if Enum.all?(value, &is_binary/1) do
-      {:ok, Enum.uniq(value)}
-    else
-      {:error, {@refusal_profile, {:unknown_crypto_profile, value}}}
+    uniq = Enum.uniq(value)
+
+    cond do
+      not Enum.all?(value, &is_binary/1) ->
+        {:error, {@refusal_profile, {:unknown_crypto_profile, value}}}
+
+      length(value) != length(uniq) ->
+        {:error, {@refusal_profile, {:duplicate_crypto_profiles, value}}}
+
+      true ->
+        {:ok, uniq}
     end
   end
 
   defp normalize_profiles(value),
     do: {:error, {@refusal_profile, {:unknown_crypto_profile, value}}}
 
-  # --- 0xE820: digest algorithm class ---------------------------------------
+  # --- 0xE820: digest algorithm class & 0xE824 profile binding --------------
 
-  defp check_digest_alg(manifest) do
-    case fetch_field(manifest, "digest_alg") do
-      {:ok, value} ->
-        if value in @digest_algs do
-          :ok
-        else
+  defp check_digest_alg(manifest, profile) do
+    with {:ok, value} <- fetch_field(manifest, "digest_alg") do
+      cond do
+        value not in @digest_algs ->
           {:error, {@refusal_alg, {:unsupported_digest_alg, value}}}
-        end
 
-      refusal ->
-        refusal
+        value not in Map.fetch!(@profile_digest_algs, profile) ->
+          {:error, {@refusal_profile, {:profile_digest_mismatch, {profile, value}}}}
+
+        true ->
+          :ok
+      end
     end
   end
 

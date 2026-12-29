@@ -71,8 +71,8 @@ defmodule AshA2A.Semantic.LogicClosure.RuleDocument do
     "http://www.w3.org/2007/rif-builtin-function#"
   ]
   @hook_namespaces [
-    "http://seanchatmangpt.github.io/praxis/kh#",
-    "http://seanchatmangpt.github.io/praxis/hook#"
+    "urn:praxis:kh:",
+    "urn:praxis:hook:"
   ]
   @rdf_type "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"
   @owl_same_as "http://www.w3.org/2002/07/owl#sameAs"

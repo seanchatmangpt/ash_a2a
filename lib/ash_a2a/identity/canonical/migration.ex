@@ -11,7 +11,7 @@ defmodule AshA2A.Identity.Canonical.Migration do
 
   def tagged_digest(_, _), do: {:error, :canonical_schema_tag_required}
 
-  def verify(tag, value, expected) do
+  def verify(tag, value, expected) when is_binary(expected) do
     with {:ok, ^expected} <- tagged_digest(tag, value) do
       :ok
     else
@@ -19,4 +19,28 @@ defmodule AshA2A.Identity.Canonical.Migration do
       e -> e
     end
   end
+
+  def verify(_tag, _value, _expected), do: {:error, :canonical_digest_mismatch}
+
+  def tagged_digest_sha512(tag, value) when is_binary(tag),
+    do: Canonical.digest_sha512(%{"kind" => tag, "value" => value})
+
+  def tagged_digest_sha512(_, _), do: {:error, :canonical_schema_tag_required}
+
+  def verify_sha512(tag, value, expected) when is_binary(expected) do
+    case tagged_digest_sha512(tag, value) do
+      {:ok, actual} when is_binary(actual) and byte_size(actual) == byte_size(expected) ->
+        if :crypto.hash_equals(actual, expected),
+          do: :ok,
+          else: {:error, :canonical_digest_mismatch}
+
+      {:ok, _} ->
+        {:error, :canonical_digest_mismatch}
+
+      e ->
+        e
+    end
+  end
+
+  def verify_sha512(_tag, _value, _expected), do: {:error, :canonical_digest_mismatch}
 end

@@ -55,23 +55,31 @@ defmodule AshA2A.Genesis.A2aDelegation do
   @spec check([edge()], keyword()) :: :ok | cycle_refusal() | depth_refusal()
   def check(edges, opts \\ []) when is_list(edges) and is_list(opts) do
     max_depth = Keyword.get(opts, :max_depth, @default_max_depth)
-    graph = Enum.reduce(edges, %{}, &add_edge/2)
-    nodes = graph |> Map.keys() |> MapSet.new() |> MapSet.union(leaves(edges, graph))
 
-    with :ok <- check_acyclic(graph, nodes),
+    with {:ok, graph, nodes} <- build_graph(edges),
+         :ok <- check_acyclic(graph, nodes),
          :ok <- check_depth(graph, nodes, max_depth) do
       :ok
     end
   end
 
-  defp add_edge({from, to}, acc), do: Map.update(acc, from, [to], &[to | &1])
+  defp build_graph(edges) do
+    Enum.reduce_while(edges, {:ok, %{}, MapSet.new()}, fn edge, {:ok, graph, nodes} ->
+      case add_edge(edge, graph) do
+        {:ok, next_graph, from, to} ->
+          {:cont, {:ok, next_graph, nodes |> MapSet.put(from) |> MapSet.put(to)}}
 
-  defp leaves(edges, graph) do
-    edges
-    |> Enum.map(fn {_from, to} -> to end)
-    |> MapSet.new()
-    |> MapSet.difference(MapSet.new(Map.keys(graph)))
+        {:error, _} = refusal ->
+          {:halt, refusal}
+      end
+    end)
   end
+
+  defp add_edge({from, to}, acc) do
+    {:ok, Map.update(acc, from, [to], &[to | &1]), from, to}
+  end
+
+  defp add_edge(_non_edge, _acc), do: {:error, :"0xE843"}
 
   # --- acyclicity (0xE843): DFS with a visiting set, input-order iteration ---
 
@@ -116,7 +124,7 @@ defmodule AshA2A.Genesis.A2aDelegation do
 
   # --- depth ceiling (0xE844): longest chain in the (acyclic) graph ----------
 
-  defp check_depth(graph, nodes, max_depth) do
+  defp check_depth(graph, nodes, max_depth) when is_integer(max_depth) and max_depth >= 1 do
     {longest, _memo} =
       Enum.reduce(nodes, {0, %{}}, fn node, {best, memo} ->
         {depth, next_memo} = longest_from(graph, node, memo)
@@ -129,6 +137,8 @@ defmodule AshA2A.Genesis.A2aDelegation do
       :ok
     end
   end
+
+  defp check_depth(_graph, _nodes, _max_depth), do: {:error, :"0xE844"}
 
   defp longest_from(graph, node, memo) do
     case Map.fetch(memo, node) do

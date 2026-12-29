@@ -154,6 +154,13 @@ defmodule AshA2A.Chicago.Fixtures.ChaosReconciliation.Environment do
 
   @principal "sa2a-chaos-subject"
   @agent "sa2a-chaos-agent"
+  @ekv_pool [
+    {:sa2a_chaos_ekv_0, :sa2a_chaos_ekv_0_ekv_sup},
+    {:sa2a_chaos_ekv_1, :sa2a_chaos_ekv_1_ekv_sup},
+    {:sa2a_chaos_ekv_2, :sa2a_chaos_ekv_2_ekv_sup},
+    {:sa2a_chaos_ekv_3, :sa2a_chaos_ekv_3_ekv_sup}
+  ]
+  @ekv_sup_map Map.new(@ekv_pool)
 
   @doc "Opens an isolated environment under `root` and starts its EKV store."
   @spec open(Path.t()) :: t()
@@ -165,13 +172,25 @@ defmodule AshA2A.Chicago.Fixtures.ChaosReconciliation.Environment do
       root: root,
       outbox_dir: Path.join(root, "outbox"),
       data_dir: Path.join(root, "ekv"),
-      ekv_name: :"sa2a_chaos_ekv_#{unique}",
+      ekv_name: acquire_ekv_name!(),
       previous_outbox_dir: Application.get_env(:ash_a2a, :receipt_outbox_dir)
     }
 
     File.mkdir_p!(env.outbox_dir)
     Application.put_env(:ash_a2a, :receipt_outbox_dir, env.outbox_dir)
     restart_store(env)
+  end
+
+  defp acquire_ekv_name! do
+    case Enum.find(@ekv_pool, fn {name, sup} ->
+           Process.whereis(sup) == nil and registered_names_for(name) == []
+         end) do
+      {name, _sup} ->
+        name
+
+      nil ->
+        raise "all #{length(@ekv_pool)} static SA2A chaos EKV pool slots are currently in use"
+    end
   end
 
   @doc "Stops the store, restores the outbox directory, removes the EKV data dir."
@@ -211,7 +230,9 @@ defmodule AshA2A.Chicago.Fixtures.ChaosReconciliation.Environment do
     env
   end
 
-  defp registered_names(%__MODULE__{ekv_name: name}) do
+  defp registered_names(%__MODULE__{ekv_name: name}), do: registered_names_for(name)
+
+  defp registered_names_for(name) do
     prefix = Atom.to_string(name) <> "_"
     Enum.filter(Process.registered(), &String.starts_with?(Atom.to_string(&1), prefix))
   end
@@ -235,7 +256,7 @@ defmodule AshA2A.Chicago.Fixtures.ChaosReconciliation.Environment do
     env
   end
 
-  defp sup_name(%__MODULE__{ekv_name: name}), do: :"#{name}_ekv_sup"
+  defp sup_name(%__MODULE__{ekv_name: name}), do: Map.fetch!(@ekv_sup_map, name)
 
   # --- SUT inputs ---------------------------------------------------------------
 
@@ -309,7 +330,10 @@ defmodule AshA2A.Chicago.Fixtures.ChaosReconciliation.Environment do
              {:ok, {_v, %Receipt{command_id: %Identity{value: ^command_id}} = r}} <- decode(bin) do
           [r.status]
         else
-          _ -> []
+          {:error, _reason} -> []
+          :error -> []
+          {:ok, {_v, %Receipt{}}} -> []
+          {:ok, _unexpected} -> []
         end
       end)
 

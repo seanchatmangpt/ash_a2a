@@ -42,7 +42,9 @@ defmodule AshA2A.Trace.Recorder do
 
   use GenServer
 
-  alias AshA2A.Telemetry.Redact
+  require Logger
+
+  alias AshA2A.Telemetry.{OcelConsumer, Redact}
 
   @name __MODULE__
   # Process-dictionary keys on the saga's worker process.
@@ -139,11 +141,7 @@ defmodule AshA2A.Trace.Recorder do
   @impl true
   def init(:ok) do
     :ets.new(table(), [:ordered_set, :public, :named_table, read_concurrency: true])
-
-    for event <- span_events() ++ boundary_events() ++ actuate_events() ++ receipt_events() do
-      attach(event)
-    end
-
+    OcelConsumer.attach!(handler_specs(), &__MODULE__.handle_event/4)
     {:ok, %{}}
   end
 
@@ -152,12 +150,16 @@ defmodule AshA2A.Trace.Recorder do
   @impl true
   def handle_info(_msg, state), do: {:noreply, state}
 
-  defp attach(event) do
-    handler_id = {@name, event}
+  @impl true
+  def terminate(_reason, _state) do
+    handler_specs()
+    |> Enum.map(&elem(&1, 0))
+    |> OcelConsumer.detach()
+  end
 
-    case :telemetry.attach(handler_id, event, &__MODULE__.handle_event/4, nil) do
-      :ok -> :ok
-      {:error, :already_exists} -> :ok
+  defp handler_specs do
+    for event <- span_events() ++ boundary_events() ++ actuate_events() ++ receipt_events() do
+      {{@name, event}, event, nil}
     end
   end
 
@@ -209,14 +211,18 @@ defmodule AshA2A.Trace.Recorder do
   def handle_event([:a2a, :agent, :message, suffix], _m, meta, _c)
       when suffix in [:stop, :exception] do
     safe(fn ->
-      case pop() do
-        %{key: "task", task_id: task_id, reopened: false} = _top ->
-          write_close(task_id, "task", status(suffix), %{
-            "a2a.reply_type" => text(meta[:reply_type])
-          })
+      try do
+        case unwind_to_task() do
+          %{key: "task", task_id: task_id, reopened: false} ->
+            write_close(task_id, "task", status(suffix), %{
+              "a2a.reply_type" => text(meta[:reply_type])
+            })
 
-        _open_or_absent ->
-          :ok
+          _open_or_absent ->
+            :ok
+        end
+      after
+        clear_task_binding()
       end
     end)
   end
@@ -340,6 +346,22 @@ defmodule AshA2A.Trace.Recorder do
     end
   end
 
+  defp unwind_to_task do
+    case pop() do
+      %{key: "task"} = top -> top
+      nil -> nil
+      _nested -> unwind_to_task()
+    end
+  end
+
+  defp clear_task_binding do
+    Process.delete(@task_binding_key)
+    Process.delete(@stack_key)
+    Process.delete(@dispatch_n_key)
+    Process.delete(@actuation_n_key)
+    :ok
+  end
+
   defp bound_task, do: Process.get(@task_binding_key)
 
   # The innermost open span key ("task", "actuation:<n>", "dispatch:<n>").
@@ -391,30 +413,42 @@ defmodule AshA2A.Trace.Recorder do
   defp insert(task_id, record) do
     try do
       if :ets.info(table()) != :undefined do
-        seq =
-          :ets.update_counter(
-            table(),
-            {task_id, 0},
-            1,
-            {{task_id, 0}, 0, System.monotonic_time()}
-          )
+        cap = max_records()
+        task_cap = max_task_records(cap)
 
-        :ets.insert(table(), {{task_id, seq}, record})
-        evict_if_over_cap(task_id)
+        if task_record_count(task_id) < task_cap do
+          seq =
+            :ets.update_counter(
+              table(),
+              {task_id, 0},
+              1,
+              {{task_id, 0}, 0, System.monotonic_time()}
+            )
+
+          if seq <= task_cap do
+            :ets.insert(table(), {{task_id, seq}, record})
+            evict_if_over_cap(task_id, cap)
+          end
+        end
       end
     rescue
-      _ -> :ok
+      ArgumentError -> :ok
     end
 
     :ok
   end
 
+  defp task_record_count(task_id) do
+    case :ets.lookup(table(), {task_id, 0}) do
+      [{{^task_id, 0}, count, _first_mono}] -> count
+      _ -> 0
+    end
+  end
+
   # Bounded retention: when the table exceeds the record cap, the oldest
   # other tasks (by first-record time) are evicted wholesale down to 90% of
   # the cap, so tasks that never finalize cannot grow the table without bound.
-  defp evict_if_over_cap(current_task_id) do
-    cap = max_records()
-
+  defp evict_if_over_cap(current_task_id, cap) do
     if :ets.info(table(), :size) > cap do
       target = div(cap * 9, 10)
 
@@ -440,6 +474,13 @@ defmodule AshA2A.Trace.Recorder do
     case Application.get_env(:ash_a2a, :trace_max_records) do
       n when is_integer(n) and n > 0 -> n
       _ -> 50_000
+    end
+  end
+
+  defp max_task_records(cap) do
+    case Application.get_env(:ash_a2a, :trace_max_task_records) do
+      n when is_integer(n) and n > 0 -> min(n, cap)
+      _ -> min(10_000, max(1, div(cap, 2)))
     end
   end
 
@@ -474,7 +515,7 @@ defmodule AshA2A.Trace.Recorder do
       "boundary.code" => text(metadata[:code]),
       "boundary.command_id" => text(metadata[:command_id]),
       "boundary.capability_id" => text(metadata[:capability_id]),
-      "boundary.principal_id" => text(metadata[:principal_id])
+      "boundary.principal_id" => identity_text(metadata[:principal_id])
     }
 
     base =
@@ -488,7 +529,7 @@ defmodule AshA2A.Trace.Recorder do
       |> Map.drop(["boundary.outcome", "boundary.code"])
       |> Map.merge(%{
         "authority.outcome" => text(metadata[:outcome]),
-        "authority.reason" => text(metadata[:reason]),
+        "authority.reason" => reason_text(metadata[:reason]),
         "authority.token_id" => text(metadata[:token_id])
       })
     else
@@ -527,6 +568,16 @@ defmodule AshA2A.Trace.Recorder do
   defp identity_text(%{value: value}), do: text(value)
   defp identity_text(other), do: text(other)
 
+  defp reason_text(nil), do: nil
+
+  defp reason_text(reason) do
+    case Redact.error_summary(reason) do
+      %{kind: :exception, exception: module} -> "exception:" <> inspect(module)
+      %{kind: :other, shape: shape} -> "other:" <> Atom.to_string(shape)
+      %{kind: kind} -> Atom.to_string(kind)
+    end
+  end
+
   defp text(nil), do: nil
   defp text(v) when is_binary(v), do: v
   defp text(v) when is_atom(v) and not is_boolean(v), do: Atom.to_string(v)
@@ -540,10 +591,23 @@ defmodule AshA2A.Trace.Recorder do
   defp status(:exception), do: :error
 
   defp safe(fun) do
-    fun.()
-  rescue
-    _ -> :ok
-  catch
-    _kind, _reason -> :ok
+    case OcelConsumer.protect(fun) do
+      {:ok, _result} ->
+        :ok
+
+      {:raised, error} ->
+        Logger.warning(
+          "AshA2A.Trace.Recorder: handler failed (#{inspect(Redact.error_summary(error))})"
+        )
+
+        :ok
+
+      {:caught, kind, reason} ->
+        Logger.warning(
+          "AshA2A.Trace.Recorder: handler exited (#{inspect({kind, Redact.error_summary(reason)})})"
+        )
+
+        :ok
+    end
   end
 end

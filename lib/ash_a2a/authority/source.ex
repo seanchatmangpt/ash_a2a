@@ -29,8 +29,9 @@ defmodule AshA2A.Authority.Source do
   Single implementation shared with `AshA2A.Authority.PEP`.
   """
   @spec resolve(term()) :: {:ok, {module(), keyword()}} | {:error, :invalid_source}
-  def resolve({mod, opts}) when is_atom(mod) and not is_nil(mod) and is_list(opts),
-    do: {:ok, {mod, opts}}
+  def resolve({mod, opts})
+      when is_atom(mod) and not is_nil(mod) and not is_boolean(mod) and is_list(opts),
+      do: {:ok, {mod, opts}}
 
   def resolve(mod) when is_atom(mod) and not is_nil(mod) and not is_boolean(mod),
     do: {:ok, {mod, []}}

@@ -704,20 +704,31 @@ defmodule AshA2A.Protocol.JSON do
     generation = parse_int64(Map.get(map, "generation")) || 0
 
     entry =
-      with %{"message" => m} when is_map(m) <- map,
-           {:ok, msg} <- decode(m, :message) do
-        {:message, msg}
-      else
-        _ ->
-          with %{"status" => s} when is_map(s) <- map,
-               {:ok, st} <- decode(s, :status) do
-            {:status, st}
-          else
-            _ -> {:unknown, Map.delete(map, "generation")}
+      case map do
+        %{"message" => m} when is_map(m) ->
+          case decode(m, :message) do
+            {:ok, msg} -> {:message, msg}
+            {:error, _reason} -> decode_timeline_status(map)
           end
+
+        %{} ->
+          decode_timeline_status(map)
       end
 
     {:ok, %AshA2A.Protocol.TimelineEntry{entry: entry, generation: generation}}
+  end
+
+  defp decode_timeline_status(map) do
+    case map do
+      %{"status" => s} when is_map(s) ->
+        case decode(s, :status) do
+          {:ok, st} -> {:status, st}
+          {:error, _reason} -> {:unknown, Map.delete(map, "generation")}
+        end
+
+      %{} ->
+        {:unknown, Map.delete(map, "generation")}
+    end
   end
 
   def decode(_other, :timeline_entry),

@@ -178,7 +178,7 @@ defmodule AshA2A.Ingress.Channel do
          :ok <- bind_scalar?(claims["camera_model"], event[:camera_model]) do
       :ok
     else
-      _ -> {:refused, :spoofed_payload}
+      {:refused, :spoofed_payload} -> {:refused, :spoofed_payload}
     end
   end
 
@@ -231,10 +231,15 @@ defmodule AshA2A.Ingress.Channel do
     end
   end
 
-  defp teleport_ok?(%{last_known: last_known}, %{coordinator: coord} = event, grant_opts) do
+  defp teleport_ok?(state, %{coordinator: coord, timestamp: ts} = event, grant_opts) do
+    last_known = Map.get(state, :last_known) || %{}
+
     case Map.get(last_known, coord) do
       nil ->
         :ok
+
+      %{"timestamp" => prev_ts} when is_integer(prev_ts) and ts < prev_ts ->
+        {:refused, :stale}
 
       prev ->
         Gate.verify_gps_trajectory(
@@ -243,7 +248,7 @@ defmodule AshA2A.Ingress.Channel do
             %{
               "lat" => event.gps["lat"],
               "lon" => event.gps["lon"],
-              "timestamp" => event.timestamp
+              "timestamp" => ts
             }
           ],
           grant_opts
@@ -272,6 +277,7 @@ defmodule AshA2A.Ingress.Channel do
       "timestamp" => validated.timestamp
     }
 
+    state = Map.update(state, :last_known, %{}, &(&1 || %{}))
     prev = get_in(state, [:last_known, coord])
 
     state =

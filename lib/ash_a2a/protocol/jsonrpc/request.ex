@@ -307,11 +307,15 @@ defmodule AshA2A.Protocol.JSONRPC.Request do
   defp artifact_only_send?(_method, _params), do: false
 
   defp bad_artifact_updates?(params) do
-    case Map.fetch(params, "artifactUpdates") do
-      {:ok, v} -> not (is_list(v) and Enum.all?(v, &is_map/1))
-      :error -> false
+    case {Map.fetch(params, "artifactUpdates"), Map.fetch(params, "artifact_updates")} do
+      {:error, :error} -> false
+      {{:ok, _}, {:ok, _}} -> true
+      {{:ok, v}, :error} -> not valid_artifact_updates_list?(v)
+      {:error, {:ok, v}} -> not valid_artifact_updates_list?(v)
     end
   end
+
+  defp valid_artifact_updates_list?(v), do: is_list(v) and Enum.all?(v, &is_map/1)
 
   defp bad_timeline_length?(params) do
     bad_nonneg?(timeline_length(params)) or

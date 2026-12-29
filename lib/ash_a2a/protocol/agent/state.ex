@@ -267,38 +267,55 @@ defmodule AshA2A.Protocol.Agent.State do
   updated, so an unpersisted task is never acknowledged.
   """
   @spec put_task_checked(t(), AshA2A.Protocol.Task.t()) :: {:ok, t()} | {:error, term()}
-  def put_task_checked(%{task_store: {mod, ref}} = state, task) do
-    journal = AshA2A.Protocol.EventJournal.configured()
-    previous = journal && previous_task(state, task.id)
+  def put_task_checked(state, task) do
+    existing = Map.get(state.tasks, task.id)
 
-    case safe_store_put(mod, ref, task) do
-      :ok ->
-        journal_task(journal, previous, task)
-        {:ok, %{state | tasks: Map.put(state.tasks, task.id, task)}}
+    cond do
+      AshA2A.Protocol.TaskStore.terminal_immutable?(existing, task) ->
+        put_failed(task.id, :terminal_immutable)
 
-      {:error, reason} ->
-        :telemetry.execute([:a2a, :task_store, :put_failed], %{count: 1}, %{
-          task_id: task.id,
-          reason: reason
-        })
+      stale_in_memory?(state, existing, task) ->
+        put_failed(task.id, :stale_generation)
 
-        {:error, {:store_write_failed, reason}}
+      true ->
+        do_put_task_checked(state, task)
     end
   end
 
-  def put_task_checked(state, task) do
-    if AshA2A.Protocol.TaskStore.terminal_immutable?(Map.get(state.tasks, task.id), task) do
-      :telemetry.execute([:a2a, :task_store, :put_failed], %{count: 1}, %{
-        task_id: task.id,
-        reason: :terminal_immutable
-      })
+  # When no external TaskStore is configured, enforce the same strict-generation
+  # contract on `state.tasks` so stale concurrent worker completions cannot
+  # overwrite newer non-terminal task state (allowing idempotent rewrites).
+  defp stale_in_memory?(%{task_store: nil}, existing, task)
+       when not is_nil(existing) and existing != task do
+    AshA2A.Protocol.Task.Generation.generation_of(task) <=
+      AshA2A.Protocol.Task.Generation.generation_of(existing)
+  end
 
-      {:error, {:store_write_failed, :terminal_immutable}}
-    else
-      journal = AshA2A.Protocol.EventJournal.configured()
-      journal_task(journal, journal && previous_task(state, task.id), task)
+  defp stale_in_memory?(_state, _existing, _task), do: false
+
+  defp do_put_task_checked(state, task) do
+    journal = AshA2A.Protocol.EventJournal.configured()
+
+    with {:ok, previous} <- previous_task(journal, state, task.id),
+         :ok <- persist_task(state, task) do
+      journal_task(journal, previous, task)
       {:ok, %{state | tasks: Map.put(state.tasks, task.id, task)}}
+    else
+      {:error, reason} ->
+        put_failed(task.id, reason)
     end
+  end
+
+  defp persist_task(%{task_store: {mod, ref}}, task), do: safe_store_put(mod, ref, task)
+  defp persist_task(_state, _task), do: :ok
+
+  defp put_failed(task_id, reason) do
+    :telemetry.execute([:a2a, :task_store, :put_failed], %{count: 1}, %{
+      task_id: task_id,
+      reason: reason
+    })
+
+    {:error, {:store_write_failed, reason}}
   end
 
   # Every task write passes through `put_task_checked/2`, so this is the one
@@ -310,16 +327,16 @@ defmodule AshA2A.Protocol.Agent.State do
     do: AshA2A.Protocol.EventJournal.record_task(journal, previous, task)
 
   # The task as last journaled: the in-memory copy, else (fresh agent, second
-  # node) the stored one, else `nil` for a new task.
-  defp previous_task(state, task_id) do
+  # node) the stored one, else `nil` for a new task. Store read failures are
+  # surfaced explicitly instead of collapsing to `nil`.
+  defp previous_task(nil, _state, _task_id), do: {:ok, nil}
+
+  defp previous_task(_journal, state, task_id) do
     case get_task(state, task_id) do
-      {:ok, previous} -> previous
-      _ -> nil
+      {:ok, previous} -> {:ok, previous}
+      {:error, :not_found} -> {:ok, nil}
+      {:error, reason} -> {:error, {:previous_task_failed, reason}}
     end
-  rescue
-    _ -> nil
-  catch
-    _, _ -> nil
   end
 
   # Protected store call shared by every non-put store access: a raise/throw/
@@ -359,7 +376,7 @@ defmodule AshA2A.Protocol.Agent.State do
   Retrieves a task, checking the external store first if configured.
   """
   @spec get_task(t(), String.t()) ::
-          {:ok, AshA2A.Protocol.Task.t()} | {:error, :not_found | map()}
+          {:ok, AshA2A.Protocol.Task.t()} | {:error, :not_found | :unavailable | map()}
   def get_task(%{task_store: {mod, ref}} = state, task_id) do
     case Map.fetch(state.tasks, task_id) do
       {:ok, task} ->
@@ -368,6 +385,7 @@ defmodule AshA2A.Protocol.Agent.State do
       :error ->
         case guarded_store(fn -> mod.get(ref, task_id) end) do
           {:ok, _} = ok -> ok
+          {:error, :unavailable} = err -> err
           {:store_failed, error} -> {:error, error}
           _ -> {:error, :not_found}
         end
@@ -488,7 +506,7 @@ defmodule AshA2A.Protocol.Agent.State do
     end
   end
 
-  defp collect_pages(_state, _status, _size, token, 0, acc),
+  defp collect_pages(_state, _status, _size, token, pages_left, acc) when pages_left <= 0,
     do: {Enum.reverse(acc), if(is_binary(token) and token != "", do: :truncated)}
 
   defp collect_pages(state, status, size, token, pages_left, acc) do
@@ -655,12 +673,14 @@ defmodule AshA2A.Protocol.Agent.State do
     end
   end
 
-  defp parse_datetime(str) do
-    case DateTime.from_iso8601(str) do
+  defp parse_datetime(s) when is_binary(s) do
+    case DateTime.from_iso8601(s) do
       {:ok, dt, _} -> dt
       _ -> nil
     end
   end
+
+  defp parse_datetime(_), do: nil
 
   defp params_to_list_opts(params) do
     status_atom =
@@ -690,7 +710,7 @@ defmodule AshA2A.Protocol.Agent.State do
           n when is_integer(n) and n >= 0 -> n
           _ -> nil
         end,
-      include_artifacts: params["includeArtifacts"] || false
+      include_artifacts: params["includeArtifacts"] in [true, "true"]
     ]
   end
 end

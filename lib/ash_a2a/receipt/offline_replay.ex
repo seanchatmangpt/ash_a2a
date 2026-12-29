@@ -40,7 +40,7 @@ defmodule AshA2A.Receipt.OfflineReplay do
 
     * `replay_manifest_invalid` -- `chain.json` absent, undecodable or malformed
     * `replay_receipt_missing` -- a link's file is absent
-    * `replay_digest_mismatch` -- a file's SHA-256 or size differs from its link
+    * `replay_digest_mismatch` -- a file's SHA-512 or size differs from its link
     * `replay_link_broken` -- `seq`, `prev` or link `digest` does not chain
     * `replay_root_divergence` -- the recomputed link root differs from the
       manifest's, or from an external anchor (`:link_root`)
@@ -76,11 +76,13 @@ defmodule AshA2A.Receipt.OfflineReplay do
   @marker "SA2A-OFFLINE-REPLAY-VERDICT "
   @event [:ash_a2a, :replay, :verified]
   @do_boundary [AshA2A.CommandBus, AshA2A.Dispatcher, AshA2A.BrceAnchor]
+  @do_consequences [:change, :external, :external_do]
+  @valid_consequences [:read, :observe, :change, :external, :external_do]
   @stages ~w(admission selection construction authority_decision prepared_receipt intended_effect final_receipt observed_post_state)
-  @scrubbed_env ~w(ERL_LIBS ERL_AFLAGS ERL_ZFLAGS ELIXIR_ERL_OPTIONS MIX_ENV MIX_BUILD_PATH MIX_EXS)
+  @scrubbed_env ~w(ERL_LIBS ERL_FLAGS ERL_AFLAGS ERL_ZFLAGS ELIXIR_ERL_ARGS ELIXIR_ERL_OPTIONS MIX_ENV MIX_BUILD_PATH MIX_EXS)
   @max_output 16_000_000
   @max_link_bytes 16_000_000
-  @file_pattern ~r/^links\/[A-Za-z0-9_.-]+$/
+  @file_pattern ~r/\Alinks\/[A-Za-z0-9_.-]+\z/
   @identity_fields [
     :receipt_id,
     :command_id,
@@ -148,19 +150,23 @@ defmodule AshA2A.Receipt.OfflineReplay do
   def verify_chain(dir, opts \\ []) when is_binary(dir) do
     dir = Path.expand(dir)
     anchor = anchor(opts)
+    allow_empty? = anchor.link_root != nil or anchor.basis_root != nil or Keyword.get(opts, :allow_empty, false) == true
+    allow_unanchored? = Keyword.get(opts, :allow_unanchored, false) == true
 
-    case load_manifest(dir) do
+    case load_manifest(dir, allow_empty?) do
       {:ok, manifest} ->
-        {integrity, recomputed_link_root} = integrity_checks(dir, manifest, anchor)
+        {integrity, recomputed_link_root, verified_bytes} =
+          integrity_checks(dir, manifest, anchor, allow_unanchored?)
 
         if Enum.all?(integrity, & &1["ok"]) do
-          case decode_links(dir, manifest) do
+          case decode_links(dir, manifest, verified_bytes) do
             {:ok, links} ->
               rec = reconstruct(links)
 
               checks =
                 integrity ++
-                  reconstruction_checks(rec) ++ basis_root_checks(manifest, rec, anchor)
+                  reconstruction_checks(rec) ++
+                  basis_root_checks(manifest, rec, anchor, allow_unanchored?)
 
               finish(dir, manifest, checks, rec, anchor, recomputed_link_root)
 
@@ -187,7 +193,7 @@ defmodule AshA2A.Receipt.OfflineReplay do
   @spec reconstruct_dir(Path.t(), map() | nil) :: %{
           records: [map()],
           failures: [term()],
-          basis_root: String.t(),
+          basis_root: String.t() | nil,
           stages: non_neg_integer()
         }
   def reconstruct_dir(dir, manifest) do
@@ -196,7 +202,7 @@ defmodule AshA2A.Receipt.OfflineReplay do
         reconstruct(links)
 
       {:error, checks} ->
-        %{records: [], failures: checks, basis_root: EvidenceChain.sha256("[]"), stages: 0}
+        %{records: [], failures: checks, basis_root: nil, stages: 0}
     end
   end
 
@@ -210,20 +216,32 @@ defmodule AshA2A.Receipt.OfflineReplay do
   defp non_empty(value) when is_binary(value) and value not in ["", "-"], do: value
   defp non_empty(_), do: nil
 
-  defp load_manifest(dir) do
+  defp load_manifest(dir, allow_empty?) do
     path = Path.join(dir, EvidenceChain.manifest_file())
 
     with {:ok, bytes} <- read(path, "chain.json"),
          {:ok, doc} <- decode_json(bytes, "chain.json"),
-         :ok <- manifest_shape(doc) do
+         :ok <- manifest_shape(doc, allow_empty?) do
       {:ok, doc}
     end
   end
 
   defp read(path, name) do
-    case File.read(path) do
-      {:ok, bytes} -> {:ok, bytes}
-      {:error, posix} -> {:error, "#{name} unreadable: #{inspect(posix)}"}
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular, size: size}} when size <= @max_link_bytes ->
+        case File.read(path) do
+          {:ok, bytes} -> {:ok, bytes}
+          {:error, posix} -> {:error, "#{name} unreadable: #{inspect(posix)}"}
+        end
+
+      {:ok, %File.Stat{type: :regular, size: size}} ->
+        {:error, "#{name} too large (#{size} bytes)"}
+
+      {:ok, %File.Stat{type: type}} ->
+        {:error, "#{name} is #{inspect(type)}, not a regular file"}
+
+      {:error, posix} ->
+        {:error, "#{name} unreadable: #{inspect(posix)}"}
     end
   end
 
@@ -234,7 +252,7 @@ defmodule AshA2A.Receipt.OfflineReplay do
     end
   end
 
-  defp manifest_shape(doc) do
+  defp manifest_shape(doc, allow_empty?) do
     cond do
       not is_map(doc) ->
         {:error, "chain.json is not an object"}
@@ -252,6 +270,9 @@ defmodule AshA2A.Receipt.OfflineReplay do
       not is_list(doc["links"]) ->
         {:error, "chain.json links is not a list"}
 
+      doc["links"] == [] and not allow_empty? ->
+        {:error, "chain.json links is empty without an explicit anchor or :allow_empty"}
+
       bad = Enum.find(doc["links"], &(not link_shape?(&1))) ->
         {:error, "chain.json malformed link #{inspect(bad, limit: 10)}"}
 
@@ -264,7 +285,7 @@ defmodule AshA2A.Receipt.OfflineReplay do
     is_integer(link["seq"]) and link["kind"] in EvidenceChain.kinds() and
       is_binary(link["command_id"]) and is_binary(link["file"]) and
       Regex.match?(@file_pattern, link["file"]) and not String.contains?(link["file"], "..") and
-      is_binary(link["sha256"]) and is_integer(link["bytes"]) and is_binary(link["prev"]) and
+      is_binary(link["sha512"]) and is_integer(link["bytes"]) and is_binary(link["prev"]) and
       is_binary(link["digest"])
   end
 
@@ -272,31 +293,33 @@ defmodule AshA2A.Receipt.OfflineReplay do
 
   # --- integrity ------------------------------------------------------------------
 
-  defp integrity_checks(dir, manifest, anchor) do
+  defp integrity_checks(dir, manifest, anchor, allow_unanchored?) do
     links = manifest["links"]
 
-    {missing, mismatched} =
-      Enum.reduce(links, {[], []}, fn link, {missing, mismatched} ->
+    {missing, mismatched, verified_bytes} =
+      Enum.reduce(links, {[], [], %{}}, fn link, {missing, mismatched, verified} ->
         path = Path.join(dir, link["file"])
 
-        case File.stat(path) do
+        case File.lstat(path) do
           {:ok, %File.Stat{type: :regular, size: size}} when size <= @max_link_bytes ->
             case File.read(path) do
               {:ok, bytes} ->
-                if EvidenceChain.sha256(bytes) == link["sha256"] and
-                     byte_size(bytes) == link["bytes"],
-                   do: {missing, mismatched},
-                   else: {missing, [describe(link) | mismatched]}
+                if hash_equals?(EvidenceChain.sha512(bytes), link["sha512"]) and
+                     byte_size(bytes) == link["bytes"] do
+                  {missing, mismatched, Map.put(verified, {link["seq"], link["file"]}, bytes)}
+                else
+                  {missing, [describe(link) | mismatched], verified}
+                end
 
               {:error, _} ->
-                {[describe(link) | missing], mismatched}
+                {[describe(link) | missing], mismatched, verified}
             end
 
           {:ok, _too_large_or_not_regular} ->
-            {missing, [describe(link) | mismatched]}
+            {missing, [describe(link) | mismatched], verified}
 
           {:error, _} ->
-            {[describe(link) | missing], mismatched}
+            {[describe(link) | missing], mismatched, verified}
         end
       end)
 
@@ -307,7 +330,8 @@ defmodule AshA2A.Receipt.OfflineReplay do
         expected = EvidenceChain.link_digest(Map.put(link, "seq", index), prev)
 
         broken =
-          if link["seq"] == index and link["prev"] == prev and link["digest"] == expected,
+          if link["seq"] == index and hash_equals?(link["prev"], prev) and
+               hash_equals?(link["digest"], expected),
             do: broken,
             else: [describe(link) <> " at position #{index}" | broken]
 
@@ -339,7 +363,7 @@ defmodule AshA2A.Receipt.OfflineReplay do
       ),
       check(
         "link_root",
-        recomputed_root == manifest["link_root"],
+        hash_equals?(recomputed_root, manifest["link_root"]),
         :replay_root_divergence,
         "recomputed link root #{recomputed_root}, manifest #{manifest["link_root"]}"
       )
@@ -347,39 +371,55 @@ defmodule AshA2A.Receipt.OfflineReplay do
 
     anchor_check =
       case anchor.link_root do
-        nil ->
+        nil when allow_unanchored? ->
           []
+
+        nil ->
+          [
+            failed(
+              "anchor_link_root",
+              :replay_root_divergence,
+              "missing required :link_root anchor (pass allow_unanchored: true to verify unanchored)"
+            )
+          ]
 
         root ->
           [
             check(
               "anchor_link_root",
-              root == recomputed_root,
+              hash_equals?(root, recomputed_root),
               :replay_root_divergence,
               "anchored link root #{root}, recomputed #{recomputed_root}"
             )
           ]
       end
 
-    {checks ++ anchor_check, recomputed_root}
+    {checks ++ anchor_check, recomputed_root, verified_bytes}
   end
 
   defp describe(link), do: "##{link["seq"]} #{link["kind"]} #{link["file"]}"
 
+  defp hash_equals?(a, b) when is_binary(a) and is_binary(b) and byte_size(a) == byte_size(b),
+    do: :crypto.hash_equals(a, b)
+
+  defp hash_equals?(_a, _b), do: false
+
   # --- decoding ---------------------------------------------------------------------
 
-  defp decode_links(dir, manifest) do
-    {links, errors} =
-      Enum.reduce(manifest["links"], {[], []}, fn link, {links, errors} ->
-        case decode_link(dir, link) do
-          {:ok, decoded} -> {[decoded | links], errors}
-          {:error, code, detail} -> {links, [{code, describe(link) <> ": " <> detail} | errors]}
+  defp decode_links(dir, manifest, verified_bytes \\ nil) do
+    links = (manifest && manifest["links"]) || []
+
+    {decoded, errors} =
+      Enum.reduce(links, {[], []}, fn link, {acc, errors} ->
+        case decode_link(dir, link, verified_bytes) do
+          {:ok, item} -> {[item | acc], errors}
+          {:error, code, detail} -> {acc, [{code, describe(link) <> ": " <> detail} | errors]}
         end
       end)
 
     case Enum.reverse(errors) do
       [] ->
-        {:ok, Enum.reverse(links)}
+        {:ok, Enum.reverse(decoded)}
 
       errors ->
         {:error,
@@ -391,30 +431,72 @@ defmodule AshA2A.Receipt.OfflineReplay do
     end
   end
 
-  defp decode_link(dir, %{"kind" => "post_state"} = link) do
-    with {:ok, bytes} <- File.read(Path.join(dir, link["file"])),
-         {:ok, %{"command_id" => command_id} = observation} when is_binary(command_id) <-
-           JSON.decode(bytes) do
-      bind(link, command_id, observation)
-    else
-      _ ->
-        {:error, :replay_payload_undecodable, "not a post-state observation object"}
+  defp read_link_bytes(_dir, link, %{} = verified_bytes) do
+    case Map.fetch(verified_bytes, {link["seq"], link["file"]}) do
+      {:ok, bytes} -> {:ok, bytes}
+      :error -> {:error, :enoent}
     end
   end
 
-  defp decode_link(dir, %{"kind" => kind} = link) do
-    with {:ok, bytes} <- File.read(Path.join(dir, link["file"])),
-         {:ok, %Receipt{} = receipt} <- EvidenceChain.decode_receipt(bytes) do
-      cond do
-        kind == "prepared" and receipt.status != :pending ->
-          {:error, :replay_payload_undecodable,
-           "prepared link holds a #{inspect(receipt.status)} receipt, not a pending anchor"}
+  defp read_link_bytes(dir, link, nil) do
+    path = Path.join(dir, link["file"])
 
-        true ->
-          bind(link, id_value(receipt.command_id), receipt)
-      end
-    else
-      _ -> {:error, :replay_payload_undecodable, "not a journal-format receipt"}
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular, size: size}} when size <= @max_link_bytes ->
+        File.read(path)
+
+      {:ok, %File.Stat{type: :regular}} ->
+        {:error, :efbig}
+
+      {:ok, _not_regular} ->
+        {:error, :einval}
+
+      {:error, posix} ->
+        {:error, posix}
+    end
+  end
+
+  defp decode_link(dir, %{"kind" => "post_state"} = link, verified_bytes) do
+    case read_link_bytes(dir, link, verified_bytes) do
+      {:ok, bytes} ->
+        case JSON.decode(bytes) do
+          {:ok, %{"command_id" => command_id} = observation} when is_binary(command_id) ->
+            bind(link, command_id, observation)
+
+          {:ok, _non_observation} ->
+            {:error, :replay_payload_undecodable, "not a post-state observation object"}
+
+          {:error, reason} ->
+            {:error, :replay_payload_undecodable,
+             "not a post-state observation object: #{inspect(reason)}"}
+        end
+
+      {:error, posix} ->
+        {:error, :replay_payload_undecodable,
+         "not a post-state observation object: #{inspect(posix)}"}
+    end
+  end
+
+  defp decode_link(dir, %{"kind" => kind} = link, verified_bytes) do
+    case read_link_bytes(dir, link, verified_bytes) do
+      {:ok, bytes} ->
+        case EvidenceChain.decode_receipt(bytes) do
+          {:ok, %Receipt{} = receipt} ->
+            if kind == "prepared" and receipt.status != :pending do
+              {:error, :replay_payload_undecodable,
+               "prepared link holds a #{inspect(receipt.status)} receipt, not a pending anchor"}
+            else
+              bind(link, id_value(receipt.command_id), receipt)
+            end
+
+          {:error, reason} ->
+            {:error, :replay_payload_undecodable,
+             "not a journal-format receipt: #{inspect(reason)}"}
+        end
+
+      {:error, posix} ->
+        {:error, :replay_payload_undecodable,
+         "not a journal-format receipt: #{inspect(posix)}"}
     end
   end
 
@@ -460,7 +542,7 @@ defmodule AshA2A.Receipt.OfflineReplay do
     %{
       records: records,
       failures: failures,
-      basis_root: records |> EvidenceChain.canonical_json() |> EvidenceChain.sha256(),
+      basis_root: records |> EvidenceChain.canonical_json() |> EvidenceChain.sha512(),
       stages: Enum.reduce(records, 0, fn r, acc -> acc + Enum.count(@stages, &(r[&1] != nil)) end)
     }
   end
@@ -491,7 +573,7 @@ defmodule AshA2A.Receipt.OfflineReplay do
         authority(command_id, prepared, final),
         basis(command_id, prepared, final),
         post_state(command_id, final, post, dedup?),
-        dedup_reference(command_id, final_link, dedup_from, finals)
+        dedup_reference(command_id, final_link, dedup?, finals)
       ]
       |> List.flatten()
 
@@ -575,6 +657,13 @@ defmodule AshA2A.Receipt.OfflineReplay do
           command_id,
           "final link holds a pending receipt: the observed outcome is not recorded"
         ),
+      (match?(%Receipt{}, final) and final.status != :pending and
+         final.terminal_status not in [:executed, :refused, :failed, :reconciled, :compensated]) &&
+        fail(
+          :replay_receipt_missing,
+          command_id,
+          "final receipt has #{inspect(final.terminal_status)} terminal_status: no definitive terminal outcome"
+        ),
       post == nil && fail(:replay_receipt_missing, command_id, "no post-state observation"),
       (prepared == nil and not dedup? and consequence_crossed_do?(final)) &&
         fail(
@@ -587,7 +676,7 @@ defmodule AshA2A.Receipt.OfflineReplay do
   end
 
   defp consequence_crossed_do?(%Receipt{consequence: c, terminal_status: t})
-       when c in [:change, :external_do],
+       when c in @do_consequences or c not in @valid_consequences,
        do: t != :refused
 
   defp consequence_crossed_do?(_), do: false
@@ -597,9 +686,8 @@ defmodule AshA2A.Receipt.OfflineReplay do
 
     clock_ok? =
       case {prepared_link, final_link} do
-        {%{payload: %Receipt{logical_clock: p}}, %{payload: %Receipt{logical_clock: f}}}
-        when is_integer(p) ->
-          is_integer(f) and p < f
+        {%{payload: %Receipt{logical_clock: p}}, %{payload: %Receipt{logical_clock: f}}} ->
+          is_integer(p) and is_integer(f) and p < f
 
         _ ->
           true
@@ -620,7 +708,7 @@ defmodule AshA2A.Receipt.OfflineReplay do
           fail(
             :replay_receipt_order_violation,
             command_id,
-            "prepared logical clock #{prepared_link.payload.logical_clock} is not before final #{final_link.payload.logical_clock}"
+            "prepared logical clock #{inspect(prepared_link.payload.logical_clock)} is not before final #{inspect(final_link.payload.logical_clock)}"
           )
         ]
 
@@ -686,10 +774,32 @@ defmodule AshA2A.Receipt.OfflineReplay do
 
   defp differing_keys(_a, _b), do: ["grant"]
 
+  defp grant_binding(command_id, %Receipt{consequence: c} = receipt)
+       when c not in @valid_consequences do
+    [
+      fail(
+        :replay_authority_divergence,
+        command_id,
+        "#{receipt.status} receipt carries unknown consequence #{inspect(c)}"
+      )
+    ]
+  end
+
   defp grant_binding(command_id, %Receipt{consequence: c, terminal_status: t} = receipt)
-       when c in [:change, :external_do] and t != :refused do
+       when c in @do_consequences and t != :refused do
     grant = receipt.authority_grant
-    actor = receipt.actor && Identity.external(receipt.actor)
+
+    actor =
+      case receipt.actor do
+        %Identity{kind: kind, value: value}
+        when is_atom(kind) and not is_nil(kind) and is_binary(value) and value != "" ->
+          Identity.external(receipt.actor)
+
+        _ ->
+          nil
+      end
+
+    capability_id = receipt.capability_id
 
     cond do
       not is_map(grant) ->
@@ -701,12 +811,24 @@ defmodule AshA2A.Receipt.OfflineReplay do
           )
         ]
 
-      Map.get(grant, :subject) != actor or Map.get(grant, :capability_id) != receipt.capability_id ->
+      not (is_binary(actor) and actor != "" and is_binary(capability_id) and capability_id != "") ->
         [
           fail(
             :replay_authority_divergence,
             command_id,
-            "#{receipt.status} receipt grant names #{inspect(Map.get(grant, :subject))} / #{inspect(Map.get(grant, :capability_id))}, receipt actor #{inspect(actor)} / #{inspect(receipt.capability_id)}"
+            "#{receipt.status} #{c} receipt lacks valid actor or capability_id (#{inspect(actor)} / #{inspect(capability_id)})"
+          )
+        ]
+
+      not (is_binary(Map.get(grant, :subject)) and Map.get(grant, :subject) == actor and
+             is_binary(Map.get(grant, :capability_id)) and
+             Map.get(grant, :capability_id) == capability_id and
+             is_binary(Map.get(grant, :token_id)) and Map.get(grant, :token_id) != "") ->
+        [
+          fail(
+            :replay_authority_divergence,
+            command_id,
+            "#{receipt.status} receipt grant names #{inspect(Map.get(grant, :subject), limit: 5, printable_limit: 64)} / #{inspect(Map.get(grant, :capability_id), limit: 5, printable_limit: 64)} / #{inspect(Map.get(grant, :token_id), limit: 5, printable_limit: 64)}, receipt actor #{inspect(actor, limit: 5, printable_limit: 64)} / #{inspect(capability_id, limit: 5, printable_limit: 64)}"
           )
         ]
 
@@ -734,15 +856,20 @@ defmodule AshA2A.Receipt.OfflineReplay do
   # from a key mismatch) -- `Replay.basis/1` passes that term through
   # unchanged. Never assume `detail` is a binary just because it often is.
   defp format_detail(detail) when is_binary(detail), do: detail
-  defp format_detail(detail), do: inspect(detail)
+  defp format_detail(detail), do: inspect(detail, limit: 5, printable_limit: 64)
 
   defp post_state(_command_id, nil, _post, _dedup?), do: []
   defp post_state(_command_id, _final, nil, _dedup?), do: []
 
-  defp post_state(command_id, %Receipt{} = final, %{} = post, dedup?) do
+  defp post_state(command_id, %Receipt{} = final, %{} = post, _dedup?) do
+    post_receipt_id = post["receipt_id"]
+    post_actuation_id = post["actuation_id"]
+
     bound? =
-      post["receipt_id"] == id_value(final.receipt_id) and
-        post["actuation_id"] == id_value(final.actuation_id)
+      is_binary(post_receipt_id) and post_receipt_id != "" and
+        is_binary(post_actuation_id) and post_actuation_id != "" and
+        post_receipt_id == id_value(final.receipt_id) and
+        post_actuation_id == id_value(final.actuation_id)
 
     rows = post["rows"]
 
@@ -759,12 +886,31 @@ defmodule AshA2A.Receipt.OfflineReplay do
       not (is_integer(rows) and rows >= 0) ->
         [fail(:replay_post_state_unbound, command_id, "observation rows #{inspect(rows)}")]
 
-      final.terminal_status == :executed and not dedup? and rows < 1 ->
+      final.terminal_status in [:executed, :reconciled] and rows < 1 ->
         [
           fail(
             :replay_post_state_unbound,
             command_id,
-            "executed receipt contradicted by an independent observation of #{rows} rows"
+            "#{final.terminal_status} receipt contradicted by an independent observation of #{rows} rows"
+          )
+        ]
+
+      final.terminal_status == :refused and rows > 0 ->
+        [
+          fail(
+            :replay_post_state_unbound,
+            command_id,
+            "refused receipt contradicted by an independent observation of #{rows} rows"
+          )
+        ]
+
+      final.status != :pending and
+          final.terminal_status not in [:executed, :refused, :failed, :reconciled, :compensated] ->
+        [
+          fail(
+            :replay_post_state_unbound,
+            command_id,
+            "observation cannot bind #{inspect(final.terminal_status)} terminal_status"
           )
         ]
 
@@ -775,42 +921,106 @@ defmodule AshA2A.Receipt.OfflineReplay do
 
   defp dedup_reference(_command_id, _final_link, false, _finals), do: []
 
-  defp dedup_reference(command_id, final_link, from, finals) do
-    prior =
-      Enum.find(finals, fn link ->
-        link.seq != final_link.seq and Identity.external(link.payload.receipt_id) == from
-      end)
+  defp dedup_reference(command_id, %{payload: %Receipt{} = final} = final_link, true, finals) do
+    from = Map.get(final.metadata, :deduplicated_from_receipt_id)
+    from_id = id_value(from)
+    from_cmd = Map.get(final.metadata, :deduplicated_from_command_id)
+    from_cmd_id = id_value(from_cmd)
+    final_actuation = id_value(final.actuation_id)
 
-    cond do
-      prior == nil ->
-        [
-          fail(
-            :replay_receipt_missing,
-            command_id,
-            "deduplicated from receipt #{inspect(from)}, which the chain does not carry"
-          )
-        ]
+    if not (is_binary(from_id) and from_id != "") do
+      [
+        fail(
+          :replay_receipt_missing,
+          command_id,
+          "deduplicated receipt lacks deduplicated_from_receipt_id (#{inspect(from)})"
+        )
+      ]
+    else
+      prior =
+        Enum.find(finals, fn link ->
+          link.seq != final_link.seq and id_value(link.payload.receipt_id) == from_id
+        end)
 
-      prior.seq > final_link.seq ->
-        [
-          fail(
-            :replay_receipt_order_violation,
-            command_id,
-            "deduplicated receipt precedes its prior receipt #{from}"
-          )
-        ]
+      cond do
+        prior == nil ->
+          [
+            fail(
+              :replay_receipt_missing,
+              command_id,
+              "deduplicated from receipt #{inspect(from_id)}, which the chain does not carry"
+            )
+          ]
 
-      prior.payload.actuation_id != final_link.payload.actuation_id ->
-        [
-          fail(
-            :replay_identity_divergence,
-            command_id,
-            "deduplicated receipt names a different actuation than its prior #{from}"
-          )
-        ]
+        match?(%{metadata: %{outcome: :deduplicated}}, prior.payload) ->
+          [
+            fail(
+              :replay_receipt_missing,
+              command_id,
+              "deduplicated from receipt #{from_id}, which is itself deduplicated"
+            )
+          ]
 
-      true ->
-        []
+        prior.payload.terminal_status not in [:executed, :reconciled] ->
+          [
+            fail(
+              :replay_receipt_missing,
+              command_id,
+              "deduplicated from receipt #{from_id}, whose terminal_status is #{inspect(prior.payload.terminal_status)}"
+            )
+          ]
+
+        final.terminal_status not in [:executed, :reconciled] or
+            final.terminal_status != prior.payload.terminal_status ->
+          [
+            fail(
+              :replay_identity_divergence,
+              command_id,
+              "deduplicated receipt terminal_status #{inspect(final.terminal_status)} disagrees with prior #{from_id} (#{inspect(prior.payload.terminal_status)})"
+            )
+          ]
+
+        prior.seq > final_link.seq ->
+          [
+            fail(
+              :replay_receipt_order_violation,
+              command_id,
+              "deduplicated receipt precedes its prior receipt #{from_id}"
+            )
+          ]
+
+        not (is_integer(prior.payload.logical_clock) and is_integer(final.logical_clock) and
+               prior.payload.logical_clock < final.logical_clock) ->
+          [
+            fail(
+              :replay_receipt_order_violation,
+              command_id,
+              "deduplicated receipt logical clock #{inspect(final.logical_clock)} is not after prior #{from_id} (#{inspect(prior.payload.logical_clock)})"
+            )
+          ]
+
+        not (is_binary(final_actuation) and final_actuation != "") or
+            final_actuation != id_value(prior.payload.actuation_id) ->
+          [
+            fail(
+              :replay_identity_divergence,
+              command_id,
+              "deduplicated receipt names a different actuation than its prior #{from_id}"
+            )
+          ]
+
+        from_cmd_id not in [nil, ""] and from_cmd_id != id_value(prior.payload.command_id) ->
+          [
+            fail(
+              :replay_identity_divergence,
+              command_id,
+              "deduplicated receipt names command #{inspect(from_cmd_id)}, prior #{from_id} is #{inspect(id_value(prior.payload.command_id))}"
+            )
+          ]
+
+        true ->
+          []
+      end
     end
   end
 
@@ -839,13 +1049,17 @@ defmodule AshA2A.Receipt.OfflineReplay do
       prepared = first(by_kind["prepared"])
       final = first(by_kind["final"])
 
-      with %{payload: %Receipt{}} <- prepared,
-           %{payload: %Receipt{terminal_status: :executed} = receipt} <- final,
-           false <- match?(%{metadata: %{outcome: :deduplicated}}, receipt),
-           true <- declared?(receipt) do
-        [{id_value(receipt.actuation_id), command_id}]
-      else
-        _ -> []
+      case {prepared, final} do
+        {%{payload: %Receipt{}}, %{payload: %Receipt{terminal_status: status} = receipt}}
+        when status in [:executed, :reconciled] ->
+          if not match?(%{metadata: %{outcome: :deduplicated}}, receipt) and declared?(receipt) do
+            [{id_value(receipt.actuation_id), command_id}]
+          else
+            []
+          end
+
+        {_other_prepared, _other_final} ->
+          []
       end
     end)
     |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
@@ -864,11 +1078,11 @@ defmodule AshA2A.Receipt.OfflineReplay do
     end)
   end
 
-  defp declared?(%Receipt{
-         actuation_id: %Identity{value: a},
-         idempotency_key: %Identity{value: i}
-       }),
-       do: a != i
+  defp declared?(%Receipt{actuation_id: actuation_id, idempotency_key: idempotency_key}) do
+    a = id_value(actuation_id)
+    i = id_value(idempotency_key)
+    not is_nil(a) and a != "" and not is_nil(i) and i != "" and a != i
+  end
 
   defp declared?(_), do: false
 
@@ -896,24 +1110,33 @@ defmodule AshA2A.Receipt.OfflineReplay do
     end
   end
 
-  defp basis_root_checks(manifest, rec, anchor) do
+  defp basis_root_checks(manifest, rec, anchor, allow_unanchored?) do
     [
       check(
         "basis_root",
-        rec.basis_root == manifest["basis_root"],
+        hash_equals?(rec.basis_root, manifest["basis_root"]),
         :replay_root_divergence,
         "reconstructed basis root #{rec.basis_root}, manifest #{manifest["basis_root"]}"
       )
     ] ++
       case anchor.basis_root do
-        nil ->
+        nil when allow_unanchored? ->
           []
+
+        nil ->
+          [
+            failed(
+              "anchor_basis_root",
+              :replay_root_divergence,
+              "missing required :basis_root anchor (pass allow_unanchored: true to verify unanchored)"
+            )
+          ]
 
         root ->
           [
             check(
               "anchor_basis_root",
-              root == rec.basis_root,
+              hash_equals?(root, rec.basis_root),
               :replay_root_divergence,
               "anchored basis root #{root}, reconstructed #{rec.basis_root}"
             )
@@ -978,7 +1201,7 @@ defmodule AshA2A.Receipt.OfflineReplay do
   @spec replay(Path.t(), keyword()) :: {:ok, map()}
   def replay(dir, opts \\ []) when is_binary(dir) do
     dir = Path.expand(dir)
-    anchor_opts = Keyword.take(opts, [:link_root, :basis_root])
+    anchor_opts = Keyword.take(opts, [:link_root, :basis_root, :allow_empty, :allow_unanchored])
     started = System.monotonic_time(:microsecond)
     parent = self()
     ref = make_ref()
@@ -1003,8 +1226,8 @@ defmodule AshA2A.Receipt.OfflineReplay do
         {^ref, verdict, verify_us, memory} ->
           {verdict, verify_us, memory}
 
-        {:DOWN, ^monitor, :process, ^pid, reason} ->
-          {crash_verdict(dir, "replay process exited: #{inspect(reason)}"), nil, 0}
+        {:DOWN, ^monitor, :process, ^pid, _reason} ->
+          {crash_verdict(dir, "replay process exited"), nil, 0}
       after
         Keyword.get(opts, :timeout_ms, 300_000) ->
           Process.exit(pid, :kill)
@@ -1031,9 +1254,14 @@ defmodule AshA2A.Receipt.OfflineReplay do
   defp safe_verify(dir, opts) do
     verify_chain(dir, opts)
   rescue
-    exception -> crash_verdict(dir, Exception.format(:error, exception, __STACKTRACE__))
+    exception ->
+      crash_verdict(
+        dir,
+        "replay exception: #{inspect(exception.__struct__, limit: 5, printable_limit: 64)}"
+      )
   catch
-    kind, reason -> crash_verdict(dir, "#{kind}: #{inspect(reason)}")
+    kind, _reason ->
+      crash_verdict(dir, "replay caught #{inspect(kind, limit: 5, printable_limit: 64)}")
   end
 
   defp process_memory(pid) do
@@ -1044,14 +1272,20 @@ defmodule AshA2A.Receipt.OfflineReplay do
   end
 
   defp start_sampler(read) do
-    spawn(fn -> sample(read, read.()) end)
+    caller = self()
+
+    spawn(fn ->
+      mref = Process.monitor(caller)
+      sample(read, read.(), caller, mref)
+    end)
   end
 
-  defp sample(read, peak) do
+  defp sample(read, peak, caller, mref) do
     receive do
       {:stop, from, ref} -> send(from, {ref, max(peak, read.())})
+      {:DOWN, ^mref, :process, ^caller, _} -> :ok
     after
-      1 -> sample(read, max(peak, read.()))
+      1 -> sample(read, max(peak, read.()), caller, mref)
     end
   end
 
@@ -1092,18 +1326,28 @@ defmodule AshA2A.Receipt.OfflineReplay do
     {uptime_ms, _} = :erlang.statistics(:wall_clock)
     baseline = :erlang.memory(:total)
     sampler = start_sampler(fn -> :erlang.memory(:total) end)
-    t0 = System.monotonic_time(:microsecond)
 
-    verdict =
-      case argv do
-        [dir, link_root, basis_root] ->
-          safe_verify(dir, link_root: link_root, basis_root: basis_root)
+    {verify_us, verdict} =
+      :timer.tc(fn ->
+        case argv do
+          [dir, link_root, basis_root] ->
+            safe_verify(dir, link_root: link_root, basis_root: basis_root)
 
-        other ->
-          crash_verdict("", "usage: main([dir, link_root, basis_root]), got #{inspect(other)}")
-      end
+          [dir, link_root, basis_root, "--allow-unanchored"] ->
+            safe_verify(dir,
+              link_root: link_root,
+              basis_root: basis_root,
+              allow_unanchored: true
+            )
 
-    verify_us = System.monotonic_time(:microsecond) - t0
+          other ->
+            crash_verdict(
+              "",
+              "usage: main([dir, link_root, basis_root]), got #{inspect(other, limit: 5, printable_limit: 64)}"
+            )
+        end
+      end)
+
     peak = stop_sampler(sampler)
 
     verdict
@@ -1145,12 +1389,14 @@ defmodule AshA2A.Receipt.OfflineReplay do
   @spec verify_fresh(Path.t(), keyword()) :: {:ok, map()}
   def verify_fresh(dir, opts \\ []) when is_binary(dir) do
     dir = Path.expand(dir)
+    anchor = anchor(opts)
+    allow_unanchored? = Keyword.get(opts, :allow_unanchored, false) == true
     started = System.monotonic_time(:microsecond)
     spawn_os_us = System.os_time(:microsecond)
 
     verdict =
       case spawn_fresh(dir, opts) do
-        {:ok, child} -> accept(child, dir, spawn_os_us)
+        {:ok, child} -> accept(child, dir, spawn_os_us, anchor, allow_unanchored?)
         {:error, reason, output} -> local_refusal(dir, [reason], output, nil)
       end
 
@@ -1171,6 +1417,11 @@ defmodule AshA2A.Receipt.OfflineReplay do
   defp spawn_fresh(dir, opts) do
     with {:ok, elixir} <- elixir_executable(opts),
          {:ok, paths} <- code_paths(opts) do
+      allow_unanchored_args =
+        if Keyword.get(opts, :allow_unanchored, false) == true,
+          do: ["--allow-unanchored"],
+          else: []
+
       args =
         Enum.flat_map(paths, &["-pa", &1]) ++
           [
@@ -1180,7 +1431,7 @@ defmodule AshA2A.Receipt.OfflineReplay do
             dir,
             Keyword.get(opts, :link_root) || "-",
             Keyword.get(opts, :basis_root) || "-"
-          ]
+          ] ++ allow_unanchored_args
 
       port =
         Port.open({:spawn_executable, elixir}, [
@@ -1215,21 +1466,27 @@ defmodule AshA2A.Receipt.OfflineReplay do
         collect(port, os_pid, [acc, data], size + byte_size(data), deadline)
 
       {^port, {:data, _data}} ->
-        collect(port, os_pid, acc, size, deadline)
+        terminate_port(port, os_pid)
+        {:error, "replay_crashed:output_limit_exceeded", IO.iodata_to_binary(acc)}
 
       {^port, {:exit_status, status}} ->
         {:ok, %{output: IO.iodata_to_binary(acc), exit_status: status, os_pid: os_pid}}
     after
       remaining ->
-        if os_pid, do: System.cmd("kill", ["-9", Integer.to_string(os_pid)])
-
-        try do
-          Port.close(port)
-        catch
-          _, _ -> :ok
-        end
-
+        terminate_port(port, os_pid)
         {:error, "replay_crashed:fresh_process_timeout", IO.iodata_to_binary(acc)}
+    end
+  end
+
+  defp terminate_port(port, os_pid) do
+    if os_pid, do: System.cmd("kill", ["-9", Integer.to_string(os_pid)])
+
+    try do
+      if Port.info(port) != nil, do: Port.close(port)
+    catch
+      :error, :badarg -> :ok
+      :exit, _reason -> :ok
+      :throw, _reason -> :ok
     end
   end
 
@@ -1246,51 +1503,80 @@ defmodule AshA2A.Receipt.OfflineReplay do
         {:ok, paths}
 
       :error ->
-        with {:ok, path} <- AshA2A.BeamFile.path(__MODULE__),
-             lib = path |> List.to_string() |> Path.dirname() |> Path.dirname() |> Path.dirname(),
-             [_ | _] = paths <- Path.wildcard(Path.join(lib, "*/ebin")) do
-          {:ok, Enum.sort(paths)}
-        else
-          _ -> {:error, "replay_fresh_process_unavailable:code_path", ""}
+        case AshA2A.BeamFile.path(__MODULE__) do
+          {:ok, path} ->
+            lib = path |> List.to_string() |> Path.dirname() |> Path.dirname() |> Path.dirname()
+
+            case Path.wildcard(Path.join(lib, "*/ebin")) do
+              [_ | _] = paths ->
+                {:ok, Enum.sort(paths)}
+
+              [] ->
+                {:error, "replay_fresh_process_unavailable:code_path",
+                 "no ebin directories found under #{lib}"}
+            end
+
+          {:error, reason} ->
+            {:error, "replay_fresh_process_unavailable:code_path", inspect(reason)}
         end
     end
   end
 
-  defp accept(%{output: output, exit_status: status, os_pid: os_pid}, dir, spawn_os_us) do
-    with {:ok, json} <- marker_line(output),
-         {:ok, %{"schema" => @schema, "outcome" => outcome} = verdict}
-         when outcome in ["verified", "refused"] <- JSON.decode(json) do
-      child = %{"os_pid" => os_pid, "exit_status" => status}
-      child_m = verdict["child_measurements"] || %{}
+  defp accept(
+         %{output: output, exit_status: status, os_pid: os_pid},
+         dir,
+         spawn_os_us,
+         anchor,
+         allow_unanchored?
+       ) do
+    child = %{"os_pid" => os_pid, "exit_status" => status}
+    expected = %{dir: dir, anchor: anchor, allow_unanchored?: allow_unanchored?}
 
-      measurements = %{
-        "verify_us" => child_m["verify_us"],
-        "startup_us" =>
-          is_integer(child_m["main_entered_os_us"]) &&
-            child_m["main_entered_os_us"] - spawn_os_us,
-        "vm_uptime_at_main_ms" => child_m["vm_uptime_at_main_ms"],
-        "peak_vm_total_bytes" => child_m["peak_vm_total_bytes"],
-        "baseline_vm_total_bytes" => child_m["baseline_vm_total_bytes"]
-      }
+    case marker_line(output) do
+      {:ok, json} ->
+        case JSON.decode(json) do
+          {:ok, %{"schema" => @schema, "outcome" => outcome} = verdict}
+          when outcome in ["verified", "refused"] ->
+            accept_verdict(verdict, child, os_pid, status, spawn_os_us, expected)
 
-      verdict = verdict |> Map.put("child", child) |> Map.put("measurements", measurements)
+          {:ok, _unexpected_verdict} ->
+            local_refusal(dir, ["replay_crashed:no_verdict"], output, child)
 
-      case local_acceptance(verdict, os_pid, status) do
-        [] ->
-          Map.put(verdict, "fresh_process_accepted", true)
+          {:error, _decode_error} ->
+            local_refusal(dir, ["replay_crashed:no_verdict"], output, child)
+        end
 
-        reasons ->
-          verdict
-          |> Map.put("outcome", "refused")
-          |> Map.put("reasons", reasons ++ List.wrap(verdict["reasons"]))
-          |> Map.put("fresh_process_accepted", false)
-      end
-    else
-      _ ->
-        local_refusal(dir, ["replay_crashed:no_verdict"], output, %{
-          "os_pid" => os_pid,
-          "exit_status" => status
-        })
+      :error ->
+        local_refusal(dir, ["replay_crashed:no_verdict"], output, child)
+    end
+  end
+
+  defp accept_verdict(verdict, child, os_pid, status, spawn_os_us, expected) do
+    child_m = verdict["child_measurements"] || %{}
+
+    measurements = %{
+      "verify_us" => child_m["verify_us"],
+      "startup_us" =>
+        case child_m["main_entered_os_us"] do
+          entered when is_integer(entered) -> entered - spawn_os_us
+          _ -> nil
+        end,
+      "vm_uptime_at_main_ms" => child_m["vm_uptime_at_main_ms"],
+      "peak_vm_total_bytes" => child_m["peak_vm_total_bytes"],
+      "baseline_vm_total_bytes" => child_m["baseline_vm_total_bytes"]
+    }
+
+    verdict = verdict |> Map.put("child", child) |> Map.put("measurements", measurements)
+
+    case local_acceptance(verdict, os_pid, status, expected) do
+      [] ->
+        Map.put(verdict, "fresh_process_accepted", true)
+
+      reasons ->
+        verdict
+        |> Map.put("outcome", "refused")
+        |> Map.put("reasons", reasons ++ List.wrap(verdict["reasons"]))
+        |> Map.put("fresh_process_accepted", false)
     end
   end
 
@@ -1298,15 +1584,20 @@ defmodule AshA2A.Receipt.OfflineReplay do
     output
     |> String.split("\n")
     |> Enum.filter(&String.starts_with?(&1, @marker))
-    |> List.last()
     |> case do
-      nil -> :error
-      line -> {:ok, String.replace_prefix(line, @marker, "")}
+      [line] -> {:ok, line |> String.replace_prefix(@marker, "") |> String.trim_trailing("\r")}
+      _ -> :error
     end
   end
 
-  defp local_acceptance(verdict, os_pid, status) do
-    process = verdict["process"] || %{}
+  defp local_acceptance(verdict, os_pid, status, %{
+         dir: dir,
+         anchor: anchor,
+         allow_unanchored?: allow_unanchored?
+       }) do
+    process = if is_map(verdict["process"]), do: verdict["process"], else: %{}
+    chain = if is_map(verdict["chain"]), do: verdict["chain"], else: %{}
+    verified? = verdict["outcome"] == "verified"
 
     [
       status != 0 && "replay_process_not_fresh:exit_status:#{status}",
@@ -1314,10 +1605,29 @@ defmodule AshA2A.Receipt.OfflineReplay do
       (os_pid == nil or process["os_pid"] != Integer.to_string(os_pid)) &&
         "replay_process_not_fresh:os_pid_unbound",
       process["ash_a2a_started"] != false && "replay_process_not_fresh:ash_a2a_started",
-      process["do_boundary_loaded"] != false && "replay_consequence_boundary_loaded"
+      process["do_boundary_loaded"] != false && "replay_consequence_boundary_loaded",
+      chain["dir"] != dir && "replay_process_not_fresh:chain_dir_mismatch",
+      (verified? and
+         not anchor_root_matches?(
+           chain["reconstructed_link_root"],
+           anchor.link_root,
+           allow_unanchored?
+         )) && "replay_root_divergence:anchor_link_root_mismatch",
+      (verified? and
+         not anchor_root_matches?(
+           chain["reconstructed_basis_root"],
+           anchor.basis_root,
+           allow_unanchored?
+         )) && "replay_root_divergence:anchor_basis_root_mismatch"
     ]
     |> Enum.filter(&is_binary/1)
   end
+
+  defp anchor_root_matches?(_reconstructed, nil, true), do: true
+  defp anchor_root_matches?(_reconstructed, nil, false), do: false
+
+  defp anchor_root_matches?(reconstructed, expected, _allow_unanchored?),
+    do: hash_equals?(reconstructed, expected)
 
   defp local_refusal(dir, reasons, output, child) do
     %{

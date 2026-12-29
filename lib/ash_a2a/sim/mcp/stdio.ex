@@ -251,8 +251,9 @@ if Code.ensure_loaded?(Bandit) do
 
               try do
                 if reply, do: write.(reply)
-              catch
-                _kind, _reason -> :ok
+              rescue
+                e in [Jason.EncodeError, Protocol.UndefinedError] ->
+                  write.(Server.internal_error(request_id(message), Exception.message(e)))
               end
             end)
 

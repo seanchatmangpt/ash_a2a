@@ -66,7 +66,7 @@ defmodule AshA2A.SA2A.Conformance.Context do
         Application.get_env(:ash_a2a, :receipt_binding_key)
 
     if is_binary(key),
-      do: {AshA2A.ConsequenceKernel.KeyCustody.HmacSha256, [key: key]},
+      do: {AshA2A.ConsequenceKernel.KeyCustody.HmacSha512, [key: key]},
       else: nil
   end
 end

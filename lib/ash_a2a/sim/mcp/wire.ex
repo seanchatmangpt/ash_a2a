@@ -477,9 +477,21 @@ if Code.ensure_loaded?(Bandit) do
            {number, ""} when number in 1..65_535 <- Integer.parse(port) do
         {:ok, host, number}
       else
-        _ -> {:error, "gRPC target #{inspect(target)} is not host:port"}
+        [_single] ->
+          invalid_target(target)
+
+        [_first, _second, _third | _rest] ->
+          invalid_target(target)
+
+        :error ->
+          invalid_target(target)
+
+        {_number, _rest} ->
+          invalid_target(target)
       end
     end
+
+    defp invalid_target(target), do: {:error, "gRPC target #{inspect(target)} is not host:port"}
 
     defp grpc_raw(host, port, target, path, headers, payload, timeout, opts) do
       body =

@@ -205,13 +205,10 @@ defmodule AshA2A.Telemetry.CastleOcel do
 
   defp normalise_refusal_code(_event_name, _), do: nil
 
-  defp maybe_put_refusal_class(attrs, "refused_observation", standing, refusal_code) do
-    Map.put(attrs, "refusal_class", Atom.to_string(standing))
-    |> Map.put("refusal_code", refusal_code)
-  end
-
-  defp maybe_put_refusal_class(attrs, "ggen_sync_observed", standing, refusal_code) do
-    Map.put(attrs, "refusal_class", Atom.to_string(standing))
+  defp maybe_put_refusal_class(attrs, event_name, standing, refusal_code)
+       when event_name in ["refused_observation", "ggen_sync_observed"] do
+    attrs
+    |> Map.put("refusal_class", Atom.to_string(standing))
     |> Map.put("refusal_code", refusal_code)
   end
 

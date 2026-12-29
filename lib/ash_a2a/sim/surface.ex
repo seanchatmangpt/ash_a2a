@@ -168,9 +168,10 @@ if Code.ensure_loaded?(Bandit) do
               call -> {call, nil}
             end
 
-          with {:dispatch, _, [{:=, _, [{:%{}, _, fields}, _]} | _]} <- call,
-               path when is_list(path) <- Keyword.get(fields, :path_info),
-               false <- match?({:method_not_allowed, _, _}, body) do
+          with {:call, {:dispatch, _, [{:=, _, [{:%{}, _, fields}, _]} | _]}} <- {:call, call},
+               {:path, path} when is_list(path) <- {:path, Keyword.get(fields, :path_info)},
+               {:method_not_allowed, false} <-
+                 {:method_not_allowed, match?({:method_not_allowed, _, _}, body)} do
             calls = if guard, do: guard_calls.(guard), else: []
             path_label = render.(Enum.map(path, &segment.(&1, guard)), calls)
 
@@ -197,7 +198,11 @@ if Code.ensure_loaded?(Bandit) do
 
             {node, acc ++ Enum.map(methods, &(&1 <> " " <> path_label))}
           else
-            _ -> {node, acc}
+            {:call, {fun, _meta, _args}} when fun != :dispatch -> {node, acc}
+            {:call, {:dispatch, _meta, _args}} -> {node, acc}
+            {:path, nil} -> {node, acc}
+            {:path, non_list} when not is_list(non_list) -> {node, acc}
+            {:method_not_allowed, true} -> {node, acc}
           end
 
         node, acc ->

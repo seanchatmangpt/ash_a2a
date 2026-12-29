@@ -30,7 +30,8 @@ defmodule AshA2A.A2ATransport.PushConfigRPC do
   @max_credentials 2048
   @max_schemes 8
   alias AshA2A.A2ATransport
-  alias AshA2A.A2ATransport.{PushConfigStore, PushDelivery, WebhookPolicy}
+  alias AshA2A.A2ATransport.{Ownership, PushConfigStore, PushDelivery, WebhookPolicy}
+  alias AshA2A.Genesis.Ingress
 
   @doc "Dispatches one push-config method; returns a JSON-RPC response map."
   @spec handle(String.t(), map(), term(), map()) :: map()
@@ -71,7 +72,8 @@ defmodule AshA2A.A2ATransport.PushConfigRPC do
     # (task ids are already globally unique per transport). It is ignored here.
     with {:ok, task_id} <- fetch_string(params, "taskId"),
          {:ok, raw, flat?} <- config_source(params),
-         :ok <- task_exists(ctx, task_id),
+         {:ok, task} <- task_exists(ctx, task_id),
+         :ok <- check_affordance(ctx, task, "tasks/pushNotificationConfig/set"),
          {:ok, config} <- build(task_id, raw, ctx.push_opts, request_version(ctx)),
          {:ok, stored} <- store_put(ctx, config) do
       {:ok, encode(stored, flat?)}
@@ -80,7 +82,7 @@ defmodule AshA2A.A2ATransport.PushConfigRPC do
 
   defp run("tasks/pushNotificationConfig/get", params, ctx) do
     with {:ok, task_id, config_id, v1?} <- address(params),
-         :ok <- task_exists(ctx, task_id) do
+         {:ok, _task} <- task_exists(ctx, task_id) do
       case PushConfigStore.get(store(ctx), task_id, config_id) do
         {:ok, config} -> {:ok, encode(config, v1? or v1_wire?(ctx))}
         # Spec 3.1.8: a config that does not exist is `TaskNotFoundError`.
@@ -94,7 +96,7 @@ defmodule AshA2A.A2ATransport.PushConfigRPC do
   # (`pageSize`/`pageToken` present) or `ctx.wire == :v1`.
   defp run("tasks/pushNotificationConfig/list", params, ctx) do
     with {:ok, task_id, _config_id, v1?} <- address(params),
-         :ok <- task_exists(ctx, task_id) do
+         {:ok, _task} <- task_exists(ctx, task_id) do
       configs = ctx |> store() |> PushConfigStore.list(task_id)
       flat? = v1? or v1_wire?(ctx)
 
@@ -124,14 +126,20 @@ defmodule AshA2A.A2ATransport.PushConfigRPC do
     with {:ok, task_id, config_id, _v1?} <- address(params),
          {:ok, config_id} <-
            fetch_string(%{"pushNotificationConfigId" => config_id}, "pushNotificationConfigId"),
-         :ok <- task_exists(ctx, task_id) do
+         {:ok, task} <- task_exists(ctx, task_id),
+         :ok <- check_affordance(ctx, task, "tasks/pushNotificationConfig/delete") do
       # Idempotent per TCK PUSH-DEL-002: deleting an already-deleted (or
       # never-existing) config answers success, never an error. The unknown
       # *task* refusal above is unchanged — that is an addressing failure,
       # not a delete outcome.
-      _ = PushConfigStore.delete(store(ctx), task_id, config_id)
-      # `google.protobuf.Empty`, whose ProtoJSON is `{}` (not `null`).
-      {:ok, %{}}
+      case PushConfigStore.delete(store(ctx), task_id, config_id) do
+        status when status in [:ok, :error] ->
+          # `google.protobuf.Empty`, whose ProtoJSON is `{}` (not `null`).
+          {:ok, %{}}
+
+        {:error, :store_unavailable} ->
+          {:error, Error.internal_error("push config store unavailable")}
+      end
     end
   end
 
@@ -207,12 +215,14 @@ defmodule AshA2A.A2ATransport.PushConfigRPC do
 
   defp page_size(nil), do: {:ok, nil}
   defp page_size(n) when is_integer(n) and n > 0, do: {:ok, n}
-  defp page_size(n) when is_integer(n), do: {:ok, nil}
+
+  defp page_size(n) when is_integer(n),
+    do: {:error, Error.invalid_params("\"pageSize\" must be a positive integer")}
 
   defp page_size(s) when is_binary(s) do
     case Integer.parse(s) do
       {n, ""} when n > 0 -> {:ok, n}
-      {_, ""} -> {:ok, nil}
+      {_, ""} -> {:error, Error.invalid_params("\"pageSize\" must be a positive integer")}
       _ -> {:error, Error.invalid_params("\"pageSize\" must be an integer")}
     end
   end
@@ -227,11 +237,16 @@ defmodule AshA2A.A2ATransport.PushConfigRPC do
          {offset, ""} when offset >= 0 <- Integer.parse(bin) do
       {:ok, offset}
     else
-      _ -> {:error, Error.invalid_params("\"pageToken\" is not a valid page token")}
+      :error -> invalid_page_token()
+      {offset, ""} when is_integer(offset) and offset < 0 -> invalid_page_token()
+      {offset, rest} when is_integer(offset) and is_binary(rest) and rest != "" ->
+        invalid_page_token()
     end
   end
 
-  defp decode_page_token(_),
+  defp decode_page_token(_), do: invalid_page_token()
+
+  defp invalid_page_token,
     do: {:error, Error.invalid_params("\"pageToken\" is not a valid page token")}
 
   defp build(task_id, raw, push_opts, default_version) when is_map(raw) do
@@ -268,7 +283,7 @@ defmodule AshA2A.A2ATransport.PushConfigRPC do
         {:ok, AshA2A.Protocol.Version.normalize(default || "1.0")}
 
       v when is_binary(v) ->
-        if v =~ ~r/\A\s*\d+\.\d+/,
+        if v =~ ~r/\A\s*\d{1,4}\.\d{1,4}(?:\.\d{1,4})?\s*\z/,
           do: {:ok, AshA2A.Protocol.Version.normalize(v)},
           else: {:error, Error.invalid_params("\"protocolVersion\" must be Major.Minor")}
 
@@ -318,7 +333,7 @@ defmodule AshA2A.A2ATransport.PushConfigRPC do
   # Fail at set time, not silently unauthenticated at delivery: mTLS is refused
   # with its own typed error; any scheme PushDelivery cannot render is refused;
   # a sendable scheme needs credentials to send.
-  defp sendable_scheme(list, _creds) do
+  defp sendable_scheme(list, creds) do
     kinds = Enum.map(list, &PushDelivery.classify_scheme/1)
 
     cond do
@@ -333,7 +348,14 @@ defmodule AshA2A.A2ATransport.PushConfigRPC do
         {:error,
          Error.invalid_params(%{
            "code" => "refused_push_auth_scheme",
-           "detail" => "no supported authentication scheme in #{inspect(list)}"
+           "detail" => "no supported authentication scheme in #{Enum.join(list, ", ")}"
+         })}
+
+      not (is_binary(creds) and creds != "") ->
+        {:error,
+         Error.invalid_params(%{
+           "code" => "refused_push_auth_credentials",
+           "detail" => "\"authentication.credentials\" is required for #{Enum.join(list, ", ")}"
          })}
 
       true ->
@@ -408,16 +430,95 @@ defmodule AshA2A.A2ATransport.PushConfigRPC do
   # Owner-scoped: a task the verified caller does not own is -32001, exactly
   # like a missing one (see AshA2A.A2ATransport.Ownership).
   defp task_exists(ctx, task_id) do
-    case AshA2A.A2ATransport.Ownership.fetch_strict(
-           ctx.agent,
-           task_id,
-           Map.get(ctx, :principal, :anonymous)
-         ) do
-      {:ok, _} -> :ok
+    result =
+      case Map.fetch(ctx, :principal) do
+        {:ok, p} when not is_nil(p) -> Ownership.fetch_strict(ctx.agent, task_id, p)
+        _ -> {:error, :not_found}
+      end
+
+    case result do
+      {:ok, task} -> {:ok, task}
       {:error, :unavailable} -> {:error, Error.internal_error("agent unavailable")}
       {:error, _} -> {:error, Error.task_not_found()}
     end
   end
+
+  # Opt-in 0xE847 affordance/post-terminal guard for state-mutating push
+  # operations when the caller context supplies `:pinned_affordances` or
+  # `:affordance`.
+  defp check_affordance(ctx, task, method) do
+    state = task_state(task)
+
+    with :ok <- check_pinned_affordances(ctx, state, method),
+         :ok <- check_explicit_affordance(ctx, state, method) do
+      :ok
+    else
+      {:error, :"0xE847"} ->
+        {:error,
+         Error.invalid_params(%{
+           "code" => "0xE847",
+           "detail" => "affordance divergence or post-terminal task state"
+         })}
+    end
+  end
+
+  defp check_pinned_affordances(ctx, state, method) do
+    case Map.get(ctx, :pinned_affordances) do
+      nil ->
+        :ok
+
+      pinned_affordances ->
+        action =
+          case Map.get(ctx, :affordance) do
+            %{action: act} -> act
+            _ -> method
+          end
+
+        Ingress.check_affordance(pinned_affordances, %{action: action, task_state: state})
+    end
+  end
+
+  defp check_explicit_affordance(%{affordance: nil}, _state, _method), do: :ok
+
+  defp check_explicit_affordance(
+         %{affordance: %{pinned: pinned, presented: presented}},
+         state,
+         _method
+       ) do
+    Ingress.check_affordance(pinned, %{presented: presented, task_state: state})
+  end
+
+  defp check_explicit_affordance(
+         %{affordance: %{pinned_affordances: pinned_affordances} = aff},
+         state,
+         method
+       ) do
+    Ingress.check_affordance(pinned_affordances, %{
+      action: Map.get(aff, :action, method),
+      task_state: state
+    })
+  end
+
+  defp check_explicit_affordance(
+         %{pinned_affordances: pa, affordance: %{action: _act}},
+         _state,
+         _method
+       )
+       when not is_nil(pa),
+       do: :ok
+
+  defp check_explicit_affordance(%{affordance: {pinned, presented}}, state, _method) do
+    Ingress.check_affordance(pinned, %{presented: presented, task_state: state})
+  end
+
+  defp check_explicit_affordance(%{affordance: other}, state, _method) do
+    Ingress.check_affordance(other, %{task_state: state})
+  end
+
+  defp check_explicit_affordance(_ctx, _state, _method), do: :ok
+
+  defp task_state(%{status: %{state: state}}) when is_atom(state), do: state
+  defp task_state(_), do: nil
 
   # Two request shapes address a config. The v1 messages
   # (`GetTaskPushNotificationConfigRequest` and friends) carry the task in
@@ -428,6 +529,12 @@ defmodule AshA2A.A2ATransport.PushConfigRPC do
        when is_binary(task_id) and task_id != "" and
               not is_map_key(params, "pushNotificationConfigId"),
        do: {:ok, task_id, params["id"], true}
+
+  defp address(%{"id" => id, "taskId" => task_id} = params)
+       when is_map_key(params, "pushNotificationConfigId") and
+              not is_nil(id) and not is_nil(task_id) and id != task_id do
+    {:error, Error.invalid_params("\"id\" and \"taskId\" must match when both are provided")}
+  end
 
   defp address(params) do
     with {:ok, task_id} <- task_id(params),

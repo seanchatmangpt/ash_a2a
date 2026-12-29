@@ -6,12 +6,19 @@ defmodule AshA2A.ConsequenceKernel.IdentityGuard do
   @moduledoc false
 
   def admit(%{
-        request_id: "sha256:" <> r,
-        effect_id: "sha256:" <> e,
-        subject_digest: "sha256:" <> s
+        request_id: "sha512:" <> r,
+        effect_id: "sha512:" <> e,
+        subject_digest: "sha512:" <> s
       })
-      when byte_size(r) == 64 and byte_size(e) == 64 and byte_size(s) == 64,
-      do: :ok
+      when byte_size(r) == 128 and byte_size(e) == 128 and byte_size(s) == 128 do
+    if lower_hex?(r) and lower_hex?(e) and lower_hex?(s) do
+      :ok
+    else
+      {:error, :prepared_record_identity_mismatch}
+    end
+  end
 
   def admit(_), do: {:error, :prepared_record_identity_mismatch}
+
+  defp lower_hex?(bin) when is_binary(bin), do: Regex.match?(~r/\A[0-9a-f]{128}\z/, bin)
 end

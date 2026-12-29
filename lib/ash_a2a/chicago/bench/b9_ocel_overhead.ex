@@ -268,7 +268,7 @@ defmodule AshA2A.Chicago.Bench.B9OcelOverhead do
         &(&1.type == "brce.commit" and &1.attributes["outcome"] == "committed")
       )
     else
-      _ -> 0
+      {:error, _reason} -> 0
     end
   end
 

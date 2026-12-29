@@ -215,7 +215,7 @@ defmodule AshA2A.StandingBinding do
     with {:ok, o} <- Map.fetch(@levels, observed), {:ok, r} <- Map.fetch(@levels, required) do
       if o >= r, do: :ok, else: {:error, {:standing_below_required, observed, required}}
     else
-      _ -> {:error, {:unknown_standing, observed}}
+      :error -> {:error, {:unknown_standing, observed}}
     end
   end
 

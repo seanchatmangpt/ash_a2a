@@ -42,6 +42,7 @@ defmodule AshA2A.Genesis.DigestCanon do
 
   @hex_format ~r/\A[0-9a-f]{128}\z/
   @b64url_format ~r/\A[A-Za-z0-9_-]{86}\z/
+  @zero_raw <<0::size(512)>>
 
   @typedoc "A raw SHA-512 digest: exactly 64 bytes."
   @type raw_digest :: <<_::512>>
@@ -69,12 +70,12 @@ defmodule AshA2A.Genesis.DigestCanon do
   equality is the canonicalization law this module pins.
 
       iex> {:ok, raw} = AshA2A.Genesis.DigestCanon.decode(
-      ...>   "ni:///sha-512;" <> String.duplicate("A", 86))
+      ...>   "ni:///sha-512;" <> String.duplicate("AAAB", 21) <> "AA")
       iex> byte_size(raw)
       64
 
-      iex> AshA2A.Genesis.DigestCanon.decode(String.duplicate("0", 128)) ==
-      ...> {:ok, <<0::size(512)>>}
+      iex> AshA2A.Genesis.DigestCanon.decode(String.duplicate("ab", 64)) ==
+      ...> {:ok, :binary.copy(<<0xAB>>, 64)}
       true
 
       iex> {:error, {:malformed_digest, bad}} = AshA2A.Genesis.DigestCanon.decode("zz")
@@ -86,8 +87,10 @@ defmodule AshA2A.Genesis.DigestCanon do
   @spec decode(term()) :: {:ok, raw_digest()} | malformed_digest_refusal()
   def decode(input) when is_binary(input) and byte_size(input) == 128 do
     if Regex.match?(@hex_format, input) do
-      {:ok, raw} = Base.decode16(input, case: :lower)
-      {:ok, raw}
+      case Base.decode16(input, case: :lower) do
+        {:ok, @zero_raw} -> {:error, {:malformed_digest, input}}
+        {:ok, raw} -> {:ok, raw}
+      end
     else
       {:error, {:malformed_digest, input}}
     end
@@ -95,8 +98,20 @@ defmodule AshA2A.Genesis.DigestCanon do
 
   def decode(input) when is_binary(input) and byte_size(input) == @b64_body_bytes do
     if Regex.match?(@b64url_format, input) do
-      {:ok, raw} = Base.url_decode64(input, padding: false)
-      {:ok, raw}
+      case Base.url_decode64(input, padding: false) do
+        {:ok, @zero_raw} ->
+          {:error, {:malformed_digest, input}}
+
+        {:ok, raw} ->
+          if Base.url_encode64(raw, padding: false) == input do
+            {:ok, raw}
+          else
+            {:error, {:malformed_digest, input}}
+          end
+
+        :error ->
+          {:error, {:malformed_digest, input}}
+      end
     else
       {:error, {:malformed_digest, input}}
     end
@@ -121,16 +136,21 @@ defmodule AshA2A.Genesis.DigestCanon do
   Encodes raw 64-byte digest bytes into the canonical `ni:///sha-512;`
   86-char unpadded Base64url form.
 
-      iex> {:ok, "ni:///sha-512;" <> body} = AshA2A.Genesis.DigestCanon.encode_canon(<<0::size(512)>>)
+      iex> {:ok, "ni:///sha-512;" <> body} =
+      ...>   AshA2A.Genesis.DigestCanon.encode_canon(:binary.copy(<<0, 0, 1>>, 21) <> <<0>>)
       iex> String.length(body)
       86
 
 
   Returns `{:error, {:digest_byte_size, input}}` when the input is not
-  exactly 64 bytes.
+  exactly 64 bytes, or `{:error, {:malformed_digest, input}}` for the
+  all-zero digest.
   """
   @doc since: "26.12.15"
-  @spec encode_canon(term()) :: {:ok, ni_digest()} | digest_byte_size_refusal()
+  @spec encode_canon(term()) ::
+          {:ok, ni_digest()} | digest_byte_size_refusal() | malformed_digest_refusal()
+  def encode_canon(@zero_raw), do: {:error, {:malformed_digest, @zero_raw}}
+
   def encode_canon(raw) when is_binary(raw) and byte_size(raw) == 64 do
     {:ok, @ni_prefix <> Base.url_encode64(raw, padding: false)}
   end

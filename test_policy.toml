@@ -4,7 +4,8 @@ repo = "ash_a2a"
 enforcement = "fail_closed"
 
 [budgets]
-max_test_files = 24
+# Raised from 24 to 27 to admit foundry_contract_test.exs, verifiers_foundry_test.exs, and dfcm_revops_edge_test.exs
+max_test_files = 27
 max_suite_wall_clock_ms = 5000
 max_excluded_tests = 0
 max_skipped_tests = 0

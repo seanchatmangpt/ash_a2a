@@ -53,6 +53,8 @@ defmodule AshA2A.V27MembraneTest do
       key = sample_ni_key("req-2")
 
       base = %{
+        protocol: "mcp/2026-07-28",
+        method: "tasks/create",
         powl2_step: :draft,
         enabled_frontier: [:draft],
         idempotency_key: key,
@@ -63,7 +65,7 @@ defmodule AshA2A.V27MembraneTest do
       assert {:error, :"0xE898"} = V27Membrane.admit_call(Map.put(base, :protocol, "a2a/0.3.0"))
       assert {:error, :"0xE898"} = V27Membrane.admit_call(Map.put(base, :protocol, "mcp/2025-11-25"))
       assert {:error, :"0xE898"} = V27Membrane.admit_call(Map.put(base, :method, "notifications/progress"))
-      assert {:error, :"0xE549"} = V27Membrane.admit_call(Map.put(base, :contains_g_vault_triples, true))
+      assert {:error, :pccf_len_vault_spill} = V27Membrane.admit_call(Map.put(base, :contains_g_vault_triples, true))
       assert {:error, :"0xE885"} = V27Membrane.admit_call(Map.put(base, :gleif_elf, "bad"))
     end
   end
@@ -129,6 +131,293 @@ defmodule AshA2A.V27MembraneTest do
                V27Membrane.check_fiduciary_actuator(
                  %{actor_uri: "https://crowd.example.com/worker/1", irreducible?: true, bonded?: true},
                  roster
+               )
+    end
+  end
+
+  describe "negative-control Red Witnesses (non-map guards and refusal classification)" do
+    test "refuses non-map inputs to check_elicitation/1 with 0xE84B" do
+      assert {:error, {:"0xE84B", :OUT_OF_BAND_CREDENTIAL_LEAK}} =
+               V27Membrane.check_elicitation(nil)
+
+      assert {:error, {:"0xE84B", :OUT_OF_BAND_CREDENTIAL_LEAK}} =
+               V27Membrane.check_elicitation("bad")
+    end
+
+    test "refuses non-map inputs to check_fiduciary_actuator/2 with 0xE84A" do
+      assert {:error, {:"0xE84A", :UNVERIFIED_CROWD_ACTUATOR}} =
+               V27Membrane.check_fiduciary_actuator(nil, %{})
+
+      assert {:error, {:"0xE84A", :UNVERIFIED_CROWD_ACTUATOR}} =
+               V27Membrane.check_fiduciary_actuator("bad", %{})
+    end
+
+    test "classifies 0xE848..0xE84B and 0xE201 as non-:blocked_unknown in Semantic and ConsequenceKernel classifiers" do
+      for code <- [:"0xE848", :"0xE849", :"0xE84A", :"0xE84B", :"0xE201"] do
+        semantic_class = AshA2A.Semantic.Refusal.classify(code)
+        assert is_atom(semantic_class)
+        refute semantic_class == :blocked_unknown
+
+        assert {:ok, kernel_class} = AshA2A.ConsequenceKernel.RefusalCodes.classify(code)
+        assert is_atom(kernel_class)
+        refute kernel_class == :blocked_unknown
+      end
+    end
+  end
+
+  describe "admit_v27_envelope/2 unified 17-code membrane & Red Witnesses" do
+    defp valid_v27_envelope(overrides \\ %{}) do
+      obs_payload = "{\"observation\":\"clean\"}"
+      obs_digest = "ni:///sha-512;" <> Base.url_encode64(:crypto.hash(:sha512, obs_payload), padding: false)
+      pin_hex = String.duplicate("ab", 64)
+      proof_hex = "sha512:" <> String.duplicate("cd", 64)
+      att_ni = sample_ni_key("peer-attestation")
+      idem = sample_ni_key("v27-envelope-1")
+      pinned_form = %{"td" => "pinned-form"}
+
+      base = %{
+        protocol: "mcp/2026-07-28",
+        method: "tasks/create",
+        gleif_elf: "8888",
+        powl2_step: :draft,
+        enabled_frontier: [:draft],
+        idempotency_key: idem,
+        payload: %{amount: 100},
+        int_val: 1,
+        graph_reader: :ash_graphlaw,
+        graph: :G_DESIGN,
+        lease: %{
+          lease_id: "lease-v27-1",
+          current_epoch: 1,
+          expected_epoch: 1,
+          new_epoch: 2
+        },
+        red_witness: %{
+          earl_outcome: :passed,
+          rw_killed: true,
+          proof_digest: proof_hex,
+          skill_refusals: [0xE201, 0xE605, 0xE840]
+        },
+        mcp_pin: %{d_disc: pin_hex, d_exec: pin_hex},
+        mcp_stateless: %{stateless: true},
+        task_transition: %{from: :submitted, to: :working},
+        delegation: %{edges: [{"agent_a", "agent_b"}], max_depth: 8},
+        quarantine_obs: %{
+          verified: true,
+          quarantine_status: :admitted,
+          digest: obs_digest,
+          payload: obs_payload
+        },
+        attestation: %{
+          peer_id: "peer-1",
+          attested: true,
+          attestation_digest: att_ni,
+          protocol_version: "1.0.0"
+        },
+        affordance: %{
+          pinned: pinned_form,
+          presented: pinned_form,
+          task_state: :working
+        },
+        fiduciary: %{
+          actor_uri: "did:key:z6MkBondedTrustee",
+          irreducible?: true,
+          bonded?: true
+        },
+        elicitation: %{
+          mode: :form,
+          sensitive?: false
+        }
+      }
+
+      Map.merge(base, overrides)
+    end
+
+    test "admits valid unified envelope with SHA-512 receipt and threads state" do
+      env = valid_v27_envelope()
+      assert {:ok, receipt, next_state} = V27Membrane.admit_v27_envelope(env, %{})
+      assert receipt.admissible == true
+      assert receipt.code == "ADMITTED"
+      assert receipt.lease_id == "lease-v27-1"
+      assert receipt.lease_epoch == 2
+      assert Regex.match?(~r/\Asha512:[0-9a-f]{128}\z/, receipt.sha512)
+      assert Map.has_key?(next_state.epochs, "lease-v27-1")
+      assert Map.has_key?(next_state.idempotency_store, env.idempotency_key)
+    end
+
+    test "enforces all 17 refusal codes deterministically (0xE201..0xE898)" do
+      assert length(V27Membrane.v27_refusal_codes()) == 17
+
+      # 1. 0xE201: stale / replayed CAS lease epoch
+      env1 = valid_v27_envelope()
+      assert {:ok, _r, state1} = V27Membrane.admit_v27_envelope(env1, %{})
+
+      assert {:error, %{admissible: false, code: :"0xE201"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{idempotency_key: sample_ni_key("v27-e201-replay")}),
+                 state1
+               )
+
+      # 2. 0xE210: > 1 MiB payload and bool-as-int
+      oversized = :binary.copy("a", 1_048_577)
+
+      assert {:error, %{admissible: false, code: :"0xE210"}} =
+               V27Membrane.admit_v27_envelope(valid_v27_envelope(%{chunk: oversized}), %{})
+
+      assert {:error, %{admissible: false, code: :"0xE210"}} =
+               V27Membrane.admit_v27_envelope(valid_v27_envelope(%{int_val: true}), %{})
+
+      # 3. 0xE409: G_QUARANTINE read refused
+      assert {:error, %{admissible: false, code: :"0xE409"}} =
+               V27Membrane.admit_v27_envelope(valid_v27_envelope(%{graph: :G_QUARANTINE}), %{})
+
+      # 4. 0xE605: missing or unverified Red Witness proof / empty skill_refusals
+      assert {:error, %{admissible: false, code: :"0xE605"}} =
+               V27Membrane.admit_v27_envelope(valid_v27_envelope(%{red_witness: nil}), %{})
+
+      assert {:error, %{admissible: false, code: :"0xE605"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{skill_refusals: []}),
+                 %{}
+               )
+
+      # 5. 0xE840: MCP descriptor pin drift
+      assert {:error, %{admissible: false, code: :"0xE840"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{
+                   mcp_pin: %{d_disc: String.duplicate("ab", 64), d_exec: String.duplicate("cd", 64)}
+                 }),
+                 %{}
+               )
+
+      # 6. 0xE841: ambient session state in stateless MCP
+      assert {:error, %{admissible: false, code: :"0xE841"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{mcp_stateless: %{stateless: true, session_id: "sess-1"}}),
+                 %{}
+               )
+
+      # 7. 0xE842: illegal terminal-state task FSM exit
+      assert {:error, %{admissible: false, code: :"0xE842"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{task_transition: %{from: :completed, to: :working}}),
+                 %{}
+               )
+
+      # 8. 0xE843: A2A delegation cycle
+      assert {:error, %{admissible: false, code: :"0xE843"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{delegation: %{edges: [{"a", "b"}, {"b", "a"}]}}),
+                 %{}
+               )
+
+      # 9. 0xE844: A2A delegation depth ceiling exceeded
+      deep_edges = for i <- 1..9, do: {"n#{i}", "n#{i + 1}"}
+
+      assert {:error, %{admissible: false, code: :"0xE844"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{delegation: %{edges: deep_edges, max_depth: 8}}),
+                 %{}
+               )
+
+      # 10. 0xE845: unverified or tampered quarantine observation
+      assert {:error, %{admissible: false, code: :"0xE845"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{
+                   quarantine_obs: %{
+                     verified: false,
+                     quarantine_status: :quarantined,
+                     digest: sample_ni_key("wrong"),
+                     payload: "tampered"
+                   }
+                 }),
+                 %{}
+               )
+
+      # 11. 0xE846: peer attestation downgrade
+      assert {:error, %{admissible: false, code: :"0xE846"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{
+                   attestation: %{
+                     peer_id: "peer-1",
+                     attested: true,
+                     attestation_digest: sample_ni_key("peer-attestation"),
+                     protocol_version: "0.3.0"
+                   }
+                 }),
+                 %{}
+               )
+
+      # 12. 0xE847: MCP affordance divergence / post-terminal mutation
+      assert {:error, %{admissible: false, code: :"0xE847"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{
+                   affordance: %{
+                     pinned: %{"td" => "pinned-form"},
+                     presented: %{"td" => "mutated-form"},
+                     task_state: :completed
+                   }
+                 }),
+                 %{}
+               )
+
+      # 13. 0xE84A: unverified crowd actuator
+      assert {:error, %{admissible: false, code: :"0xE84A"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{
+                   fiduciary: %{
+                     actor_uri: "did:key:z6MkUnenrolledCrowd",
+                     irreducible?: true,
+                     bonded?: true
+                   }
+                 }),
+                 %{}
+               )
+
+      # 14. 0xE84B: secret injection & sensitive form elicitation
+      assert {:error, %{admissible: false, code: :"0xE84B"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{payload: %{token: "sk-ant-api03-injectedsecret"}}),
+                 %{}
+               )
+
+      assert {:error, %{admissible: false, code: :"0xE84B"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{elicitation: %{mode: :form, kind: :banking_token}}),
+                 %{}
+               )
+
+      # 15. 0xE885: invalid GLEIF ELF bulkhead
+      assert {:error, %{admissible: false, code: :"0xE885"}} =
+               V27Membrane.admit_v27_envelope(valid_v27_envelope(%{gleif_elf: "bad"}), %{})
+
+      # 16. 0xE896: idempotency key payload conflict (using fresh lease epoch 2 -> 3)
+      conflict_env =
+        valid_v27_envelope(%{
+          lease: %{lease_id: "lease-v27-1", expected_epoch: 2, new_epoch: 3},
+          payload: %{amount: 999}
+        })
+
+      assert {:error, %{admissible: false, code: :"0xE896"}} =
+               V27Membrane.admit_v27_envelope(conflict_env, state1)
+
+      # 17. 0xE898: legacy protocol / notifications/progress / POWL2 frontier bypass
+      assert {:error, %{admissible: false, code: :"0xE898"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{protocol: "mcp/2025-11-25"}),
+                 %{}
+               )
+
+      assert {:error, %{admissible: false, code: :"0xE898"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{powl2_step: :execute, enabled_frontier: [:draft]}),
+                 %{}
+               )
+
+      assert {:error, %{admissible: false, code: :"0xE898"}} =
+               V27Membrane.admit_v27_envelope(
+                 valid_v27_envelope(%{method: "notifications/progress"}),
+                 %{}
                )
     end
   end

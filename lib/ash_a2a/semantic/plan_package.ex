@@ -557,12 +557,13 @@ defmodule AshA2A.Semantic.PlanPackage do
   end
 
   defp emit_meta(result) do
-    %{
-      outcome: if(match?({:ok, _}, result), do: :accepted, else: :refused),
-      code: with({:error, %{code: code}} <- result, do: code, else: (_ -> nil)),
-      standing:
-        with({:ok, %__MODULE__{standing: standing}} <- result, do: standing, else: (_ -> nil))
-    }
+    case result do
+      {:ok, %__MODULE__{standing: standing}} ->
+        %{outcome: :accepted, code: nil, standing: standing}
+
+      {:error, %{code: code}} ->
+        %{outcome: :refused, code: code, standing: nil}
+    end
   end
 
   defp error(code, detail \\ nil), do: {:error, %{code: code, detail: detail}}

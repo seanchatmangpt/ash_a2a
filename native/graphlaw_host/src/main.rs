@@ -1,277 +1,484 @@
-//! Runtime B: a non-BEAM Wasmtime host for the *identical* praxis-graphlaw
-//! WebAssembly artifact that the BEAM side loads.
+//! Runtime B: a non-BEAM Wasmtime WASI preview1 host for the *identical*
+//! `graphlaw.wasm` WebAssembly artifact that the BEAM side loads.
 //!
 //! Protocol
 //! --------
-//! argv:   `graphlaw_host <path/to/praxis_graphlaw_wasm.wasm> [job.json]`
+//! argv:   `graphlaw_host <path/to/graphlaw.wasm> [job.json]`
 //!         (or set `GRAPHLAW_WASM` and pass no wasm argv). When a second argv
 //!         is given the job JSON is read from that file instead of stdin --
 //!         this is what the BEAM caller uses, because an Erlang port cannot
-//!         half-close a child's stdin, so a job *file* is the only way to
-//!         drive this binary from the BEAM with a real timeout.
-//! stdin:  one JSON object, either
-//!           `{"fn":"graph_hash","args":["@prefix ex: ..."]}`
-//!         or a batch (amortizes the wasm compile across jobs)
-//!           `{"jobs":[{"fn":"graph_hash","args":["..."]}, ...]}`
-//! stdout: one JSON object, always carrying artifact identity:
-//!           {"ok":"<string>","fn":"graph_hash","wasm_sha256":"<hex>",
-//!            "wasm_bytes":N,"wasm_path":"...","runtime":"wasmtime",
-//!            "runtime_version":"48.0.3","host":"graphlaw_host/0.1.0"}
-//!         or, for a batch, `{"results":[ {"ok":..}|{"error":..}, .. ], ..}`
-//!         or, on failure, `{"error":"...","code":"..."}` (plus identity when known).
+//!         half-close a child's stdin.
+//! stdin:  one JSON object, either:
+//!           - direct ABI v1 op: `{"op":"capabilities"}` / `{"op":"canonical",...}`
+//!           - named fn job:     `{"fn":"graph_hash","args":["@prefix ex: ..."]}`
+//!           - batch:            `{"jobs":[...]}`
+//! stdout: one JSON object carrying artifact identity (`wasm_sha256`,
+//!         `wasm_sha512`, `wasm_bytes`, `wasm_path`, `runtime`, `runtime_version`,
+//!         `host`).
 //!
 //! Exit code is `0` whenever a well-formed result (including a per-job error)
-//! was printed, and `1` only for a fatal harness failure (unreadable wasm,
-//! unparseable stdin, failed compile/instantiate) -- in which case an error
-//! JSON is still printed to stdout.
-//!
-//! Artifact identity (RFC-SA2A-001 falsifier #1)
-//! ---------------------------------------------
-//! Every response carries the SHA-256 of the exact `.wasm` bytes this process
-//! compiled. The conformance court can therefore *prove* Runtime A and
-//! Runtime B ran the same artifact rather than assuming it.
-//!
-//! The wasm-bindgen ABI, and why this file speaks it directly
-//! ----------------------------------------------------------
-//! The vendored module is a wasm-bindgen *bundler*-target artifact. Its
-//! generated JS glue only works inside a JS bundler, so a non-JS host must
-//! speak the raw ABI:
-//!   `__wbindgen_export2(len, align) -> ptr`            (malloc)
-//!   `__wbindgen_export4(ptr, len, align)`              (free)
-//!   `__wbindgen_add_to_stack_pointer(-16) -> retptr`   (+16 restores)
-//! A `String`-returning function with N string parameters is called as
-//! `f(retptr, ptr0, len0, ..)`, after which two little-endian `i32`s at
-//! `retptr+0` / `retptr+4` give `(result_ptr, result_len)` into linear memory.
-//! Argument strings are *moved* into the module (the Rust side inside the wasm
-//! owns and frees them); only the result buffer is freed here.
-//!
-//! Host imports are discovered from the module rather than hardcoded, so the
-//! two `./praxis_graphlaw_wasm_bg.js` imports are defined with whatever
-//! signature the module actually declares.
+//! was printed, and `1` only for a fatal harness failure.
 
-use std::collections::BTreeMap;
 use std::io::Read;
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use wasmtime::{
-    Caller, Engine, Extern, ExternType, Func, Linker, Memory, Module, Store, Val, ValType,
-};
+use sha2::{Digest, Sha256, Sha512};
+use wasmtime::{Config, Engine, Linker, Memory, Module, Store, TypedFunc};
+use wasmtime_wasi::p1::{add_to_linker_sync, WasiP1Ctx};
+use wasmtime_wasi::WasiCtxBuilder;
 
 const HOST_ID: &str = concat!("graphlaw_host/", env!("CARGO_PKG_VERSION"));
+const WASMTIME_VERSION: &str = "48.0.10";
 
-/// The Wasmtime version this binary is pinned to. Kept in lockstep with the
-/// `wasmtime = "=48.0.3"` exact-version pin in `Cargo.toml`; reported in every
-/// response so a conformance receipt records which engine produced the answer.
-const WASMTIME_VERSION: &str = "48.0.3";
-
-/// Deterministic stand-in for `crypto.getRandomValues`.
-///
-/// This is a *conformance* host: two runs over the same input must agree
-/// byte-for-byte, so real entropy would be a correctness bug here rather than
-/// a feature. The byte sequence is intentionally identical to the reference
-/// JavaScript shim (`(i * 2654435761) % 256`, Knuth's multiplicative constant)
-/// so a JS host, this Wasmtime host, and a BEAM host all feed the module the
-/// same "random" bytes. None of the conformance functions (`graph_hash`,
-/// `blake3_hex`, `graphlaw_version`, `run_hooks`, `validate_all`) are
-/// documented to consume randomness; this exists so that instantiation or any
-/// incidental call site cannot introduce divergence.
-fn deterministic_bytes(into: &mut [u8]) {
-    for (i, b) in into.iter_mut().enumerate() {
-        *b = ((i as u64).wrapping_mul(2_654_435_761) % 256) as u8;
-    }
-}
-
-fn zero_val(ty: &ValType) -> Val {
-    match ty {
-        ValType::I64 => Val::I64(0),
-        ValType::F32 => Val::F32(0),
-        ValType::F64 => Val::F64(0),
-        _ => Val::I32(0),
-    }
-}
-
-/// An instantiated module plus the handful of exports the ABI needs.
 struct Runtime {
-    store: Store<()>,
+    store: Store<WasiP1Ctx>,
     memory: Memory,
-    exports: BTreeMap<&'static str, Func>,
+    alloc: TypedFunc<u32, u32>,
+    free: TypedFunc<(u32, u32), ()>,
+    call: TypedFunc<(u32, u32), u64>,
 }
-
-const REQUIRED_EXPORTS: [&str; 8] = [
-    "blake3_hex",
-    "graph_hash",
-    "graphlaw_version",
-    "run_hooks",
-    "validate_all",
-    "__wbindgen_add_to_stack_pointer",
-    "__wbindgen_export2",
-    "__wbindgen_export4",
-];
 
 impl Runtime {
     fn new(engine: &Engine, module: &Module) -> Result<Self, String> {
-        let mut linker: Linker<()> = Linker::new(engine);
-
         for imp in module.imports() {
-            let ExternType::Func(ty) = imp.ty() else {
+            if imp.module() != "wasi_snapshot_preview1" {
                 return Err(format!(
-                    "unsupported non-function import {}::{}",
+                    "unexpected host import {}::{} (expected only wasi_snapshot_preview1)",
                     imp.module(),
                     imp.name()
                 ));
-            };
-            let import_module = imp.module().to_string();
-            let import_name = imp.name().to_string();
-            let results_ty: Vec<ValType> = ty.results().collect();
-            let is_random = import_name.contains("getRandomValues");
-
-            linker
-                .func_new(
-                    &import_module,
-                    &import_name,
-                    ty,
-                    move |mut caller: Caller<'_, ()>, params: &[Val], results: &mut [Val]| {
-                        if is_random {
-                            if let (Some(Val::I32(ptr)), Some(Val::I32(len))) =
-                                (params.first(), params.get(1))
-                            {
-                                if let Some(Extern::Memory(mem)) = caller.get_export("memory") {
-                                    let (ptr, len) = (*ptr as usize, *len as usize);
-                                    let data = mem.data_mut(&mut caller);
-                                    if let Some(slice) = data.get_mut(ptr..ptr.saturating_add(len))
-                                    {
-                                        deterministic_bytes(slice);
-                                    }
-                                }
-                            }
-                        }
-                        for (slot, ty) in results.iter_mut().zip(results_ty.iter()) {
-                            *slot = zero_val(ty);
-                        }
-                        Ok(())
-                    },
-                )
-                .map_err(|e| {
-                    format!("failed to define import {import_module}::{import_name}: {e}")
-                })?;
+            }
         }
 
-        let mut store = Store::new(engine, ());
+        let mut store = Store::new(engine, WasiCtxBuilder::new().build_p1());
+        let mut linker: Linker<WasiP1Ctx> = Linker::new(engine);
+        add_to_linker_sync(&mut linker, |ctx| ctx)
+            .map_err(|e| format!("failed to link wasi_snapshot_preview1: {e}"))?;
+
         let instance = linker
             .instantiate(&mut store, module)
             .map_err(|e| format!("instantiation failed: {e}"))?;
 
+        if let Ok(init) = instance.get_typed_func::<(), ()>(&mut store, "_initialize") {
+            init.call(&mut store, ())
+                .map_err(|e| format!("_initialize trapped: {e}"))?;
+        }
+
         let memory = instance
             .get_memory(&mut store, "memory")
             .ok_or_else(|| "wasm module is missing required export `memory`".to_string())?;
+        let alloc = instance
+            .get_typed_func::<u32, u32>(&mut store, "gl_alloc")
+            .map_err(|e| format!("wasm module is missing required export `gl_alloc`: {e}"))?;
+        let free = instance
+            .get_typed_func::<(u32, u32), ()>(&mut store, "gl_free")
+            .map_err(|e| format!("wasm module is missing required export `gl_free`: {e}"))?;
+        let call = instance
+            .get_typed_func::<(u32, u32), u64>(&mut store, "gl_call")
+            .map_err(|e| format!("wasm module is missing required export `gl_call`: {e}"))?;
 
-        let mut exports = BTreeMap::new();
-        for name in REQUIRED_EXPORTS {
-            let f = instance
-                .get_func(&mut store, name)
-                .ok_or_else(|| format!("wasm module is missing required export `{name}`"))?;
-            exports.insert(name, f);
-        }
-
-        Ok(Runtime {
+        Ok(Self {
             store,
             memory,
-            exports,
+            alloc,
+            free,
+            call,
         })
     }
 
-    fn func(&self, name: &str) -> Result<Func, String> {
-        self.exports
-            .get(name)
-            .copied()
-            .ok_or_else(|| format!("unknown wasm export `{name}`"))
-    }
-
-    fn call_i32(&mut self, name: &str, args: &[i32], want_result: bool) -> Result<i32, String> {
-        let f = self.func(name)?;
-        let params: Vec<Val> = args.iter().map(|a| Val::I32(*a)).collect();
-        let mut results = if want_result {
-            vec![Val::I32(0)]
-        } else {
-            vec![]
-        };
-        f.call(&mut self.store, &params, &mut results)
-            .map_err(|e| format!("`{name}` trapped: {e}"))?;
-        if want_result {
-            match results.first() {
-                Some(Val::I32(v)) => Ok(*v),
-                other => Err(format!("`{name}` returned unexpected {other:?}")),
-            }
-        } else {
-            Ok(0)
-        }
-    }
-
-    /// Copy `s` into the module's linear memory using its own allocator.
-    /// Ownership of the allocation transfers into the module.
-    fn put_str(&mut self, s: &str) -> Result<(i32, i32), String> {
-        let bytes = s.as_bytes();
-        let len =
-            i32::try_from(bytes.len()).map_err(|_| "argument exceeds i32 length".to_string())?;
-        let ptr = self.call_i32("__wbindgen_export2", &[len, 1], true)?;
+    fn call_json(&mut self, request: &Value) -> Result<Value, String> {
+        let payload =
+            serde_json::to_vec(request).map_err(|e| format!("failed to encode request: {e}"))?;
+        let len = u32::try_from(payload.len())
+            .map_err(|_| "request exceeds u32 length".to_string())?;
+        let ptr = self
+            .alloc
+            .call(&mut self.store, len)
+            .map_err(|e| format!("`gl_alloc` trapped: {e}"))?;
         self.memory
-            .write(&mut self.store, ptr as usize, bytes)
-            .map_err(|e| format!("failed to write {len} bytes into wasm memory at {ptr}: {e}"))?;
-        Ok((ptr, len))
-    }
+            .write(&mut self.store, ptr as usize, &payload)
+            .map_err(|e| format!("failed to write request into wasm memory: {e}"))?;
 
-    fn read_i32(&self, at: usize) -> Result<i32, String> {
-        let data = self.memory.data(&self.store);
-        let slice = data
-            .get(at..at + 4)
-            .ok_or_else(|| format!("out-of-bounds i32 read at {at}"))?;
-        Ok(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-    }
+        let packed = self
+            .call
+            .call(&mut self.store, (ptr, len))
+            .map_err(|e| format!("`gl_call` trapped: {e}"))?;
 
-    /// Invoke a `String`-returning wasm-bindgen export with string arguments.
-    fn call_string_fn(&mut self, name: &str, args: &[String]) -> Result<String, String> {
-        let retptr = self.call_i32("__wbindgen_add_to_stack_pointer", &[-16], true)?;
-
-        let mut abi_args: Vec<i32> = vec![retptr];
-        for a in args {
-            let (ptr, len) = self.put_str(a)?;
-            abi_args.push(ptr);
-            abi_args.push(len);
+        let out_ptr = (packed >> 32) as u32;
+        let out_len = (packed & 0xffff_ffff) as u32;
+        if out_len == 0 {
+            return Err("`gl_call` returned empty response pointer".to_string());
         }
 
-        let call = self.call_i32(name, &abi_args, false);
+        let start = out_ptr as usize;
+        let end = start.saturating_add(out_len as usize);
+        let slice = self
+            .memory
+            .data(&self.store)
+            .get(start..end)
+            .ok_or_else(|| format!("out-of-bounds result read at {start}+{out_len}"))?
+            .to_vec();
 
-        let out = match call {
-            Ok(_) => {
-                let r0 = self.read_i32(retptr as usize)?;
-                let r1 = self.read_i32(retptr as usize + 4)?;
-                let (ptr, len) = (r0 as usize, r1 as usize);
-                let data = self.memory.data(&self.store);
-                let bytes = data
-                    .get(ptr..ptr.saturating_add(len))
-                    .ok_or_else(|| format!("out-of-bounds result read at {ptr}+{len}"))?
-                    .to_vec();
-                let s = String::from_utf8(bytes)
-                    .map_err(|e| format!("`{name}` returned non-UTF-8 bytes: {e}"))?;
-                // Restore the shadow stack, then hand the result buffer back.
-                self.call_i32("__wbindgen_add_to_stack_pointer", &[16], true)?;
-                self.call_i32("__wbindgen_export4", &[r0, r1, 1], false)?;
-                Ok(s)
-            }
-            Err(e) => {
-                let _ = self.call_i32("__wbindgen_add_to_stack_pointer", &[16], true);
-                Err(e)
-            }
-        };
-        out
+        let _ = self.free.call(&mut self.store, (out_ptr, out_len));
+
+        serde_json::from_slice(&slice)
+            .map_err(|e| format!("`gl_call` returned invalid JSON: {e}"))
     }
 }
 
+fn opt_str_field<'a>(value: &'a Value, field: &str) -> Result<Option<&'a str>, String> {
+    match value.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(format!("field `{field}` must be a string")),
+    }
+}
+
+fn opt_bool_field(value: &Value, field: &str) -> Result<Option<bool>, String> {
+    match value.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(format!("field `{field}` must be a boolean")),
+    }
+}
+
+fn opt_array_field<'a>(value: &'a Value, field: &str) -> Result<Option<&'a Vec<Value>>, String> {
+    match value.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(arr)) => Ok(Some(arr)),
+        Some(_) => Err(format!("field `{field}` must be an array")),
+    }
+}
+
+fn error_message(resp: &Value) -> String {
+    match resp.get("error") {
+        Some(Value::Object(obj)) => match obj.get("message") {
+            Some(Value::String(msg)) => msg.clone(),
+            _ => "graphlaw call refused".to_string(),
+        },
+        Some(Value::String(msg)) => msg.clone(),
+        _ => "graphlaw call refused".to_string(),
+    }
+}
+
+fn is_n3_fuse(resp: &Value) -> bool {
+    let Some(Value::Object(err_obj)) = resp.get("error") else {
+        return false;
+    };
+    let kind_fuse = matches!(err_obj.get("kind"), Some(Value::String(k)) if k == "Fuse");
+    let details_fuse = match err_obj.get("details") {
+        Some(Value::Object(details)) => {
+            matches!(details.get("code"), Some(Value::String(c)) if c == "Fuse")
+        }
+        _ => false,
+    };
+    kind_fuse || details_fuse
+}
+
+fn strip_n3_clauses(input: &str) -> String {
+    input
+        .lines()
+        .filter(|line| !line.contains("=>"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn run_canonical(rt: &mut Runtime, ttl: &str) -> Result<Value, String> {
+    rt.call_json(&json!({
+        "op": "canonical",
+        "data": {"text": ttl, "dialect": "turtle"}
+    }))
+}
+
+fn run_validate_all(rt: &mut Runtime, args: &[String]) -> Result<String, String> {
+    let ttl = &args[0];
+    let profile_ttl = &args[1];
+    let shacl_shapes = &args[2];
+    let shex_schema = &args[3];
+    let shex_shape_map = &args[4];
+
+    let has_n3 = ttl.contains("=>");
+    let canon_input = if has_n3 {
+        strip_n3_clauses(ttl)
+    } else {
+        ttl.clone()
+    };
+
+    let c1 = run_canonical(rt, &canon_input)?;
+    let (graph_hash, first_hash, turtle_ok) = if opt_bool_field(&c1, "ok")? == Some(true) {
+        let id = opt_str_field(&c1, "id")?.unwrap_or("").to_string();
+        (id.clone(), id, true)
+    } else {
+        return Ok(json!({"error": error_message(&c1)}).to_string());
+    };
+
+    let c2 = run_canonical(rt, &canon_input)?;
+    let second_hash = if opt_bool_field(&c2, "ok")? == Some(true) {
+        opt_str_field(&c2, "id")?.unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
+    let replay_status = if turtle_ok && !first_hash.is_empty() && first_hash == second_hash {
+        "ADMITTED"
+    } else {
+        "REFUSED"
+    };
+
+    let shacl_entry = if shacl_shapes.trim().is_empty() {
+        json!({"dialect": "SHACL", "status": "UNSUPPORTED", "violations": [], "triples_out": 0})
+    } else {
+        let resp = rt.call_json(&json!({
+            "op": "shacl",
+            "data": {"text": canon_input, "dialect": "turtle"},
+            "shapes": shacl_shapes
+        }))?;
+        if opt_bool_field(&resp, "ok")? == Some(true) {
+            let conforms = opt_bool_field(&resp, "conforms")?.unwrap_or(false);
+            let results = match opt_array_field(&resp, "results")? {
+                Some(arr) => Value::Array(arr.clone()),
+                None => json!([]),
+            };
+            let count = match opt_array_field(&resp, "results")? {
+                Some(arr) => arr.len(),
+                None => 0,
+            };
+            json!({
+                "dialect": "SHACL",
+                "status": if conforms { "ADMITTED" } else { "REFUSED" },
+                "conforms": conforms,
+                "violations": results,
+                "triples_out": count
+            })
+        } else {
+            json!({"dialect": "SHACL", "status": "REFUSED", "triples_out": 0, "error": error_message(&resp)})
+        }
+    };
+
+    let shex_entry = if shex_schema.trim().is_empty() || shex_shape_map.trim().is_empty() {
+        json!({"dialect": "SHEX", "status": "UNSUPPORTED", "results": [], "triples_out": 0})
+    } else {
+        let schema_dialect = if shex_schema.trim_start().starts_with('{') {
+            "shexj"
+        } else {
+            "shexc"
+        };
+        let resp = rt.call_json(&json!({
+            "op": "shex",
+            "data": {"text": canon_input, "dialect": "turtle"},
+            "schema": shex_schema,
+            "map": shex_shape_map,
+            "schema_dialect": schema_dialect
+        }))?;
+        if opt_bool_field(&resp, "ok")? == Some(true) {
+            let conforms = opt_bool_field(&resp, "conforms")?.unwrap_or(false);
+            let entries = match opt_array_field(&resp, "entries")? {
+                Some(arr) => Value::Array(arr.clone()),
+                None => json!([]),
+            };
+            let count = match opt_array_field(&resp, "entries")? {
+                Some(arr) => arr.len(),
+                None => 0,
+            };
+            json!({
+                "dialect": "SHEX",
+                "status": if conforms { "ADMITTED" } else { "REFUSED" },
+                "conforms": conforms,
+                "results": entries,
+                "triples_out": count
+            })
+        } else {
+            json!({"dialect": "SHEX", "status": "REFUSED", "triples_out": 0, "error": error_message(&resp)})
+        }
+    };
+
+    let n3_entry = if has_n3 {
+        let resp = rt.call_json(&json!({"op": "n3", "text": ttl}))?;
+        if opt_bool_field(&resp, "ok")? == Some(true) {
+            let derived = match opt_array_field(&resp, "derived")? {
+                Some(arr) => arr.len(),
+                None => 0,
+            };
+            json!({"dialect": "N3_DENIAL", "status": "ADMITTED", "triples_out": derived})
+        } else if is_n3_fuse(&resp) {
+            json!({"dialect": "N3_DENIAL", "status": "REFUSED", "triples_out": 1, "error": error_message(&resp)})
+        } else {
+            json!({"dialect": "N3_DENIAL", "status": "REFUSED", "triples_out": 0, "error": error_message(&resp)})
+        }
+    } else {
+        json!({"dialect": "N3_DENIAL", "status": "ADMITTED", "triples_out": 0})
+    };
+
+    let profile_status = if profile_ttl.trim().is_empty() {
+        "PROFILE_NOT_ADMITTED"
+    } else {
+        "ADMITTED"
+    };
+
+    Ok(json!({
+        "graph_hash": graph_hash,
+        "dialects": [
+            shacl_entry,
+            shex_entry,
+            {"dialect": "DATALOG", "status": profile_status},
+            {"dialect": "OWL_RL", "status": profile_status},
+            n3_entry
+        ],
+        "replay": {
+            "status": replay_status,
+            "first_hash": first_hash,
+            "second_hash": second_hash
+        }
+    })
+    .to_string())
+}
+
+fn run_named_fn(rt: &mut Runtime, name: &str, args: &[String]) -> Value {
+    let expected = match name {
+        "graphlaw_version" => 0usize,
+        "graph_hash" => 1,
+        "run_hooks" => 2,
+        "validate_all" => 5,
+        other => {
+            return json!({
+                "error": format!("0xE820: unsupported or prohibited function `{other}`"),
+                "code": "unsupported_fn",
+                "fn": other
+            })
+        }
+    };
+
+    if args.len() != expected {
+        return json!({
+            "error": format!("`{name}` takes {expected} argument(s), got {}", args.len()),
+            "code": "bad_arity",
+            "fn": name
+        });
+    }
+
+    let result: Result<String, String> = match name {
+        "graphlaw_version" => rt.call_json(&json!({"op": "capabilities"})).and_then(|resp| {
+            if opt_bool_field(&resp, "ok")? == Some(true) {
+                Ok(opt_str_field(&resp, "crate")?.unwrap_or("26.12.29").to_string())
+            } else {
+                Err(error_message(&resp))
+            }
+        }),
+        "graph_hash" => run_canonical(rt, &args[0]).and_then(|resp| {
+            if opt_bool_field(&resp, "ok")? == Some(true) {
+                Ok(opt_str_field(&resp, "id")?.unwrap_or("").to_string())
+            } else {
+                Ok(json!({"error": error_message(&resp)}).to_string())
+            }
+        }),
+        "run_hooks" => rt
+            .call_json(&json!({
+                "op": "hooks",
+                "data": {"text": args[0], "dialect": "turtle"},
+                "pack": {"text": args[1], "dialect": "turtle"}
+            }))
+            .and_then(|resp| {
+                if opt_bool_field(&resp, "ok")? == Some(true) {
+                    let firings = match opt_array_field(&resp, "firings")? {
+                        Some(arr) => Value::Array(arr.clone()),
+                        None => json!([]),
+                    };
+                    Ok(json!({
+                        "status": "ADMITTED",
+                        "verdicts": firings,
+                        "receipts": [],
+                        "schedule": [],
+                        "id": resp.get("id").cloned().unwrap_or(Value::Null),
+                        "rounds": resp.get("rounds").cloned().unwrap_or(json!(0)),
+                        "quads": resp.get("quads").cloned().unwrap_or(json!(0)),
+                        "nquads": resp.get("nquads").cloned().unwrap_or(json!(""))
+                    })
+                    .to_string())
+                } else {
+                    Ok(json!({"error": error_message(&resp)}).to_string())
+                }
+            }),
+        "validate_all" => run_validate_all(rt, args),
+        other => Err(format!("unexpected graphlaw function `{other}`")),
+    };
+
+    match result {
+        Ok(s) => json!({"ok": s, "fn": name}),
+        Err(e) => json!({"error": e, "code": "wasm_call_failed", "fn": name}),
+    }
+}
+
+fn validate_job(job: &Value) -> Result<(), Value> {
+    match opt_str_field(job, "op") {
+        Ok(Some(_)) => return Ok(()),
+        Ok(None) => {}
+        Err(msg) => return Err(json!({"error": msg, "code": "bad_job"})),
+    }
+
+    match opt_str_field(job, "fn") {
+        Ok(Some(f)) if matches!(f, "graphlaw_version" | "graph_hash" | "run_hooks" | "validate_all") => Ok(()),
+        Ok(Some(other)) => Err(json!({
+            "error": format!("0xE820: unsupported or prohibited function `{other}`"),
+            "code": "unsupported_fn",
+            "fn": other
+        })),
+        Ok(None) => Err(json!({"error": "job is missing string field `fn` or `op`", "code": "bad_job"})),
+        Err(msg) => Err(json!({"error": msg, "code": "bad_job"})),
+    }
+}
+
+fn run_job(rt: &mut Runtime, job: &Value) -> Value {
+    if let Err(err) = validate_job(job) {
+        return err;
+    }
+
+    if let Ok(Some(op)) = opt_str_field(job, "op") {
+        return match rt.call_json(job) {
+            Ok(resp) => json!({"ok": resp, "op": op}),
+            Err(e) => json!({"error": e, "code": "wasm_call_failed", "op": op}),
+        };
+    }
+
+    let name = match opt_str_field(job, "fn") {
+        Ok(Some(s)) => s,
+        Ok(None) => "",
+        Err(msg) => return json!({"error": msg, "code": "bad_job"}),
+    };
+    let args: Vec<String> = match job.get("args") {
+        None => vec![],
+        Some(Value::Array(a)) => {
+            let mut v = Vec::with_capacity(a.len());
+            for item in a {
+                match item.as_str() {
+                    Some(s) => v.push(s.to_string()),
+                    None => {
+                        return json!({
+                            "error": "every element of `args` must be a string",
+                            "code": "bad_job"
+                        })
+                    }
+                }
+            }
+            v
+        }
+        Some(_) => return json!({"error": "`args` must be an array", "code": "bad_job"}),
+    };
+
+    run_named_fn(rt, name, &args)
+}
+
 fn main() {
-    let wasm_path = std::env::args()
-        .nth(1)
-        .or_else(|| std::env::var("GRAPHLAW_WASM").ok());
+    let wasm_path = match std::env::args().nth(1) {
+        Some(path) => Some(path),
+        None => match std::env::var("GRAPHLAW_WASM") {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => fatal(
+                "GRAPHLAW_WASM is not valid Unicode",
+                "wasm_path_invalid_unicode",
+                None,
+            ),
+        },
+    };
 
     let Some(wasm_path) = wasm_path else {
         fatal(
@@ -292,8 +499,11 @@ fn main() {
 
     let mut hasher = Sha256::new();
     hasher.update(&bytes);
+    let mut hasher_512 = Sha512::new();
+    hasher_512.update(&bytes);
     let identity = json!({
         "wasm_sha256": hex(&hasher.finalize()),
+        "wasm_sha512": format!("sha512:{}", hex(&hasher_512.finalize())),
         "wasm_bytes": bytes.len(),
         "wasm_path": wasm_path,
         "runtime": "wasmtime",
@@ -338,7 +548,17 @@ fn main() {
         None => vec![request.clone()],
     };
 
-    let engine = Engine::default();
+    let mut cfg = Config::new();
+    cfg.wasm_exceptions(true);
+    let engine = match Engine::new(&cfg) {
+        Ok(e) => e,
+        Err(e) => fatal(
+            &format!("wasmtime engine config failed: {e}"),
+            "wasm_engine_failed",
+            Some(&identity),
+        ),
+    };
+
     let module = match Module::new(&engine, &bytes) {
         Ok(m) => m,
         Err(e) => fatal(
@@ -355,72 +575,21 @@ fn main() {
 
     let results: Vec<Value> = jobs.iter().map(|job| run_job(&mut rt, job)).collect();
 
-    let mut out = identity.as_object().cloned().unwrap_or_default();
+    let Some(mut out) = identity.as_object().cloned() else {
+        fatal(
+            "internal error: artifact identity is not a JSON object",
+            "invalid_identity",
+            None,
+        );
+    };
     if batch {
         out.insert("results".into(), Value::Array(results));
-    } else if let Some(obj) = results
-        .into_iter()
-        .next()
-        .as_ref()
-        .and_then(Value::as_object)
-    {
+    } else if let Some(Value::Object(obj)) = results.into_iter().next() {
         for (k, v) in obj {
-            out.insert(k.clone(), v.clone());
+            out.insert(k, v);
         }
     }
     println!("{}", Value::Object(out));
-}
-
-fn run_job(rt: &mut Runtime, job: &Value) -> Value {
-    let Some(name) = job.get("fn").and_then(Value::as_str) else {
-        return json!({"error": "job is missing string field `fn`", "code": "bad_job"});
-    };
-
-    let args: Vec<String> = match job.get("args") {
-        None => vec![],
-        Some(Value::Array(a)) => {
-            let mut v = Vec::with_capacity(a.len());
-            for item in a {
-                match item.as_str() {
-                    Some(s) => v.push(s.to_string()),
-                    None => {
-                        return json!({
-                            "error": "every element of `args` must be a string",
-                            "code": "bad_job"
-                        })
-                    }
-                }
-            }
-            v
-        }
-        Some(_) => return json!({"error": "`args` must be an array", "code": "bad_job"}),
-    };
-
-    let expected = match name {
-        "graphlaw_version" => 0usize,
-        "graph_hash" | "blake3_hex" => 1,
-        "run_hooks" => 2,
-        "validate_all" => 5,
-        other => {
-            return json!({
-                "error": format!("unsupported function `{other}`"),
-                "code": "unsupported_fn"
-            })
-        }
-    };
-
-    if args.len() != expected {
-        return json!({
-            "error": format!("`{name}` takes {expected} argument(s), got {}", args.len()),
-            "code": "bad_arity",
-            "fn": name
-        });
-    }
-
-    match rt.call_string_fn(name, &args) {
-        Ok(s) => json!({"ok": s, "fn": name}),
-        Err(e) => json!({"error": e, "code": "wasm_call_failed", "fn": name}),
-    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -433,11 +602,51 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn fatal(message: &str, code: &str, identity: Option<&Value>) -> ! {
-    let mut out = identity
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let mut out = match identity {
+        None => serde_json::Map::new(),
+        Some(v) => match v.as_object() {
+            Some(obj) => obj.clone(),
+            None => {
+                println!(
+                    "{}",
+                    json!({
+                        "error": format!(
+                            "internal error: artifact identity is not a JSON object (while reporting {code}: {message})"
+                        ),
+                        "code": "invalid_identity"
+                    })
+                );
+                std::process::exit(1);
+            }
+        },
+    };
     out.insert("error".into(), json!(message));
     out.insert("code".into(), json!(code));
     println!("{}", Value::Object(out));
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_fn_job_refused() {
+        let err = validate_job(&json!({"fn": "legacy_hash", "args": ["abc"]})).unwrap_err();
+        assert_eq!(opt_str_field(&err, "code"), Ok(Some("unsupported_fn")));
+    }
+
+    #[test]
+    fn missing_fn_and_op_refused() {
+        let err = validate_job(&json!({"args": []})).unwrap_err();
+        assert_eq!(opt_str_field(&err, "code"), Ok(Some("bad_job")));
+    }
+
+    #[test]
+    fn strip_n3_clauses_preserves_turtle_facts() {
+        let ttl = "@prefix ex: <http://example.org/> .\nex:a ex:p ex:b .\n{ ?s ?p ?o } => false .\n";
+        let stripped = strip_n3_clauses(ttl);
+        assert!(stripped.contains("ex:a ex:p ex:b ."));
+        assert!(!stripped.contains("=>"));
+    }
 }

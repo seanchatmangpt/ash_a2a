@@ -29,7 +29,7 @@ if config_env() == :prod do
          cacertfile: Path.join(dir, "tls/ca.crt")
        ]}
     else
-      _ -> nil
+      nil -> nil
     end
 
   # Revocation epoch the service key stands at (an integer, not key material). Unset => 0.

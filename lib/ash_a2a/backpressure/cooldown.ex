@@ -12,15 +12,22 @@ defmodule AshA2A.Backpressure.Cooldown do
   @spec lease(term(), pos_integer(), keyword()) :: {:ok, integer()}
   def lease(key, ttl_ms, opts \\ []) when is_integer(ttl_ms) and ttl_ms > 0 do
     name = Keyword.get(opts, :name, __MODULE__)
-    now = Keyword.get(opts, :now_ms, now_ms())
+    now = fetch_now_ms!(opts)
     pkey = term_key(name, key)
 
     # Lock scoped to this node only: the lease is node-local state.
     :global.trans(
       {{__MODULE__, pkey}, self()},
       fn ->
-        until = max(now + ttl_ms, :persistent_term.get(pkey, 0))
-        if :persistent_term.get(pkey, nil) != until, do: :persistent_term.put(pkey, until)
+        current = :persistent_term.get(pkey, :undefined)
+
+        until =
+          case current do
+            existing when is_integer(existing) -> max(now + ttl_ms, existing)
+            :undefined -> now + ttl_ms
+          end
+
+        if current != until, do: :persistent_term.put(pkey, until)
         {:ok, until}
       end,
       [node()]
@@ -31,16 +38,26 @@ defmodule AshA2A.Backpressure.Cooldown do
   @spec status(term(), keyword()) :: {:cooling, integer()} | :clear
   def status(key, opts \\ []) do
     name = Keyword.get(opts, :name, __MODULE__)
-    now = Keyword.get(opts, :now_ms, now_ms())
+    now = fetch_now_ms!(opts)
 
-    case :persistent_term.get(term_key(name, key), 0) do
-      until when until > now -> {:cooling, until}
+    case :persistent_term.get(term_key(name, key), :undefined) do
+      until when is_integer(until) and is_integer(now) and until > now -> {:cooling, until}
       _ -> :clear
     end
   end
 
   @spec now_ms() :: integer()
   def now_ms, do: System.monotonic_time(:millisecond)
+
+  defp fetch_now_ms!(opts) do
+    now = Keyword.get_lazy(opts, :now_ms, &now_ms/0)
+
+    if is_integer(now) do
+      now
+    else
+      raise ArgumentError, "expected :now_ms to be an integer, got: #{inspect(now)}"
+    end
+  end
 
   defp term_key(name, key), do: {__MODULE__, :cooldown, name, key}
 end

@@ -4,8 +4,9 @@
 
 defmodule AshA2A.SA2A.Conformance.Checks.ProbeFixtures do
   @moduledoc """
-  Real cryptographic fixtures for the C2/C3 probes: real Ed25519 keys, real
-  `Sa2aCrypto` registry records and views, real signatures over the RFC-007
+  Real cryptographic fixtures for the C2/C3 probes: real ML-DSA-87 (`0x0014`
+  `cnsa2-nss` default) and optional `EdDSA+ML-DSA-87` hybrid (`0x0015`) keys,
+  real `Sa2aCrypto` registry records and views, real signatures over the RFC-007
   domain-separated approval message (`AshA2A.CryptoStanding.signed_message/1`).
   The oracle for validity is `:crypto.sign/4`, independent of the verifier under
   probe. `Sa2aCrypto` is reached through runtime `apply`/`struct` so this
@@ -30,10 +31,16 @@ defmodule AshA2A.SA2A.Conformance.Checks.ProbeFixtures do
     )
   end
 
-  @doc "A real Ed25519 signer registered under `custodian`."
+  @doc """
+  A real ML-DSA-87 (default, `0x0014`) or `EdDSA+ML-DSA-87` (`0x0015`) signer
+  registered under `custodian`.
+  """
   def signer(custodian, opts \\ []) do
-    {pub, priv} = :crypto.generate_key(:eddsa, :ed25519)
-    kid = apply(Sa2aCrypto.KeyRef, :kid!, ["EdDSA", pub])
+    alg = Keyword.get(opts, :alg, "ML-DSA-87")
+    default_profile = if(alg == "EdDSA+ML-DSA-87", do: 0x0015, else: 0x0014)
+    profile = Keyword.get(opts, :profile, default_profile)
+    {pub, priv} = keypair(alg)
+    kid = apply(Sa2aCrypto.KeyRef, :kid!, [alg, pub, [profile: profile]])
 
     rec =
       struct(
@@ -41,7 +48,7 @@ defmodule AshA2A.SA2A.Conformance.Checks.ProbeFixtures do
         Keyword.merge(
           [
             kid: kid,
-            alg: "EdDSA",
+            alg: alg,
             public_key: pub,
             custodian_id: custodian,
             custody_tier: :i2,
@@ -52,7 +59,19 @@ defmodule AshA2A.SA2A.Conformance.Checks.ProbeFixtures do
         )
       )
 
-    %{kid: kid, alg: "EdDSA", priv: priv, pub: pub, rec: rec}
+    %{kid: kid, alg: alg, priv: priv, pub: pub, rec: rec}
+  end
+
+  defp keypair("ML-DSA-87"), do: :crypto.generate_key(:mldsa87, [])
+
+  defp keypair("EdDSA+ML-DSA-87") do
+    {cpub, cpriv} = :crypto.generate_key(:eddsa, :ed25519)
+    {ppub, ppriv} = :crypto.generate_key(:mldsa87, [])
+    {{cpub, ppub}, {cpriv, ppriv}}
+  end
+
+  defp keypair(alg) do
+    raise ArgumentError, "unsupported probe fixture signer algorithm: #{inspect(alg)}"
   end
 
   def effect(payload \\ %{n: 1}),
@@ -90,8 +109,16 @@ defmodule AshA2A.SA2A.Conformance.Checks.ProbeFixtures do
       kid: signer.kid,
       alg: signer.alg,
       nonce: "n-#{signer.kid}",
-      signature: :crypto.sign(:eddsa, :none, bytes, [signer.priv, :ed25519])
+      signature: raw_sign(signer.alg, bytes, signer.priv)
     }
+  end
+
+  defp raw_sign("ML-DSA-87", bytes, priv), do: :crypto.sign(:mldsa87, :none, bytes, priv)
+
+  defp raw_sign("EdDSA+ML-DSA-87", bytes, {cpriv, ppriv}) do
+    csig = :crypto.sign(:eddsa, :none, bytes, [cpriv, :ed25519])
+    psig = :crypto.sign(:mldsa87, :none, bytes, ppriv)
+    <<byte_size(csig)::32, csig::binary, psig::binary>>
   end
 
   def certificate(effect, sigs) do
@@ -111,7 +138,12 @@ defmodule AshA2A.SA2A.Conformance.Checks.ProbeFixtures do
     })
   end
 
-  def verify_ctx(signers) do
+  def verify_ctx(signers, opts \\ []) do
+    if not is_list(signers) or signers == [] or
+         not Enum.all?(signers, &(is_map(&1) and Map.has_key?(&1, :rec))) do
+      raise ArgumentError, "verify_ctx/2 requires a non-empty list of signer fixtures"
+    end
+
     %{
       policy_epoch: 5,
       revocation_epoch: 2,
@@ -119,7 +151,8 @@ defmodule AshA2A.SA2A.Conformance.Checks.ProbeFixtures do
       principal: @principal,
       registry: registry(signers),
       audience: @audience,
-      now: @now
+      now: @now,
+      required_profile: Keyword.get(opts, :required_profile, 0x0014)
     }
   end
 end

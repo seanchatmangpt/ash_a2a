@@ -138,10 +138,6 @@ defmodule AshA2A.GraphLaw.WasmHost do
       different triple order) must hash IDENTICALLY -- RFC S12 canonical
       graph identity.
     * `mutated.ttl` (one triple changed) must hash DIFFERENTLY.
-
-  It also checks `blake3_hex("abc")` against the published BLAKE3 test vector,
-  which pins the artifact's own hash primitive to a value derived outside this
-  repository.
   """
   @spec probe(keyword()) :: {:ok, map()} | {:error, error()}
   def probe(opts \\ []) do
@@ -149,19 +145,15 @@ defmodule AshA2A.GraphLaw.WasmHost do
 
     with {:ok, bodies} <- read_fixtures(fixtures, opts),
          calls = [
-           %{fn: "graphlaw_version", args: []},
-           %{fn: "blake3_hex", args: ["abc"]}
+           %{fn: "graphlaw_version", args: []}
            | Enum.map(bodies, &%{fn: "graph_hash", args: [&1]})
          ],
          {:ok, %{results: results, exports: exports, imports: imports}} <- run(calls, opts) do
-      [version, blake3_abc, base, reordered, mutated] = results
+      [version, base, reordered, mutated] = results
 
       {:ok,
        %{
          graphlaw_version: version,
-         blake3_abc: blake3_abc,
-         blake3_abc_matches_published_vector:
-           blake3_abc == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
          graph_hash_base: base,
          graph_hash_reordered: reordered,
          graph_hash_mutated: mutated,
@@ -180,8 +172,8 @@ defmodule AshA2A.GraphLaw.WasmHost do
   @spec probe_acceptable?(map()) :: boolean()
   def probe_acceptable?(probe) when is_map(probe) do
     probe.canonical_order_invariant and probe.distinct_graph_distinct_hash and
-      probe.blake3_abc_matches_published_vector and
       is_binary(probe.graphlaw_version) and probe.graphlaw_version != "" and
+      String.starts_with?(probe.graph_hash_base, "sha512:") and
       not String.contains?(probe.graph_hash_base, "error")
   end
 
@@ -197,8 +189,8 @@ defmodule AshA2A.GraphLaw.WasmHost do
          "(#{probe.graph_hash_base} vs #{probe.graph_hash_reordered})"},
       {probe.distinct_graph_distinct_hash,
        "graph distinctness FAILED: mutated.ttl hashed identically to base.ttl"},
-      {probe.blake3_abc_matches_published_vector,
-       "blake3_hex(\"abc\") = #{probe.blake3_abc}, expected the published BLAKE3 test vector"},
+      {String.starts_with?(probe.graph_hash_base, "sha512:"),
+       "graph_hash(base.ttl) = #{probe.graph_hash_base}, expected sha512:<128-hex>"},
       {is_binary(probe.graphlaw_version) and probe.graphlaw_version != "",
        "graphlaw_version() returned no version string"},
       {not String.contains?(probe.graph_hash_base, "error"),

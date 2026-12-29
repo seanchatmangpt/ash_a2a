@@ -13,19 +13,43 @@ defmodule AshA2A.AuthZEN.SearchBinding do
   @enforce_keys [:request_digest]
   defstruct [:request_digest, :page_token]
 
-  def start(initial_request) when is_map(initial_request) do
-    with {:ok, digest} <- Canonical.digest(initial_request),
+  @spec start(term()) :: {:ok, %__MODULE__{}} | {:error, atom()}
+  def start(initial_request) when is_map(initial_request) and not is_struct(initial_request) do
+    with {:ok, digest} <- sha512_digest(initial_request),
          do: {:ok, %__MODULE__{request_digest: digest}}
   end
 
-  def next(%__MODULE__{} = state, initial_request, page_token)
-      when is_map(initial_request) do
-    with {:ok, digest} <- Canonical.digest(initial_request),
-         true <- digest == state.request_digest do
+  def start(_initial_request), do: {:error, :invalid_request}
+
+  @spec next(term(), term(), term()) :: {:ok, %__MODULE__{}} | {:error, atom()}
+  def next(%__MODULE__{request_digest: request_digest} = state, initial_request, page_token) do
+    with {:state, true} <- {:state, valid_sha512_digest?(request_digest)},
+         {:request, true} <-
+           {:request, is_map(initial_request) and not is_struct(initial_request)},
+         {:token, true} <- {:token, is_nil(page_token) or is_binary(page_token)},
+         {:ok, digest} <- sha512_digest(initial_request),
+         {:match, true} <- {:match, digest == request_digest} do
       {:ok, %{state | page_token: page_token}}
     else
-      false -> {:error, :pagination_request_mutated}
+      {:state, false} -> {:error, :invalid_search_state}
+      {:request, false} -> {:error, :invalid_request}
+      {:token, false} -> {:error, :invalid_page_token}
+      {:match, false} -> {:error, :pagination_request_mutated}
       {:error, _} = error -> error
+    end
+  end
+
+  def next(_state, _initial_request, _page_token), do: {:error, :invalid_search_state}
+
+  defp valid_sha512_digest?(<<"sha512:", hex::binary>>) when byte_size(hex) == 128 do
+    Regex.match?(~r/\A[0-9a-f]{128}\z/, hex)
+  end
+
+  defp valid_sha512_digest?(_), do: false
+
+  defp sha512_digest(value) do
+    with {:ok, bytes} <- Canonical.encode(value) do
+      {:ok, "sha512:" <> Base.encode16(:crypto.hash(:sha512, bytes), case: :lower)}
     end
   end
 end

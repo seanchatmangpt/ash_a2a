@@ -103,6 +103,8 @@ defmodule AshA2A.Evidence.Class do
     AshA2A.Evidence.Merge
   ]
 
+  @sha512_digest_re ~r/\Asha512:[0-9a-f]{128}\z/
+
   @doc """
   Injects one evidence class struct.
 
@@ -147,7 +149,7 @@ defmodule AshA2A.Evidence.Class do
       observation.
 
       `:basis` is whatever was actually observed (a command, a test run, a
-      deploy id). Its `:erlang.term_to_binary/1` SHA-256 becomes
+      deploy id). Its `:erlang.term_to_binary/1` SHA-512 becomes
       `:evidence_digest`, which is what `AshA2A.Evidence.Class.promote/3`
       compares to decide whether new evidence was genuinely supplied.
 
@@ -171,7 +173,8 @@ defmodule AshA2A.Evidence.Class do
   @doc "The configured default class -- deliberately the weakest one."
   @spec default() :: module()
   def default do
-    Application.get_env(:ash_a2a, :evidence_class, AshA2A.Evidence.LocalTest)
+    mod = Application.get_env(:ash_a2a, :evidence_class, AshA2A.Evidence.LocalTest)
+    if class?(mod), do: mod, else: AshA2A.Evidence.LocalTest
   end
 
   @doc "Whether `module` is one of the six evidence classes."
@@ -198,13 +201,17 @@ defmodule AshA2A.Evidence.Class do
   def label(%module{}), do: module.label()
   def label(module) when is_atom(module), do: module.label()
 
-  @doc "SHA-256 of any term, used as the evidence digest."
+  @doc "SHA-512 ABI v2 digest (128 lowercase hex chars) of any term."
   @spec digest(term()) :: String.t()
-  def digest(term) do
-    "sha256:" <>
+  def digest(term), do: digest_v2(term)
+
+  @doc "SHA-512 ABI v2 digest (128 lowercase hex chars) of any term."
+  @spec digest_v2(term()) :: String.t()
+  def digest_v2(term) do
+    "sha512:" <>
       (term
        |> :erlang.term_to_binary([:deterministic])
-       |> then(&:crypto.hash(:sha256, &1))
+       |> then(&:crypto.hash(:sha512, &1))
        |> Base.encode16(case: :lower))
   end
 
@@ -222,17 +229,24 @@ defmodule AshA2A.Evidence.Class do
   """
   @spec build(module(), map(), String.t() | nil, [String.t()]) :: t()
   def build(module, basis, prior_digest, prior_consumed) do
-    evidence_digest = digest(basis)
+    evidence_digest = digest_v2(basis)
     consumed = Enum.uniq([evidence_digest | prior_consumed])
 
     struct!(module,
       evidence_digest: evidence_digest,
-      observed_at: DateTime.utc_now(),
+      observed_at: resolve_built_at(basis),
       chain_digest: link_digest(module, evidence_digest, prior_digest, consumed),
       prior_digest: prior_digest,
       basis: basis,
       consumed_evidence: consumed
     )
+  end
+
+  defp resolve_built_at(basis) do
+    case is_map(basis) && (Map.get(basis, :observed_at) || Map.get(basis, :built_at)) do
+      %DateTime{} = dt -> dt
+      _ -> DateTime.utc_now()
+    end
   end
 
   @doc """
@@ -247,15 +261,17 @@ defmodule AshA2A.Evidence.Class do
   """
   @spec link_digest(module(), String.t(), String.t() | nil, [String.t()]) :: String.t()
   def link_digest(module, evidence_digest, prior_digest, consumed_evidence) do
-    digest({module.label(), evidence_digest, prior_digest, Enum.sort(consumed_evidence)})
+    digest_v2({module.label(), evidence_digest, prior_digest, Enum.sort(consumed_evidence)})
   end
 
   @doc """
   Verifies that `value` is a genuinely earned class, not a hand-built one.
 
-  Four conditions, each separately refusable:
+  Five conditions, each separately refusable:
 
     * the recomputed `chain_digest` matches the recorded one
+      (`:evidence_chain_broken`);
+    * `basis` is a map whose `digest_v2/1` matches `evidence_digest`
       (`:evidence_chain_broken`);
     * the value's own evidence digest is in its `consumed_evidence`
       (`:evidence_chain_broken`);
@@ -271,7 +287,7 @@ defmodule AshA2A.Evidence.Class do
       iex> forged = %AshA2A.Evidence.Merge{
       ...>   evidence_digest: AshA2A.Evidence.Class.digest(%{forged: true}),
       ...>   observed_at: DateTime.utc_now(),
-      ...>   chain_digest: "sha256:whatever"
+      ...>   chain_digest: "sha512:whatever"
       ...> }
       iex> {:error, %{code: code}} = AshA2A.Evidence.Class.verify_chain(forged)
       iex> code
@@ -290,41 +306,72 @@ defmodule AshA2A.Evidence.Class do
     do: refuse(:not_an_evidence_class, "not an evidence class value")
 
   defp verify_class_chain(module, value) do
-    recomputed =
-      link_digest(module, value.evidence_digest, value.prior_digest, value.consumed_evidence)
+    rank = rank(module)
+    consumed = value.consumed_evidence
 
     cond do
-      recomputed != value.chain_digest ->
+      not is_list(consumed) ->
+        refuse(:evidence_chain_broken, "consumed_evidence must be a list")
+
+      link_digest(module, value.evidence_digest, value.prior_digest, consumed) !=
+          value.chain_digest ->
+        refuse(:evidence_chain_broken, "chain digest mismatch")
+
+      not is_map(value.basis) or digest_v2(value.basis) != value.evidence_digest ->
+        refuse(:evidence_chain_broken, "evidence basis digest mismatch")
+
+      rank > 1 and map_size(value.basis) == 0 ->
         refuse(
-          :evidence_chain_broken,
-          "#{module.label()} chain link does not match its own contents; recorded " <>
-            "#{inspect(value.chain_digest)}, recomputed #{inspect(recomputed)}"
+          :evidence_class_not_earned,
+          "#{module.label()} (rank #{rank}) requires non-empty evidence basis"
         )
 
-      value.evidence_digest not in value.consumed_evidence ->
+      not Enum.all?(consumed, &valid_sha512_digest?/1) ->
+        refuse(
+          :evidence_chain_broken,
+          "consumed_evidence entries must match sha512:<128 hex>"
+        )
+
+      length(Enum.uniq(consumed)) != length(consumed) ->
+        refuse(:evidence_chain_broken, "consumed_evidence contains duplicate digests")
+
+      value.evidence_digest not in consumed ->
         refuse(
           :evidence_chain_broken,
           "#{module.label()} does not carry its own evidence in its consumed set"
         )
 
-      rank(module) > 1 and is_nil(value.prior_digest) ->
+      rank == 1 and not is_nil(value.prior_digest) ->
+        refuse(:evidence_chain_broken, "#{module.label()} (rank 1) must have nil prior_digest")
+
+      rank > 1 and is_nil(value.prior_digest) ->
         refuse(
           :evidence_class_not_earned,
-          "#{module.label()} (rank #{rank(module)}) has no predecessor link; a class above " <>
+          "#{module.label()} (rank #{rank}) has no predecessor link; a class above " <>
             "local_test is reached by promotion, never constructed"
         )
 
-      length(value.consumed_evidence) < rank(module) ->
+      rank > 1 and not valid_sha512_digest?(value.prior_digest) ->
+        refuse(:evidence_chain_broken, "prior_digest must match sha512:<128 hex>")
+
+      length(consumed) < rank ->
+        distinct = length(consumed)
+
         refuse(
           :evidence_class_not_earned,
-          "#{module.label()} (rank #{rank(module)}) carries only " <>
-            "#{length(value.consumed_evidence)} distinct evidence(s); one per step is required"
+          "#{module.label()} (rank #{rank}) carries only " <>
+            "#{distinct} distinct evidence(s); one per step is required"
         )
 
       true ->
         :ok
     end
   end
+
+  defp valid_sha512_digest?(digest) when is_binary(digest),
+    do: Regex.match?(@sha512_digest_re, digest)
+
+  defp valid_sha512_digest?(_), do: false
 
   @doc """
   The class immediately above `class`, or `:error` at the top of the chain.
@@ -392,6 +439,12 @@ defmodule AshA2A.Evidence.Class do
           "#{from.label()} cannot reach #{target.label()}#{via(from, target)}"
         )
 
+      is_list(new_basis) and not pair_list?(new_basis) ->
+        refuse(
+          :promotion_without_new_evidence,
+          "#{target.label()} requires a map or keyword-pair list basis"
+        )
+
       true ->
         promote_verified(current, from, target, Map.new(new_basis))
     end
@@ -401,7 +454,7 @@ defmodule AshA2A.Evidence.Class do
     do: refuse(:not_an_evidence_class, "promotion source is not an evidence class value")
 
   defp promote_verified(current, from, target, new_basis) do
-    new_digest = digest(new_basis)
+    new_digest = digest_v2(new_basis)
 
     cond do
       match?({:error, _}, verify_chain(current)) ->
@@ -476,6 +529,9 @@ defmodule AshA2A.Evidence.Class do
     end
   end
 
+  defp do_assert_at_least(_value, _required),
+    do: refuse(:not_an_evidence_class, "not an evidence class value")
+
   defp class_label(%module{}), do: class_label(module)
 
   defp class_label(module) when is_atom(module),
@@ -486,13 +542,17 @@ defmodule AshA2A.Evidence.Class do
   defp chain_of(%module{chain_digest: chain_digest}) when is_atom(module), do: chain_digest
   defp chain_of(_other), do: nil
 
-  defp offered_digest(basis) when is_map(basis), do: digest(basis)
+  defp offered_digest(basis) when is_map(basis), do: digest_v2(basis)
 
   defp offered_digest(basis) when is_list(basis) do
-    if Enum.all?(basis, &match?({_, _}, &1)), do: digest(Map.new(basis))
+    if pair_list?(basis), do: digest_v2(Map.new(basis))
   end
 
   defp offered_digest(_basis), do: nil
+
+  defp pair_list?([]), do: true
+  defp pair_list?([{_, _} | rest]), do: pair_list?(rest)
+  defp pair_list?(_), do: false
 
   defp emit(decision, result, meta) do
     {outcome, code, chain_digest} =

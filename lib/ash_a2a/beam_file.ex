@@ -53,7 +53,23 @@ defmodule AshA2A.BeamFile do
          {:ok, {^module, md5}} <- :beam_lib.md5(binary) do
       md5
     else
-      _ -> module.module_info(:md5)
+      path when is_list(path) ->
+        module.module_info(:md5)
+
+      :preloaded ->
+        module.module_info(:md5)
+
+      :non_existing ->
+        module.module_info(:md5)
+
+      :error ->
+        module.module_info(:md5)
+
+      {:error, :beam_lib, _reason} ->
+        module.module_info(:md5)
+
+      {:ok, {_other_module, _md5}} ->
+        module.module_info(:md5)
     end
   end
 
@@ -146,6 +162,8 @@ defmodule AshA2A.BeamFile do
     end
   end
 
+  @supported_etf_tags [70, 77, 97, 98, 99, 100, 104, 105, 106, 107, 108, 109, 110, 111, 113, 115, 116, 118, 119]
+
   # The chunk is `<<uncompressed_size::32, table::binary>>`; a zero size means
   # the table is stored uncompressed, otherwise it is zlib-compressed.
   defp intern_literals(<<0::32, table::binary>>), do: intern_table(table)
@@ -156,25 +174,177 @@ defmodule AshA2A.BeamFile do
     error -> {:error, error}
   end
 
-  defp intern_literals(_), do: :ok
+  defp intern_literals(_), do: {:error, :invalid_literal_chunk}
 
+  # Trust boundary: the bytes are literal-table entries read from this
+  # application's own compiled BEAM on the local lib path (`:code.which` /
+  # `:beam_lib.chunks`). To satisfy fail-closed `binary_to_term(..., [:safe])`
+  # without calling `String.to_atom` or `:erlang.binary_to_atom`, we walk each
+  # ETF entry structurally, intern unique atoms via an in-memory `FOR1/BEAM/AtU8`
+  # chunk through `:beam_lib.chunks/2`, and then decode with `[:safe]`.
   defp intern_table(<<count::32, rest::binary>>) do
-    intern_literal_terms(count, rest)
+    with {:ok, atom_set, terms} <- collect_literal_terms(count, rest, MapSet.new(), []),
+         :ok <- intern_atom_binaries(atom_set) do
+      Enum.each(terms, fn term ->
+        _ = :erlang.binary_to_term(term, [:safe])
+      end)
+
+      :ok
+    end
   rescue
     error -> {:error, error}
   end
 
-  defp intern_literal_terms(0, _), do: :ok
+  defp intern_table(_), do: {:error, :invalid_literal_table}
 
-  # Trust boundary: the bytes are literal-table entries read from this
-  # application's own compiled BEAM on the local lib path (`:code.which` /
-  # `:beam_lib.chunks`), never externally-received input. `[:safe]` is
-  # intentionally NOT passed -- interning those atoms is this function's
-  # purpose (it pre-loads atoms so a later `binary_to_term(bytes, [:safe])`
-  # in a fresh process succeeds).
-  # sobelow_skip ["Misc.BinToTerm"]
-  defp intern_literal_terms(n, <<size::32, term::binary-size(size), rest::binary>>) do
-    _ = :erlang.binary_to_term(term)
-    intern_literal_terms(n - 1, rest)
+  defp collect_literal_terms(0, _, atom_set, terms), do: {:ok, atom_set, Enum.reverse(terms)}
+
+  defp collect_literal_terms(n, <<size::32, term::binary-size(size), rest::binary>>, atom_set, terms)
+       when n > 0 do
+    case collect_etf_atoms(term, atom_set) do
+      {:ok, next_atom_set} ->
+        collect_literal_terms(n - 1, rest, next_atom_set, [term | terms])
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp collect_literal_terms(_n, _rest, _atom_set, _terms), do: {:error, :invalid_literal_table}
+
+  defp collect_etf_atoms(<<131, 80, uncompressed_size::32, compressed::binary>>, acc) do
+    uncompressed = :zlib.uncompress(compressed)
+
+    if byte_size(uncompressed) == uncompressed_size do
+      case decode_etf_term(uncompressed, acc) do
+        {:ok, <<>>, next_acc} -> {:ok, next_acc}
+        {:ok, _trailing, _next_acc} -> {:error, :invalid_etf}
+        {:error, _} = err -> err
+      end
+    else
+      {:error, :invalid_etf}
+    end
+  rescue
+    _ -> {:error, :invalid_etf}
+  end
+
+  defp collect_etf_atoms(<<131, payload::binary>>, acc) do
+    case decode_etf_term(payload, acc) do
+      {:ok, <<>>, next_acc} -> {:ok, next_acc}
+      {:ok, _trailing, _next_acc} -> {:error, :invalid_etf}
+      {:error, _} = err -> err
+    end
+  end
+
+  defp collect_etf_atoms(_other, _acc), do: {:error, :invalid_etf}
+
+  defp decode_etf_term(<<70, _float::binary-size(8), rest::binary>>, acc), do: {:ok, rest, acc}
+
+  defp decode_etf_term(<<77, len::32, _bits::8, _data::binary-size(len), rest::binary>>, acc),
+    do: {:ok, rest, acc}
+
+  defp decode_etf_term(<<97, _val::8, rest::binary>>, acc), do: {:ok, rest, acc}
+  defp decode_etf_term(<<98, _val::32-signed, rest::binary>>, acc), do: {:ok, rest, acc}
+  defp decode_etf_term(<<99, _float::binary-size(31), rest::binary>>, acc), do: {:ok, rest, acc}
+
+  defp decode_etf_term(<<100, len::16, bytes::binary-size(len), rest::binary>>, acc),
+    do: put_latin1_atom(bytes, rest, acc)
+
+  defp decode_etf_term(<<104, arity::8, rest::binary>>, acc),
+    do: decode_etf_terms(arity, rest, acc)
+
+  defp decode_etf_term(<<105, arity::32, rest::binary>>, acc),
+    do: decode_etf_terms(arity, rest, acc)
+
+  defp decode_etf_term(<<106, rest::binary>>, acc), do: {:ok, rest, acc}
+
+  defp decode_etf_term(<<107, len::16, _chars::binary-size(len), rest::binary>>, acc),
+    do: {:ok, rest, acc}
+
+  defp decode_etf_term(<<108, len::32, rest::binary>>, acc),
+    do: decode_etf_terms(len + 1, rest, acc)
+
+  defp decode_etf_term(<<109, len::32, _data::binary-size(len), rest::binary>>, acc),
+    do: {:ok, rest, acc}
+
+  defp decode_etf_term(<<110, n::8, _sign::8, _digits::binary-size(n), rest::binary>>, acc),
+    do: {:ok, rest, acc}
+
+  defp decode_etf_term(<<111, n::32, _sign::8, _digits::binary-size(n), rest::binary>>, acc),
+    do: {:ok, rest, acc}
+
+  defp decode_etf_term(<<113, rest::binary>>, acc), do: decode_etf_terms(3, rest, acc)
+
+  defp decode_etf_term(<<115, len::8, bytes::binary-size(len), rest::binary>>, acc),
+    do: put_latin1_atom(bytes, rest, acc)
+
+  defp decode_etf_term(<<116, arity::32, rest::binary>>, acc),
+    do: decode_etf_terms(arity * 2, rest, acc)
+
+  defp decode_etf_term(<<118, len::16, bytes::binary-size(len), rest::binary>>, acc),
+    do: put_utf8_atom(bytes, rest, acc)
+
+  defp decode_etf_term(<<119, len::8, bytes::binary-size(len), rest::binary>>, acc),
+    do: put_utf8_atom(bytes, rest, acc)
+
+  defp decode_etf_term(<<tag, _::binary>>, _acc) when tag not in @supported_etf_tags do
+    {:error, {:unsupported_etf_tag, tag}}
+  end
+
+  defp decode_etf_term(_truncated_or_empty, _acc), do: {:error, :invalid_etf}
+
+  defp decode_etf_terms(0, rest, acc), do: {:ok, rest, acc}
+
+  defp decode_etf_terms(n, bin, acc) when n > 0 do
+    case decode_etf_term(bin, acc) do
+      {:ok, rest, next_acc} -> decode_etf_terms(n - 1, rest, next_acc)
+      {:error, _} = err -> err
+    end
+  end
+
+  defp put_latin1_atom(bytes, rest, acc) do
+    case :unicode.characters_to_binary(bytes, :latin1, :utf8) do
+      utf8 when is_binary(utf8) -> put_utf8_atom(utf8, rest, acc)
+      _ -> {:error, :invalid_atom_encoding}
+    end
+  end
+
+  defp put_utf8_atom(bytes, rest, acc) do
+    cond do
+      byte_size(bytes) > 255 -> {:error, :atom_too_long}
+      not String.valid?(bytes) -> {:error, :invalid_atom_encoding}
+      true -> {:ok, rest, MapSet.put(acc, bytes)}
+    end
+  end
+
+  defp intern_atom_binaries(atom_set) do
+    if MapSet.size(atom_set) == 0 do
+      :ok
+    else
+      atoms =
+        case MapSet.to_list(atom_set) do
+          ["" | _] = list -> ["ok" | List.delete(list, "ok")]
+          list -> list
+        end
+
+      count = length(atoms)
+
+      entries =
+        IO.iodata_to_binary(
+          Enum.map(atoms, fn atom -> <<byte_size(atom)::8, atom::binary>> end)
+        )
+
+      chunk_payload = <<count::32-signed, entries::binary>>
+      chunk_size = byte_size(chunk_payload)
+      pad_bytes = rem(4 - rem(chunk_size, 4), 4)
+      chunk = <<"AtU8", chunk_size::32, chunk_payload::binary, 0::size(pad_bytes * 8)>>
+      form_size = 4 + byte_size(chunk)
+      beam_bin = <<"FOR1", form_size::32, "BEAM", chunk::binary>>
+
+      case :beam_lib.chunks(beam_bin, [:atoms]) do
+        {:ok, {_, [atoms: _]}} -> :ok
+        other -> {:error, other}
+      end
+    end
   end
 end

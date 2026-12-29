@@ -31,13 +31,13 @@ defmodule AshA2A.Domain.Verifiers.VerifyMounts do
   end
 
   defp run_checks(mounts, module) do
-    with {:ok, unavailable_warnings} <- verify_agents_exist(mounts, module),
+    with :ok <- verify_agents_exist(mounts, module),
          :ok <- verify_agent_modules(mounts, module),
          :ok <- verify_path_shape(mounts, module),
          :ok <- verify_unique_paths(mounts, module),
          :ok <- verify_no_prefix_overlap(mounts, module),
          :ok <- verify_unique_agent_bindings(mounts, module) do
-      case unavailable_warnings ++ grpc_warnings(mounts) do
+      case grpc_warnings(mounts) do
         [] -> :ok
         warnings -> {:warn, warnings}
       end
@@ -45,23 +45,21 @@ defmodule AshA2A.Domain.Verifiers.VerifyMounts do
   end
 
   defp verify_agents_exist(mounts, module) do
-    Enum.reduce_while(mounts, {:ok, []}, fn
-      %Mount{agent: nil}, {:ok, warnings} ->
-        {:cont, {:ok, warnings}}
+    Enum.reduce_while(mounts, :ok, fn
+      %Mount{agent: nil}, :ok ->
+        {:cont, :ok}
 
-      %Mount{agent: agent, path: path} = mount, {:ok, warnings} ->
+      %Mount{agent: agent, path: path} = mount, :ok ->
         case Code.ensure_compiled(agent) do
           {:module, _} ->
-            {:cont, {:ok, warnings}}
+            {:cont, :ok}
 
-          {:error, :unavailable} ->
-            warning =
-              "mount `#{path}` references agent `#{inspect(agent)}`, which is not yet compiled; " <>
-                "cannot verify it is an AshA2A.Agent at compile time."
+          {:error, reason} ->
+            detail =
+              if reason == :unavailable,
+                do: "is not yet compiled",
+                else: "does not exist"
 
-            {:cont, {:ok, warnings ++ [warning]}}
-
-          {:error, _} ->
             {:halt,
              {:error,
               Spark.Error.DslError.exception(
@@ -69,7 +67,7 @@ defmodule AshA2A.Domain.Verifiers.VerifyMounts do
                 path: [:transport, :mount],
                 location: Spark.Dsl.Entity.anno(mount),
                 message:
-                  "mount `#{path}` references agent `#{inspect(agent)}`, which does not exist " <>
+                  "mount `#{path}` references agent `#{inspect(agent)}`, which #{detail} " <>
                     "-- mounted agents must be compiled before the domain that mounts them"
               )}}
         end
@@ -84,25 +82,19 @@ defmodule AshA2A.Domain.Verifiers.VerifyMounts do
         {:cont, :ok}
 
       %Mount{agent: agent, path: path} = mount, :ok ->
-        cond do
-          not Code.ensure_loaded?(agent) ->
-            # Already warned as `:unavailable` in `verify_agents_exist/2`.
-            {:cont, :ok}
-
-          agent_module?(agent) ->
-            {:cont, :ok}
-
-          true ->
-            {:halt,
-             {:error,
-              Spark.Error.DslError.exception(
-                module: module,
-                path: [:transport, :mount],
-                location: Spark.Dsl.Entity.anno(mount),
-                message:
-                  "mount `#{path}` references `#{inspect(agent)}`, which is not an AshA2A.Agent " <>
-                    "(expected a module defined with `use AshA2A.Agent`)"
-              )}}
+        if agent_module?(agent) do
+          {:cont, :ok}
+        else
+          {:halt,
+           {:error,
+            Spark.Error.DslError.exception(
+              module: module,
+              path: [:transport, :mount],
+              location: Spark.Dsl.Entity.anno(mount),
+              message:
+                "mount `#{path}` references `#{inspect(agent)}`, which is not an AshA2A.Agent " <>
+                  "(expected a module defined with `use AshA2A.Agent`)"
+            )}}
         end
     end)
   end

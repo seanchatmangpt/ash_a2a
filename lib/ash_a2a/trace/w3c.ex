@@ -46,7 +46,8 @@ defmodule AshA2A.Trace.W3C do
          true <- span_id != String.duplicate("0", 16) do
       {:ok, %{version: version, trace_id: trace_id, span_id: span_id, flags: flags}}
     else
-      _ -> :error
+      false -> :error
+      parts when is_list(parts) -> :error
     end
   end
 

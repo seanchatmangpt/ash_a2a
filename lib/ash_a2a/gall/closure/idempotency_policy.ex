@@ -13,7 +13,7 @@ defmodule AshA2A.Gall.Closure.IdempotencyPolicy do
     candidate_digest = AshA2A.Gall.Fields.get(candidate, :candidate_digest)
 
     cond do
-      not is_binary(candidate_digest) ->
+      not AshA2A.Gall.Fields.non_empty_binary?(candidate_digest) ->
         {:error, {:refused_gall, :idempotency_policy, :missing_candidate_digest}}
 
       not is_binary(key) or key == "" ->

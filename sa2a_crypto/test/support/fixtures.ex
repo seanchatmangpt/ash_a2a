@@ -14,7 +14,7 @@ defmodule Sa2aCrypto.Fixtures do
         "v" => 1,
         "alg" => alg,
         "kid" => kid,
-        "effect_digest" => "sha256:" <> String.duplicate("ab", 32),
+        "effect_digest" => "sha512:" <> String.duplicate("ab", 64),
         "principal" => "agent:alice",
         "policy_epoch" => 3,
         "revocation_epoch" => 7,

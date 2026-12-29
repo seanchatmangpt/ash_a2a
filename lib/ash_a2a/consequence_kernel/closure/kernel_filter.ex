@@ -3,11 +3,8 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ConsequenceKernel.Closure.KernelFilter do
+  alias AshA2A.ConsequenceKernel.Closure.CallerPolicy
+
   @spec outside([%{required(:caller) => term(), optional(atom()) => term()}]) :: [map()]
-  def outside(edges),
-    do:
-      Enum.reject(
-        edges,
-        &String.starts_with?(to_string(&1.caller), "Elixir.AshA2A.ConsequenceKernel")
-      )
+  def outside(edges), do: Enum.reject(edges, &CallerPolicy.kernel?(&1.caller))
 end

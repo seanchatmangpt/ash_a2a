@@ -28,27 +28,43 @@ defmodule AshA2A.SecurityProfile.Template do
   request-data input.
   """
 
+  @allowed_opts [:env, :requested]
+  @allowed_envs [:dev, :test, :prod]
+
   defmacro __using__(opts) do
-    env = Keyword.fetch!(opts, :env)
-    requested = Keyword.fetch!(opts, :requested)
+    {env, requested} = validate_opts!(opts, __CALLER__)
 
-    quote bind_quoted: [env: env, requested: requested] do
-      @sp_env env
-      @sp_requested requested
-      @sp_dev_bypass_compiled env != :prod
-      @sp_profiles [:strict, :legacy_compat] ++ if(env != :prod, do: [:dev_bypass], else: [])
-
-      if @sp_requested not in @sp_profiles do
+    quote bind_quoted: [env: env, requested: requested, allowed_envs: @allowed_envs] do
+      if env not in allowed_envs do
         raise CompileError,
           file: __ENV__.file,
           line: __ENV__.line,
           description:
+            "unknown security profile env #{inspect(env)}; allowed: #{inspect(allowed_envs)}"
+      end
+
+      @sp_env env
+      @sp_requested requested
+      @sp_dev_bypass_compiled env != :prod
+      @sp_profiles [:strict] ++ if(env != :prod, do: [:dev_bypass], else: [])
+
+      if @sp_requested not in @sp_profiles do
+        description =
+          if @sp_requested == :legacy_compat do
+            "0xE864 DIV-LOUPE-04: :legacy_compat profile is excised"
+          else
             "unknown security profile #{inspect(@sp_requested)} for env #{inspect(@sp_env)}; " <>
               "allowed: #{inspect(@sp_profiles)}" <>
               if(@sp_env == :prod and @sp_requested == :dev_bypass,
                 do: " (the dev_bypass profile is compiled out of prod builds)",
                 else: ""
               )
+          end
+
+        raise CompileError,
+          file: __ENV__.file,
+          line: __ENV__.line,
+          description: description
       end
 
       @doc "The build's security profile (a compile-time constant)."
@@ -61,7 +77,7 @@ defmodule AshA2A.SecurityProfile.Template do
 
       @doc "True under the explicit `:legacy_compat` profile."
       @spec legacy_compat?() :: boolean()
-      def legacy_compat?, do: unquote(@sp_requested == :legacy_compat)
+      def legacy_compat?, do: false
 
       @doc "Whether this build contains the dev_bypass code at all (false in prod)."
       @spec dev_bypass_compiled?() :: boolean()
@@ -110,11 +126,60 @@ defmodule AshA2A.SecurityProfile.Template do
       discarded, so request data cannot forge or switch it.
       """
       @spec stamp(map()) :: map()
-      def stamp(map) when is_map(map) do
+      def stamp(map) when is_map(map) and not is_map_key(map, :__struct__) do
         map
         |> Map.delete("security_profile")
         |> Map.put(:security_profile, unquote(@sp_requested))
       end
     end
   end
+
+  defp validate_opts!(opts, caller) do
+    unless strict_keyword_list?(opts) do
+      compile_error!(
+        caller,
+        "AshA2A.SecurityProfile.Template options must be a keyword list, got: #{inspect(opts)}"
+      )
+    end
+
+    keys = Keyword.keys(opts)
+    duplicates = keys -- Enum.uniq(keys)
+
+    if duplicates != [] do
+      compile_error!(
+        caller,
+        "duplicate AshA2A.SecurityProfile.Template option(s): #{inspect(Enum.uniq(duplicates))}"
+      )
+    end
+
+    unknown = keys -- @allowed_opts
+
+    if unknown != [] do
+      compile_error!(
+        caller,
+        "unknown AshA2A.SecurityProfile.Template option(s) #{inspect(unknown)}; " <>
+          "allowed: #{inspect(@allowed_opts)}"
+      )
+    end
+
+    missing = @allowed_opts -- keys
+
+    if missing != [] do
+      compile_error!(
+        caller,
+        "missing required AshA2A.SecurityProfile.Template option(s) #{inspect(missing)}; " <>
+          "required: #{inspect(@allowed_opts)}"
+      )
+    end
+
+    {Keyword.fetch!(opts, :env), Keyword.fetch!(opts, :requested)}
+  end
+
+  defp compile_error!(caller, description) do
+    raise CompileError, file: caller.file, line: caller.line, description: description
+  end
+
+  defp strict_keyword_list?([]), do: true
+  defp strict_keyword_list?([{key, _value} | rest]) when is_atom(key), do: strict_keyword_list?(rest)
+  defp strict_keyword_list?(_), do: false
 end

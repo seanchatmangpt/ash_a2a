@@ -103,7 +103,8 @@ defmodule Actuator.Fence do
          true <- ctx.allowed_capabilities == :all or e.capability in ctx.allowed_capabilities do
       :ok
     else
-      _ -> {:error, :capability_mismatch}
+      :error -> {:error, :capability_mismatch}
+      false -> {:error, :capability_mismatch}
     end
   end
 
@@ -131,7 +132,8 @@ defmodule Actuator.Fence do
          true <- spec.module.size(e.params) <= declared do
       :ok
     else
-      _ -> {:error, :resource_bounds_exceeded}
+      :error -> {:error, :resource_bounds_exceeded}
+      false -> {:error, :resource_bounds_exceeded}
     end
   end
 

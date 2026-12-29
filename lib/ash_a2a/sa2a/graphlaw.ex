@@ -35,6 +35,8 @@ defmodule AshA2A.SA2A.Graphlaw do
   portability corpus.
   """
 
+  alias AshA2A.GraphLaw.EngineLoad
+
   @wasm_env_var "SA2A_GRAPHLAW_WASM"
 
   @doc """
@@ -50,16 +52,26 @@ defmodule AshA2A.SA2A.Graphlaw do
   """
   @spec wasm_path(keyword()) :: String.t()
   def wasm_path(opts \\ []) do
-    Keyword.get(opts, :wasm_path) ||
-      System.get_env(@wasm_env_var) ||
-      Application.get_env(:ash_a2a, :sa2a_graphlaw_wasm) ||
+    [
+      Keyword.get(opts, :wasm_path),
+      System.get_env(@wasm_env_var),
+      Application.get_env(:ash_a2a, :sa2a_graphlaw_wasm)
+    ]
+    |> Enum.find(&(is_binary(&1) and &1 != "")) ||
       AshA2A.GraphLaw.wasm_path()
   end
 
   @doc "Path to the committed Node driver that implements the wasm-bindgen ABI."
   @spec driver_path() :: String.t()
-  def driver_path,
-    do: Path.join([to_string(:code.priv_dir(:ash_a2a)), "sa2a_graphlaw", "verify.mjs"])
+  def driver_path do
+    case :code.priv_dir(:ash_a2a) do
+      {:error, :bad_name} ->
+        Path.expand("../../../priv/sa2a_graphlaw/verify.mjs", __DIR__)
+
+      priv ->
+        Path.join([to_string(priv), "sa2a_graphlaw", "verify.mjs"])
+    end
+  end
 
   @doc """
   Whether a real run is possible here: a real `node` on PATH, the real driver on
@@ -72,11 +84,20 @@ defmodule AshA2A.SA2A.Graphlaw do
   def available?(opts \\ []) do
     cond do
       System.find_executable("node") == nil -> {:unavailable, :node_not_installed}
-      not File.exists?(driver_path()) -> {:unavailable, :driver_missing}
-      not File.exists?(wasm_path(opts)) -> {:unavailable, :wasm_not_built}
+      not regular_file?(driver_path()) -> {:unavailable, :driver_missing}
+      not regular_file?(wasm_path(opts)) -> {:unavailable, :wasm_not_built}
       true -> :ok
     end
   end
+
+  defp regular_file?(path) when is_binary(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular}} -> true
+      _ -> false
+    end
+  end
+
+  defp regular_file?(_), do: false
 
   @doc """
   Really runs the real wasm over the real corpus directory and returns the
@@ -90,6 +111,8 @@ defmodule AshA2A.SA2A.Graphlaw do
     * `:sa2a_graphlaw_nonzero_exit`
     * `:sa2a_graphlaw_non_json_stdout`
     * `:sa2a_graphlaw_driver_error`
+    * `:graphlaw_wasm_digest_mismatch` -- wasm bytes or Node-reported digest differ from the pin
+    * `:graphlaw_wasm_unpinned_refused` -- `:unpinned` requested without `:graphlaw_allow_unpinned`
   """
   @spec measure(String.t(), keyword()) :: {:ok, map()} | {:error, map()}
   def measure(corpus_dir, opts \\ []) when is_binary(corpus_dir) do
@@ -103,15 +126,54 @@ defmodule AshA2A.SA2A.Graphlaw do
   end
 
   defp run(corpus_dir, opts) do
+    wasm = wasm_path(opts)
+
+    with :ok <- check_pin(wasm, opts),
+         {:ok, %{output: stdout, exit: exit_code}} <- exec_node(corpus_dir, wasm),
+         {:ok, decoded} <- decode(stdout, exit_code),
+         :ok <- check_reported_digest(decoded, opts) do
+      {:ok, decoded}
+    end
+  end
+
+  defp exec_node(corpus_dir, wasm) do
     case AshA2A.SafeExec.run(
            :node,
-           [{:path, driver_path()}, {:path, corpus_dir}, {:path, wasm_path(opts)}]
+           [{:path, driver_path()}, {:path, corpus_dir}, {:path, wasm}]
          ) do
-      {:ok, %{output: stdout, exit: exit_code}} ->
-        decode(stdout, exit_code)
+      {:ok, result} ->
+        {:ok, result}
 
       {:error, %{code: code} = detail} ->
         {:error, %{code: :sa2a_graphlaw_unavailable, detail: code, safe_exec: detail}}
+    end
+  end
+
+  defp check_pin(wasm, opts) do
+    expected = EngineLoad.expected_sha256(opts)
+
+    case File.read(wasm) do
+      {:ok, bytes} ->
+        digest = :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
+        EngineLoad.check_digest(digest, expected)
+
+      {:error, reason} ->
+        {:error, %{code: :sa2a_graphlaw_unavailable, detail: {:wasm_unreadable, reason}}}
+    end
+  end
+
+  defp check_reported_digest(decoded, opts) do
+    expected = EngineLoad.expected_sha256(opts)
+
+    case {Map.get(decoded, "wasm_sha256"), expected} do
+      {reported, _} when is_binary(reported) ->
+        EngineLoad.check_digest(reported, expected)
+
+      {_missing, :unpinned} ->
+        EngineLoad.check_digest("", :unpinned)
+
+      {missing, expected} ->
+        {:error, %{code: :graphlaw_wasm_digest_mismatch, expected: expected, actual: missing}}
     end
   end
 

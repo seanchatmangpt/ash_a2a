@@ -76,8 +76,12 @@ defmodule AshA2A.Protocol.JSONRPC do
           | {:stream, String.t(), map(), String.t() | integer() | nil}
 
   @doc "Called for `message/send` and `message/stream` requests."
-  @callback handle_send(AshA2A.Protocol.Message.t(), params :: map(), context :: map()) ::
-              {:ok, AshA2A.Protocol.Task.t() | AshA2A.Protocol.Message.t()} | {:error, Error.t()}
+  @callback handle_send(AshA2A.Protocol.Message.t() | nil, params :: map(), context :: map()) ::
+              {:ok,
+               AshA2A.Protocol.Task.t()
+               | AshA2A.Protocol.Message.t()
+               | {:artifact_only, String.t()}}
+              | {:error, Error.t()}
 
   @doc "Called for `tasks/get` requests."
   @callback handle_get(task_id :: String.t(), params :: map(), context :: map()) ::
@@ -192,7 +196,6 @@ defmodule AshA2A.Protocol.JSONRPC do
     with {:ok, decoded} <- decode_updates(req.params),
          :ok <- lift(ClientArtifacts.check_user_artifacts(card_of(handler, ctx), decoded)),
          {:ok, message} <- decode_optional_message(req.params),
-         :ok <- check_if_generation_match(ctx, message, configuration, req.params),
          {:ok, result} <- send_or_update(handler, message, decoded, req.params, ctx),
          {:ok, result} <- apply_artifact_updates(handler, ctx, result, message, decoded),
          {:ok, encoded} <- encode_send_result(result, history_length, timeline_length) do
@@ -249,11 +252,12 @@ defmodule AshA2A.Protocol.JSONRPC do
 
   defp dispatch(%Request{method: "tasks/list"} = req, handler, ctx) do
     if exports?(handler, :handle_list, 2) do
-      case safe_call(fn -> handler.handle_list(req.params, ctx) end) do
-        {:ok, result} ->
-          timeline_length = Request.timeline_length(req.params)
-          {:reply, Response.success(req.id, encode_list_result(result, timeline_length))}
+      timeline_length = Request.timeline_length(req.params)
 
+      with {:ok, result} <- safe_call(fn -> handler.handle_list(req.params, ctx) end),
+           {:ok, encoded} <- encode_list_result(result, timeline_length) do
+        {:reply, Response.success(req.id, encoded)}
+      else
         {:error, %Error{} = error} ->
           {:reply, Response.error(req.id, error)}
       end
@@ -403,11 +407,18 @@ defmodule AshA2A.Protocol.JSONRPC do
   defp decode_page_token(""), do: {:ok, 0}
 
   defp decode_page_token(token) when is_binary(token) do
-    with {:ok, bin} <- Base.url_decode64(token, padding: false),
-         {offset, ""} when offset >= 0 <- Integer.parse(bin) do
-      {:ok, offset}
-    else
-      _ -> {:error, Error.invalid_params("\"pageToken\" is not a valid page token")}
+    invalid = {:error, Error.invalid_params("\"pageToken\" is not a valid page token")}
+
+    case Base.url_decode64(token, padding: false) do
+      {:ok, bin} ->
+        case Integer.parse(bin) do
+          {offset, ""} when offset >= 0 -> {:ok, offset}
+          {_offset, _rest} -> invalid
+          :error -> invalid
+        end
+
+      :error ->
+        invalid
     end
   end
 
@@ -428,7 +439,7 @@ defmodule AshA2A.Protocol.JSONRPC do
 
     case AshA2A.Protocol.JSON.decode(source, :push_notification_config) do
       {:ok, _config} = ok -> ok
-      {:error, reason} -> {:error, Error.invalid_params(inspect(reason))}
+      {:error, _reason} -> {:error, Error.invalid_params("\"pushNotificationConfig\" is invalid")}
     end
   end
 
@@ -454,7 +465,7 @@ defmodule AshA2A.Protocol.JSONRPC do
       updates ->
         case ClientArtifacts.decode_updates(updates) do
           {:ok, _} = ok -> ok
-          {:error, reason} -> {:error, Error.invalid_params(inspect(reason))}
+          {:error, _reason} -> {:error, Error.invalid_params("\"artifactUpdates\" is invalid")}
         end
     end
   end
@@ -471,9 +482,15 @@ defmodule AshA2A.Protocol.JSONRPC do
   defp card_of(handler, ctx) do
     cond do
       exports?(handler, :handle_get_agent_card, 1) ->
-        case handler.handle_get_agent_card(ctx) do
+        case safe_call(fn ->
+               case handler.handle_get_agent_card(ctx) do
+                 {:ok, _} = ok -> ok
+                 {:error, %Error{}} = err -> err
+                 _ -> {:ok, nil}
+               end
+             end) do
           {:ok, card} -> card
-          _ -> nil
+          {:error, _} -> nil
         end
 
       not is_nil(Map.get(ctx, :agent)) ->
@@ -488,58 +505,10 @@ defmodule AshA2A.Protocol.JSONRPC do
     end
   end
 
-  defp fetch_task(%{agent: agent}, task_id) when not is_nil(agent) and is_binary(task_id) do
-    GenServer.call(agent, {:get_task, task_id})
-  catch
-    :exit, _ -> {:error, :not_found}
-  end
-
-  defp fetch_task(_ctx, _task_id), do: {:error, :not_found}
-
-  # ifGenerationMatch applies only to a message targeting an EXISTING task.
-  defp check_if_generation_match(ctx, message, configuration, params) do
-    expected = Request.if_generation_match(configuration)
-
-    # Message-less (artifact-only) send: the target is the single taskId the
-    # artifactUpdates name.
-    target_id =
-      cond do
-        not is_nil(message) -> message.task_id
-        true -> artifact_only_task_id(params)
-      end
-
-    with true <- not is_nil(expected) and is_binary(target_id),
-         {:ok, task} <- fetch_task(ctx, target_id) do
-      case ClientArtifacts.check_generation(task, expected) do
-        :ok ->
-          :ok
-
-        {:error, :generation_mismatch} ->
-          {:error,
-           Error.task_generation_mismatch(nil,
-             task_id: task.id,
-             expected: expected,
-             actual: AshA2A.Protocol.Task.Generation.generation_of(task)
-           )}
-      end
-    else
-      _ -> :ok
-    end
-  end
-
-  defp artifact_only_task_id(params) do
-    params
-    |> Request.artifact_updates()
-    |> Enum.map(&(&1["taskId"] || &1["task_id"]))
-    |> Enum.uniq()
-    |> case do
-      [task_id] when is_binary(task_id) -> task_id
-      _ -> nil
-    end
-  end
-
-  # Artifact-only send: no message, updates target an existing task. The
-  # handler's `handle_get/3` is the authorization gate for that task.
+  # Artifact-only send: no message, updates target an existing task. Route
+  # authorization through `handle_send/3` (`:send` write gate), never
+  # `handle_get/3` (`:get` read gate), and require the authorized task ID
+  # returned by `handle_send/3` to match the `artifactUpdates` target.
   defp send_or_update(handler, nil, decoded, params, ctx) do
     ids =
       params
@@ -548,9 +517,19 @@ defmodule AshA2A.Protocol.JSONRPC do
       |> Enum.uniq()
 
     case {ids, decoded} do
-      {[task_id], [_ | _]} ->
-        with {:ok, _task} <- safe_call(fn -> handler.handle_get(task_id, params, ctx) end) do
-          {:ok, {:artifact_only, task_id}}
+      {[task_id], [_ | _]} when is_binary(task_id) and task_id != "" ->
+        case safe_call(fn -> handler.handle_send(nil, params, ctx) end) do
+          {:ok, {:artifact_only, authorized_id}} when authorized_id == task_id ->
+            {:ok, {:artifact_only, authorized_id}}
+
+          {:ok, %AshA2A.Protocol.Task{id: authorized_id}} when authorized_id == task_id ->
+            {:ok, {:artifact_only, authorized_id}}
+
+          {:ok, _other} ->
+            {:error, Error.invalid_params("artifactUpdates taskId does not match authorized task")}
+
+          {:error, %Error{}} = err ->
+            err
         end
 
       _ ->
@@ -591,10 +570,21 @@ defmodule AshA2A.Protocol.JSONRPC do
     result =
       cond do
         exports?(handler, :handle_apply_artifact_updates, 4) ->
-          handler.handle_apply_artifact_updates(task_id, decoded, expected, ctx)
+          safe_call(fn ->
+            case handler.handle_apply_artifact_updates(task_id, decoded, expected, ctx) do
+              {:ok, _} = ok -> ok
+              {:error, :not_found} -> {:error, Error.task_not_found()}
+              {:error, %Error{}} = error -> error
+              {:error, _} = error -> lift(error)
+            end
+          end)
 
         not is_nil(Map.get(ctx, :agent)) ->
-          GenServer.call(ctx.agent, {:apply_artifact_updates, task_id, decoded, expected})
+          try do
+            GenServer.call(ctx.agent, {:apply_artifact_updates, task_id, decoded, expected})
+          catch
+            :exit, _ -> {:error, Error.server_busy("agent_unavailable", :unavailable)}
+          end
 
         true ->
           {:error, Error.unsupported_operation("artifactUpdates need an agent in context")}
@@ -632,7 +622,16 @@ defmodule AshA2A.Protocol.JSONRPC do
   defp await_generation(handler, ctx, task_id, value, deadline) do
     sub_result =
       if exports?(handler, :handle_subscribe_task, 2) do
-        handler.handle_subscribe_task(task_id, ctx)
+        case safe_call(fn ->
+               case handler.handle_subscribe_task(task_id, ctx) do
+                 {:ok, _} = ok -> ok
+                 {:error, %Error{}} = err -> err
+                 _other -> {:ok, :terminal_or_missing}
+               end
+             end) do
+          {:ok, :terminal_or_missing} -> :terminal_or_missing
+          other -> other
+        end
       else
         GenServer.call(ctx.agent, {:subscribe, task_id})
       end
@@ -640,7 +639,7 @@ defmodule AshA2A.Protocol.JSONRPC do
     case sub_result do
       {:ok, snapshot} ->
         try do
-          if AshA2A.Protocol.Task.Generation.generation_of(snapshot) > value,
+          if snapshot_ready?(snapshot, value),
             do: :advanced,
             else: receive_generation(task_id, value, deadline)
         after
@@ -657,14 +656,20 @@ defmodule AshA2A.Protocol.JSONRPC do
 
   defp unsubscribe_task(handler, ctx, task_id) do
     if exports?(handler, :handle_unsubscribe_task, 2) do
-      try do
-        handler.handle_unsubscribe_task(task_id, ctx)
-      catch
-        _, _ -> :ok
+      case safe_call(fn ->
+             case handler.handle_unsubscribe_task(task_id, ctx) do
+               :ok -> {:ok, :ok}
+               {:ok, _} = ok -> ok
+               {:error, %Error{}} = err -> err
+               other -> {:ok, other}
+             end
+           end) do
+        {:ok, _} -> :ok
+        {:error, _} -> :ok
       end
+    else
+      :ok
     end
-
-    :ok
   end
 
   defp flush_task_events(task_id) do
@@ -680,7 +685,7 @@ defmodule AshA2A.Protocol.JSONRPC do
 
     receive do
       {:a2a_task_event, ^task_id, snapshot} ->
-        if AshA2A.Protocol.Task.Generation.generation_of(snapshot) > value,
+        if snapshot_ready?(snapshot, value),
           do: :advanced,
           else: receive_generation(task_id, value, deadline)
     after
@@ -688,10 +693,16 @@ defmodule AshA2A.Protocol.JSONRPC do
     end
   end
 
+  defp snapshot_ready?(snapshot, value) do
+    AshA2A.Protocol.Task.Generation.generation_of(snapshot) > value or
+      (match?(%AshA2A.Protocol.Task{status: %AshA2A.Protocol.Task.Status{}}, snapshot) and
+         AshA2A.Protocol.Task.terminal?(snapshot))
+  end
+
   defp decode_message(params) do
     case AshA2A.Protocol.JSON.decode(params["message"], :message) do
       {:ok, _message} = ok -> ok
-      {:error, reason} -> {:error, Error.invalid_params(inspect(reason))}
+      {:error, _reason} -> {:error, Error.invalid_params("\"message\" is invalid")}
     end
   end
 
@@ -714,21 +725,26 @@ defmodule AshA2A.Protocol.JSONRPC do
     end
   end
 
-  defp encode_list_result(%{tasks: tasks} = result, timeline_length) do
-    encoded_tasks =
-      Enum.map(tasks, fn task ->
-        task
-        |> AshA2A.Protocol.Task.Generation.truncate_timeline(timeline_length)
-        |> AshA2A.Protocol.Task.strip_stream_metadata()
-        |> AshA2A.Protocol.JSON.encode!()
-      end)
+  defp encode_list_result(result, timeline_length) do
+    safe_call(fn ->
+      %{tasks: tasks} = result
 
-    %{
-      "tasks" => encoded_tasks,
-      "totalSize" => result.total_size,
-      "pageSize" => result.page_size,
-      "nextPageToken" => result.next_page_token
-    }
+      encoded_tasks =
+        Enum.map(tasks, fn task ->
+          task
+          |> AshA2A.Protocol.Task.Generation.truncate_timeline(timeline_length)
+          |> AshA2A.Protocol.Task.strip_stream_metadata()
+          |> AshA2A.Protocol.JSON.encode!()
+        end)
+
+      {:ok,
+       %{
+         "tasks" => encoded_tasks,
+         "totalSize" => result.total_size,
+         "pageSize" => result.page_size,
+         "nextPageToken" => result.next_page_token
+       }}
+    end)
   end
 
   # `function_exported?/3` answers false for a module that has not been loaded
@@ -750,6 +766,18 @@ defmodule AshA2A.Protocol.JSONRPC do
   rescue
     e ->
       %{ref: ref} = AshA2A.Transport.SafeError.internal(:internal_error, e, __STACKTRACE__)
+      {:error, Error.internal_error(%{"ref" => ref})}
+  catch
+    :exit, reason ->
+      %{ref: ref} =
+        AshA2A.Transport.SafeError.internal(:internal_error, {:exit, reason}, __STACKTRACE__)
+
+      {:error, Error.internal_error(%{"ref" => ref})}
+
+    :throw, reason ->
+      %{ref: ref} =
+        AshA2A.Transport.SafeError.internal(:internal_error, {:throw, reason}, __STACKTRACE__)
+
       {:error, Error.internal_error(%{"ref" => ref})}
   end
 

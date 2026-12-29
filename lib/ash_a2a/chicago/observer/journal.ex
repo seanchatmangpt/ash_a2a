@@ -139,7 +139,9 @@ defmodule AshA2A.Chicago.Observer.Journal do
          true <- digest(body) == h do
       {:ok, body}
     else
-      _ -> {:error, :corrupt}
+      false -> {:error, :corrupt}
+      {:ok, _invalid_shape} -> {:error, :corrupt}
+      {:error, _reason} -> {:error, :corrupt}
     end
   end
 

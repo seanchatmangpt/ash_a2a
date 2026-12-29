@@ -149,50 +149,86 @@ defmodule AshA2A.Semantic.GraphLaw do
   divergence was admitted silently.
 
   This is now written fail-closed rather than as a list of known-bad tokens.
-  Only `"ADMITTED"` (checked and agreed), `"UNSUPPORTED"` /
-  `"PROFILE_NOT_ADMITTED"` (not exercised) and an absent replay section pass.
-  Anything else -- `"REPLAY_MISMATCH"`, `"HASH_MISMATCH"`, `"REFUSED"`, or a
-  token a future engine build introduces that this module has never seen --
-  refuses. A status this module cannot interpret is not evidence of
-  agreement.
+  `"dialects"` must be a non-empty list with every entry status in
+  `["ADMITTED", "UNSUPPORTED", "PROFILE_NOT_ADMITTED"]`. For `"replay"`, only
+  `"ADMITTED"` (with matching non-empty `"first_hash" == "second_hash"`) or
+  `"UNSUPPORTED"` / `"PROFILE_NOT_ADMITTED"` pass. An absent `"dialects"` or
+  `"replay"` section, mismatched replay hashes, `"REPLAY_MISMATCH"`,
+  `"HASH_MISMATCH"`, `"REFUSED"`, or any token a future engine build
+  introduces that this module has never seen refuses. A status this module
+  cannot interpret is not evidence of agreement.
   """
+  @replay_agreement ["ADMITTED", "UNSUPPORTED", "PROFILE_NOT_ADMITTED"]
+
   @spec verdict(report()) :: {:admitted, String.t()} | {:refused, atom(), String.t()}
   def verdict(%{} = report) do
-    dialects = Map.get(report, "dialects", [])
+    dialects = Map.get(report, "dialects")
+    replay = Map.get(report, "replay")
+    replay_status = if is_map(replay), do: Map.get(replay, "status")
+    graph_hash = Map.get(report, "graph_hash")
 
-    refused =
-      Enum.filter(dialects, fn dialect -> Map.get(dialect, "status") == "REFUSED" end)
-
-    replay_status = report |> Map.get("replay", %{}) |> Map.get("status")
+    non_agreement =
+      if is_list(dialects) do
+        Enum.reject(dialects, fn dialect ->
+          is_map(dialect) and Map.get(dialect, "status") in @replay_agreement
+        end)
+      else
+        []
+      end
 
     cond do
-      refused != [] ->
-        detail =
-          Enum.map_join(refused, "; ", fn dialect ->
-            "#{Map.get(dialect, "dialect")}: #{Map.get(dialect, "detail")}"
-          end)
+      not is_list(dialects) or dialects == [] ->
+        {:refused, :semantic_shape_violation, "engine returned no dialect verdicts"}
 
+      non_agreement != [] ->
+        detail = format_non_agreement_dialects(non_agreement)
         {:refused, :semantic_shape_violation, detail}
 
-      not replay_ok?(replay_status) ->
+      not replay_ok?(replay) ->
         {:refused, :semantic_replay_divergence,
          "engine replay status #{inspect(replay_status)} is not an agreement: " <>
-           "#{inspect(Map.get(report, "replay"))}"}
+           "#{inspect(replay)}"}
 
-      not is_binary(Map.get(report, "graph_hash")) ->
+      not is_binary(graph_hash) or graph_hash == "" ->
         {:refused, :semantic_graph_unhashable, "engine returned no graph_hash"}
 
       true ->
-        {:admitted, Map.fetch!(report, "graph_hash")}
+        {:admitted, graph_hash}
     end
   end
 
-  # Absent replay section: this engine build ran no replay, which is not a
-  # divergence. Every other value must be an explicit agreement token.
-  @replay_agreement ["ADMITTED", "UNSUPPORTED", "PROFILE_NOT_ADMITTED"]
+  defp format_non_agreement_dialects(dialects) do
+    Enum.map_join(dialects, "; ", fn
+      %{} = dialect ->
+        d_name = Map.get(dialect, "dialect")
+        d_status = Map.get(dialect, "status")
+        d_detail = Map.get(dialect, "detail")
 
-  defp replay_ok?(nil), do: true
-  defp replay_ok?(status) when is_binary(status), do: status in @replay_agreement
+        cond do
+          d_status == "REFUSED" and is_binary(d_detail) and d_detail != "" ->
+            "#{d_name}: #{d_detail}"
+
+          is_binary(d_detail) and d_detail != "" ->
+            "#{d_name} (#{d_status}): #{d_detail}"
+
+          true ->
+            "#{d_name}: #{inspect(d_status)}"
+        end
+
+      other ->
+        "invalid dialect entry: #{inspect(other)}"
+    end)
+  end
+
+  # Fail-closed replay agreement: absent replay sections refuse, and
+  # "ADMITTED" requires matching non-empty first_hash == second_hash.
+  defp replay_ok?(%{"status" => "ADMITTED", "first_hash" => first, "second_hash" => second})
+       when is_binary(first) and first != "" and first == second,
+       do: true
+
+  defp replay_ok?(%{"status" => status}) when is_binary(status) and status != "ADMITTED",
+    do: status in @replay_agreement
+
   defp replay_ok?(_other), do: false
 
   @doc """

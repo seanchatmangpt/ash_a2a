@@ -193,35 +193,55 @@ defmodule AshA2A.Authority.Broker.InMemory do
         {:reply, {:error, %{reason: :token_id_taken, token_id: authority.token_id}}, state}
 
       :free ->
-        authority = after_revocation(authority, Map.get(state.not_before, key))
-        entry = %{
-          expires_at: authority.expires_at,
-          binding: token_binding(authority),
-          record: IssuedBinding.record(authority)
-        }
+        pruned = prune(state)
 
-        {:reply, {:ok, authority},
-         prune(%{
-           state
-           | issued: Map.put(state.issued, key, entry),
-             revoked: MapSet.delete(state.revoked, key)
-         })}
+        if Map.has_key?(pruned.issued, key) or map_size(pruned.issued) < max_issued() do
+          authority = after_revocation(authority, Map.get(pruned.not_before, key))
+
+          entry = %{
+            expires_at: authority.expires_at,
+            binding: token_binding(authority),
+            record: IssuedBinding.record(authority)
+          }
+
+          {:reply, {:ok, authority},
+           %{
+             pruned
+             | issued: Map.put(pruned.issued, key, entry),
+               revoked: MapSet.delete(pruned.revoked, key)
+           }}
+        else
+          {:reply,
+           {:error,
+            %{
+              reason: :issued_ledger_full,
+              token_id: authority.token_id,
+              max_issued: max_issued()
+            }}, pruned}
+        end
     end
   end
 
   def handle_call({:revoke, %Authority{} = authority}, _from, state) do
     key = Identity.external(authority.token_id)
 
-    # The revoked set is bounded by `:max_revoked` (Application env, default
-    # 100_000). A revocation is never silently forgotten: past the cap a NEW
-    # revocation is refused with a typed `:revoked_set_full`. Re-revoking an
-    # already-revoked key always succeeds (idempotent, no growth).
-    if MapSet.member?(state.revoked, key) or MapSet.size(state.revoked) < max_revoked() do
+    # The revoked set and `not_before` revocation floors are bounded by
+    # `:max_revoked` (Application env, default 100_000). A revocation or floor
+    # is never silently evicted: past the cap a NEW revocation is refused with a
+    # typed `:revoked_set_full`. Re-revoking an already-revoked key with an
+    # existing floor always succeeds (idempotent, no growth).
+    can_revoke =
+      (MapSet.member?(state.revoked, key) or MapSet.size(state.revoked) < max_revoked()) and
+        (Map.has_key?(state.not_before, key) or map_size(state.not_before) < max_revoked())
+
+    if can_revoke do
+      floor = revocation_floor(state, key, authority)
+
       {:reply, :ok,
        prune(%{
          state
          | revoked: MapSet.put(state.revoked, key),
-           not_before: Map.put(state.not_before, key, DateTime.utc_now())
+           not_before: Map.put(state.not_before, key, floor)
        })}
     else
       {:reply,
@@ -334,6 +354,14 @@ defmodule AshA2A.Authority.Broker.InMemory do
 
   @max_entries 100_000
 
+  # Cap on the issued ledger: `config :ash_a2a, AshA2A.Authority.Broker.InMemory,
+  # max_issued: n`. Falls back to `@max_entries`.
+  defp max_issued do
+    :ash_a2a
+    |> Application.get_env(__MODULE__, [])
+    |> Keyword.get(:max_issued, @max_entries)
+  end
+
   # Cap on the revoked set: `config :ash_a2a, AshA2A.Authority.Broker.InMemory,
   # max_revoked: n`. Falls back to `@max_entries`.
   defp max_revoked do
@@ -357,19 +385,18 @@ defmodule AshA2A.Authority.Broker.InMemory do
     |> Keyword.get(:tombstone_retention, 172_800)
   end
 
-  # Bounds `issued` and `not_before` (dev/test broker). Expired, non-revoked
-  # grants are retained as tombstones for `tombstone_retention/0` seconds,
-  # then dropped on write. Revoked keys keep their entries so revocation floors hold.
-  # Past the cap the excess is dropped: `issued` arbitrary non-revoked keys
-  # first, `not_before` oldest revocations first.
+  # Prunes expired, non-revoked grants older than `tombstone_retention/0`
+  # seconds from `issued`. Revoked keys, active tombstones within the
+  # retention window, live grants, and `not_before` revocation floors are
+  # never evicted; when `issued` is at capacity, new issuance fails closed
+  # with `:issued_ledger_full`.
   defp prune(state) do
     # An expired grant is kept as a TOMBSTONE (its `record` + `expires_at`) for
     # `tombstone_retention/0` seconds past expiry, so `IssuedBinding.check/3`
     # still runs on it: a holder who rewrites `expires_at` to the future is
-    # refused (`:authority_mismatch`) instead of falling into the unknown-token
-    # revocation-list path. `grant_status/2` reports a tombstone as `:expired`,
-    # so it never authorizes anything. Only tombstones older than the
-    # retention window are dropped; `cap_issued/2` evicts oldest-expiry first.
+    # refused (`:authority_mismatch`) instead of falling back to `:token_not_issued`.
+    # `grant_status/2` reports a tombstone as `:expired`, so it never authorizes
+    # anything. Only tombstones older than the retention window are dropped.
     horizon = DateTime.add(DateTime.utc_now(), -tombstone_retention(), :second)
 
     expired =
@@ -378,48 +405,7 @@ defmodule AshA2A.Authority.Broker.InMemory do
           DateTime.compare(exp, horizon) == :lt,
           do: key
 
-    issued = cap_issued(Map.drop(state.issued, expired), state.revoked)
-    # Revocation floors outlive grant expiry: an earlier, still-unexpired authority for the
-    # same key must stay superseded, so `expired` keys keep their `not_before` entry.
-    not_before = cap_not_before(state.not_before)
-    %{state | issued: issued, not_before: not_before}
-  end
-
-  defp cap_issued(issued, revoked) do
-    excess = map_size(issued) - @max_entries
-
-    if excess > 0 do
-      # Oldest expiry first (tombstones before live grants); nil (no bound) last.
-      drop =
-        issued
-        |> Enum.reject(fn {key, _entry} -> MapSet.member?(revoked, key) end)
-        |> Enum.sort_by(fn
-          {_key, %{expires_at: %DateTime{} = at}} -> {0, DateTime.to_unix(at, :microsecond)}
-          {_key, _entry} -> {1, 0}
-        end)
-        |> Enum.take(excess)
-        |> Enum.map(&elem(&1, 0))
-
-      Map.drop(issued, drop)
-    else
-      issued
-    end
-  end
-
-  defp cap_not_before(not_before) do
-    excess = map_size(not_before) - @max_entries
-
-    if excess > 0 do
-      drop =
-        not_before
-        |> Enum.sort_by(fn {_key, at} -> at end, DateTime)
-        |> Enum.take(excess)
-        |> Enum.map(&elem(&1, 0))
-
-      Map.drop(not_before, drop)
-    else
-      not_before
-    end
+    %{state | issued: Map.drop(state.issued, expired)}
   end
 
   # A grant stands only if it was issued, has not been revoked, AND has not
@@ -462,17 +448,15 @@ defmodule AshA2A.Authority.Broker.InMemory do
   # `expires_at` was rewritten is refused (`:authority_mismatch`).
   defp authenticate(state, key, authority) do
     case Map.fetch(state.issued, key) do
-      # A token id THIS broker never issued keeps the documented revocation-list semantics:
-      # revocation and expiry are consulted by the caller, and another broker's grant verifies
-      # here (two independently started brokers do not share revocation state). Binding to the
-      # issued record applies only when this broker holds one.
       :error ->
-        {:ok, authority}
+        {:error, %{reason: :token_not_issued, token_id: authority.token_id}}
 
       {:ok, entry} ->
         case IssuedBinding.check(entry.record, authority, entry.expires_at) do
           :ok ->
-            {:ok, authority}
+            if past?(entry.expires_at),
+              do: {:error, %{reason: :expired, token_id: authority.token_id}},
+              else: {:ok, authority}
 
           {:error, :token_binding_mismatch} ->
             {:error,
@@ -498,7 +482,7 @@ defmodule AshA2A.Authority.Broker.InMemory do
         if entry.binding == token_binding(authority), do: :free, else: :taken
 
       {_status, :error} ->
-        :free
+        if MapSet.member?(state.revoked, key), do: :taken, else: :free
     end
   end
 
@@ -517,6 +501,31 @@ defmodule AshA2A.Authority.Broker.InMemory do
     if DateTime.compare(authority.issued_at, floor) == :gt,
       do: authority,
       else: %{authority | issued_at: DateTime.add(floor, 1, :microsecond)}
+  end
+
+  # Clamp the revocation floor to at least any relevant `issued_at` (the
+  # revoked authority itself, any active issued record, and any prior floor)
+  # so a future `issued_at` or an NTP clock step-back cannot leave
+  # `not_before < issued_at` and bypass `superseded?/3`.
+  defp revocation_floor(state, key, %Authority{} = authority) do
+    DateTime.utc_now()
+    |> max_datetime(authority.issued_at)
+    |> max_datetime(issued_record_issued_at(state.issued, key))
+    |> max_datetime(Map.get(state.not_before, key))
+  end
+
+  defp max_datetime(%DateTime{} = acc, %DateTime{} = candidate) do
+    if DateTime.compare(candidate, acc) == :gt, do: candidate, else: acc
+  end
+
+  defp max_datetime(%DateTime{} = acc, nil), do: acc
+
+  defp issued_record_issued_at(issued, key) do
+    case Map.fetch(issued, key) do
+      {:ok, %{record: %{issued_at: %DateTime{} = issued_at}}} -> issued_at
+      {:ok, _entry} -> nil
+      :error -> nil
+    end
   end
 
   defp token_binding(%Authority{} = authority),

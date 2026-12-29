@@ -130,7 +130,7 @@ defmodule AshA2A.SpgConformance do
          :ok <- regex(get_in(case, ["subject", "base_sha"]), @sha, :sha) do
       :ok
     else
-      _ -> {:error, "SPG_INDEPENDENT_IDENTITY_MISMATCH"}
+      reason -> {:error, "SPG_INDEPENDENT_IDENTITY_MISMATCH: #{inspect(reason)}"}
     end
   end
 
@@ -146,6 +146,7 @@ defmodule AshA2A.SpgConformance do
       authority = %{
         subject: principal,
         capability_id: case["name"],
+        expires_at: DateTime.add(DateTime.utc_now(), 60, :second),
         constraints: %{scope: scope, max_consequences: 1}
       }
 
@@ -180,11 +181,15 @@ defmodule AshA2A.SpgConformance do
 
   @spec load_all(String.t()) :: [map()]
   def load_all(dir \\ corpus_dir()) do
-    dir
-    |> Path.join("*.json")
-    |> Path.wildcard()
-    |> Enum.sort()
-    |> Enum.map(&load_file!/1)
+    if File.dir?(dir) do
+      dir
+      |> Path.join("*.json")
+      |> Path.wildcard()
+      |> Enum.sort()
+      |> Enum.map(&load_file!/1)
+    else
+      []
+    end
   end
 
   @spec load_file!(String.t()) :: map()
@@ -202,6 +207,11 @@ defmodule AshA2A.SpgConformance do
 
   @spec run_cases([map()], (map() -> decision())) :: {:ok, map()} | {:error, map() | atom()}
   def run_cases(cases, evaluator \\ &reference_evaluator/1)
+
+  def run_cases([], evaluator) when is_function(evaluator, 1),
+    do: {:error, :empty_or_missing_corpus}
+
+  def run_cases(cases, evaluator)
       when is_list(cases) and is_function(evaluator, 1) do
     with :ok <- unique_case_ids(cases) do
       results = Enum.map(cases, &{case_id(&1), evaluate(&1, evaluator)})
@@ -448,8 +458,8 @@ defmodule AshA2A.SpgConformance do
     cond do
       projection["subject"] != case["subject"] -> {:error, :subject_identity_drift}
       projection["procedure"] != case["procedure"] -> {:error, :procedure_identity_drift}
-      not Map.has_key?(projection, "authority") -> {:error, :authority_projection_missing}
-      not Map.has_key?(projection, "receipt") -> {:error, :receipt_projection_missing}
+      projection["authority"] != %{"explicit" => true} -> {:error, :authority_projection_missing}
+      not is_map(projection["receipt"]) -> {:error, :receipt_projection_missing}
       true -> :ok
     end
   end
@@ -471,6 +481,7 @@ defmodule AshA2A.SpgConformance do
   end
 
   defp case_id(case) when is_map(case), do: Map.get(case, "case_id")
+  defp case_id(_), do: nil
 
   defp exact(value, expected, _field) when value == expected, do: :ok
   defp exact(_, _, field), do: {:error, field}

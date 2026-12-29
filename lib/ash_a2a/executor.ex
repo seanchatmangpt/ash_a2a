@@ -79,9 +79,13 @@ defmodule AshA2A.Executor do
   transports that want the JSON-RPC-shaped failure envelope directly.
   """
 
-  alias AshA2A.{BrceAnchor, CapabilityRelease, ContextResolver, Dispatcher, MetadataKey}
+  require Logger
+
+  alias AshA2A.{BrceAnchor, CapabilityRelease, ContextResolver, Dispatcher, KillSwitch, MetadataKey}
   alias AshA2A.ConsequenceKernel.Dispatch.DispatcherFence
+  alias AshA2A.FinOps.BudgetEnforcer
   alias AshA2A.Protocol.{Message, Part}
+  alias AshA2A.Transport.SafeError
 
   @type option ::
           {:auth_identity, map() | nil}
@@ -89,6 +93,9 @@ defmodule AshA2A.Executor do
           | {:history, [Message.t()]}
           | {:domain, module()}
           | {:json_rpc_id, String.t() | integer() | nil}
+          | {:estimated_tokens, non_neg_integer()}
+          | {:kill_switch_class, KillSwitch.class() | nil}
+          | {:kill_switch, GenServer.name()}
 
   @type result ::
           {:ok, [Part.t()]}
@@ -133,18 +140,31 @@ defmodule AshA2A.Executor do
          :ok <- CapabilityRelease.guard(skill.id, opts),
          {:ok, admitted_anchor} <- BrceAnchor.admit(skill, anchor),
          :ok <- kernel_fence(admitted_anchor),
-         :ok = BrceAnchor.actuating(skill, admitted_anchor),
+         :ok <- check_kill_switch(opts),
+         {:ok, finops_ctx} <- finops_gate(message, opts),
+         :ok <- declared_authority_gate(skill, opts, admitted_anchor),
          {:ok, action} <- resolve_action(skill),
          {:ok, exec_context} <- extract_context(message, skill, opts),
-         {:ok, args} <- coerce_arguments(skill, message, opts) do
-      run_action(skill, action, args, exec_context, opts)
-      |> normalize(id)
+         {:ok, args} <- coerce_arguments(skill, message, opts),
+         :ok <- run_hooks(skill, :pre_dispatch, message, opts) do
+      :ok = BrceAnchor.actuating(skill, admitted_anchor)
+
+      reply =
+        run_action(skill, action, args, exec_context, opts)
+        |> normalize(id)
+
+      run_post_hooks(skill, message, opts, reply)
+
+      case settle_finops(finops_ctx, reply) do
+        :ok -> reply
+        {:error, refusal} -> {:error, to_error_envelope(refusal, id)}
+      end
     else
-      {:error, reason} -> {:error, AshA2A.ToA2AError.to_a2a_error(reason, id)}
+      {:error, reason} -> {:error, to_error_envelope(reason, id)}
     end
   end
 
-  # -- Sole-DO fence -------------------------------------------------------
+  # -- Sole-DO fence & runtime gates ---------------------------------------
 
   # Same admission semantics as the dispatcher's: a `nil` anchor is fine for
   # an `:observe` skill (admit/2 returns {:ok, nil}); every consequence-bearing
@@ -155,16 +175,219 @@ defmodule AshA2A.Executor do
     if DispatcherFence.admitted?(), do: :ok, else: {:error, :consequence_kernel_required}
   end
 
+  # Consults `AshA2A.KillSwitch` whenever `:kill_switch_class` is configured
+  # (per-call opt or host env), on both `:observe` and consequence-bearing
+  # paths. Fails closed with `:kill_switch_unavailable` if the switch cannot
+  # be consulted.
+  defp check_kill_switch(opts) do
+    case kill_switch_class(opts) do
+      v when v in [nil, false] ->
+        :ok
+
+      class ->
+        case KillSwitch.tripped?(class, Keyword.get(opts, :kill_switch, KillSwitch)) do
+          {true, reason} -> {:error, %{code: :kill_switch_tripped, detail: reason}}
+          false -> :ok
+        end
+    end
+  rescue
+    _error ->
+      kill_switch_unavailable()
+  catch
+    :exit, _reason ->
+      kill_switch_unavailable()
+  end
+
+  defp kill_switch_class(opts) do
+    Keyword.get(opts, :kill_switch_class) || Application.get_env(:ash_a2a, :kill_switch_class)
+  end
+
+  defp kill_switch_unavailable do
+    {:error,
+     %{
+       code: :kill_switch_unavailable,
+       detail: "kill switch could not be consulted; refusing before execution (fail closed)"
+     }}
+  end
+
+  # FR-05 FinOps gate (mirrors `AshA2A.Dispatcher.finops_gate/2`): no-op
+  # passthrough when `config :ash_a2a, :finops` is nil/false/unset; otherwise
+  # authorizes against `AshA2A.FinOps.BudgetEnforcer.authorize/3` before
+  # actuation and settles post-execution actual tokens if reported.
+  defp finops_gate(%Message{metadata: metadata}, opts) do
+    case Application.get_env(:ash_a2a, :finops) do
+      v when v in [nil, false] ->
+        {:ok, nil}
+
+      conf ->
+        store = finops_store(conf)
+        estimate = Keyword.get(opts, :estimated_tokens, 0)
+
+        call_finops(fn ->
+          case BudgetEnforcer.authorize(store, metadata, estimated_tokens: estimate) do
+            {:ok, chargeback_tag} -> {:ok, {store, chargeback_tag}}
+            {:error, _refusal} = refusal -> refusal
+          end
+        end)
+    end
+  end
+
+  defp finops_store(conf) when is_list(conf),
+    do: Keyword.get(conf, :budget_store, AshA2A.FinOps.BudgetStore)
+
+  defp finops_store(conf) when is_map(conf),
+    do: Map.get(conf, :budget_store, AshA2A.FinOps.BudgetStore)
+
+  defp finops_store(_conf), do: AshA2A.FinOps.BudgetStore
+
+  defp settle_finops(nil, _reply), do: :ok
+
+  defp settle_finops({store, tag}, reply) do
+    case extract_actual_tokens(reply) do
+      n when is_integer(n) and n >= 0 ->
+        call_finops(fn ->
+          case BudgetEnforcer.settle(store, tag, n) do
+            :ok -> :ok
+            {:ok, _reservation} -> :ok
+            {:error, _refusal} = refusal -> refusal
+          end
+        end)
+
+      nil ->
+        :ok
+    end
+  end
+
+  defp call_finops(fun) do
+    fun.()
+  rescue
+    _error ->
+      budget_store_unavailable()
+  catch
+    :exit, _reason ->
+      budget_store_unavailable()
+  end
+
+  defp budget_store_unavailable do
+    {:error,
+     %{
+       code: :budget_store_unavailable,
+       detail: "budget store could not be consulted; refusing before execution (fail closed)"
+     }}
+  end
+
+  defp extract_actual_tokens({:ok, parts}) when is_list(parts) do
+    Enum.find_value(parts, &part_actual_tokens/1)
+  end
+
+  defp extract_actual_tokens(_reply), do: nil
+
+  defp part_actual_tokens(%Part.Data{data: data, metadata: meta}) do
+    map_actual_tokens(data) || map_actual_tokens(meta)
+  end
+
+  defp part_actual_tokens(%{metadata: meta}), do: map_actual_tokens(meta)
+  defp part_actual_tokens(_part), do: nil
+
+  defp map_actual_tokens(map) when is_map(map) do
+    case MetadataKey.fetch(map, :actual_tokens) do
+      {:ok, n} when is_integer(n) and n >= 0 -> n
+      _ -> nil
+    end
+  end
+
+  defp map_actual_tokens(_other), do: nil
+
+  # DSL `authority gate`: `:disabled` refuses every consequence-bearing
+  # (anchored) skill, fail closed.
+  defp declared_authority_gate(_skill, _opts, nil), do: :ok
+
+  defp declared_authority_gate(skill, opts, _admitted_anchor) do
+    if AshA2A.Info.authority_gate(skill.resource) == :disabled or
+         AshA2A.Info.authority_gate(domain(skill, opts)) == :disabled do
+      {:error, :authority_gate_disabled}
+    else
+      :ok
+    end
+  end
+
+  # DSL `hooks`: matches `AshA2A.Dispatcher.run_hooks/5` — resolves hook ids
+  # from `AshA2A.Info.hooks/1` (domain and resource, deduplicated) through
+  # `Dispatcher.dispatch_hooks/0`, passing `%{phase, skill_id, message, reply}`.
+  # Pre-dispatch fails closed on refusal, unresolved hook, bad return, raise, or exit.
+  defp run_hooks(skill, phase, message, opts, reply \\ nil) do
+    subject = domain(skill, opts)
+
+    ids =
+      [subject, skill.resource]
+      |> Enum.uniq()
+      |> Enum.flat_map(fn mod ->
+        mod
+        |> AshA2A.Info.hooks()
+        |> Map.get(phase, [])
+        |> List.wrap()
+      end)
+      |> Enum.uniq()
+
+    table = Dispatcher.dispatch_hooks()
+    event = %{phase: phase, skill_id: skill.id, message: message, reply: reply}
+
+    Enum.reduce_while(ids, :ok, fn id, :ok ->
+      case Map.get(table, id) do
+        {mod, fun} when is_atom(mod) and is_atom(fun) ->
+          if Code.ensure_loaded?(mod) and function_exported?(mod, fun, 1) do
+            safe_call_hook(mod, fun, id, event)
+          else
+            {:halt, {:error, {id, :hook_unresolved}}}
+          end
+
+        _ ->
+          {:halt, {:error, {id, :hook_unresolved}}}
+      end
+    end)
+  end
+
+  defp safe_call_hook(mod, fun, id, event) do
+    case apply(mod, fun, [event]) do
+      :ok -> {:cont, :ok}
+      {:error, reason} -> {:halt, {:error, {id, reason}}}
+      other -> {:halt, {:error, {id, {:bad_hook_return, other}}}}
+    end
+  rescue
+    error -> {:halt, {:error, {id, {:hook_exception, Exception.message(error)}}}}
+  catch
+    :exit, _reason -> {:halt, {:error, {id, :hook_exit}}}
+  end
+
+  defp run_post_hooks(skill, message, opts, reply) do
+    case run_hooks(skill, :post_dispatch, message, opts, reply) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "ash_a2a post_dispatch hook failed: " <>
+            inspect(SafeError.redact(reason), limit: 16, printable_limit: 512)
+        )
+    end
+  end
+
   # -- Skill verification (caller-supplied skill is untrusted) -------------
 
   defp resolve_skill(%AshA2A.Skill{id: id} = skill) do
-    indexed =
-      skill.resource
-      |> AshA2A.Info.capability_index()
-      |> List.wrap()
-      |> Enum.find(&(&1.id == id))
+    try do
+      indexed =
+        skill.resource
+        |> AshA2A.Info.capability_index()
+        |> List.wrap()
+        |> Enum.find(&(&1.id == id))
 
-    if indexed == skill, do: {:ok, skill}, else: {:error, capability_mismatch(id)}
+      if indexed == skill, do: {:ok, skill}, else: {:error, capability_mismatch(id)}
+    rescue
+      _error -> {:error, capability_mismatch(id)}
+    catch
+      :exit, _reason -> {:error, capability_mismatch(id)}
+    end
   end
 
   defp capability_mismatch(id) do
@@ -197,18 +420,23 @@ defmodule AshA2A.Executor do
   # else fails closed to `nil` (unauthenticated).
   defp verified_identity(nil), do: nil
   defp verified_identity(%{identity: identity}), do: identity
+  defp verified_identity(%{"identity" => identity}), do: identity
 
   defp verified_identity(identity) when is_map(identity), do: identity
   defp verified_identity(_other), do: nil
 
-  defp tracer(nil), do: nil
-
   defp tracer(identity) when is_map(identity) do
     case MetadataKey.fetch(identity, :tracer) do
-      {:ok, tracer} when is_atom(tracer) -> tracer
-      _other -> nil
+      {:ok, tracer}
+      when is_atom(tracer) and not is_nil(tracer) and not is_boolean(tracer) ->
+        tracer
+
+      _other ->
+        nil
     end
   end
+
+  defp tracer(_other), do: nil
 
   # Same opts shape as `AshA2A.Dispatcher.build_opts/2`, plus `tracer:`.
   defp ash_opts(%AshA2A.ExecutionContext{} = exec_context, identity) do
@@ -374,9 +602,41 @@ defmodule AshA2A.Executor do
         {:error, AshA2A.ToA2AError.to_a2a_error(not_found, id)}
 
       nil ->
-        {:error, AshA2A.ToA2AError.to_a2a_error(reason, id)}
+        {:error, to_error_envelope(reason, id)}
     end
   end
+
+  defp to_error_envelope(reason, id) do
+    case find_forbidden(reason) do
+      nil ->
+        AshA2A.ToA2AError.to_a2a_error(reason, id)
+
+      forbidden ->
+        wire = SafeError.internal(:policy_forbidden, forbidden)
+
+        detail =
+          case Map.fetch(wire, :detail) do
+            {:ok, d} -> d
+            :error -> "forbidden (ref: #{wire.ref})"
+          end
+
+        AshA2A.ToA2AError.Wire.envelope(
+          id,
+          -32_001,
+          "Forbidden",
+          [AshA2A.ToA2AError.Wire.error_info("POLICY_FORBIDDEN", detail)]
+        )
+    end
+  end
+
+  defp find_forbidden(%Ash.Error.Forbidden{} = error), do: error
+  defp find_forbidden(%Ash.Error.Forbidden.Policy{} = error), do: error
+
+  defp find_forbidden(%{errors: errors}) when is_list(errors) do
+    Enum.find_value(errors, &find_forbidden/1)
+  end
+
+  defp find_forbidden(_other), do: nil
 
   defp find_not_found(%Ash.Error.Query.NotFound{} = error), do: error
 

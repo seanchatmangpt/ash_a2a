@@ -2,6 +2,7 @@ defmodule AuthorityService.Config do
   @moduledoc "Immutable service configuration."
   alias AuthorityService.{KeyFile, Policy}
   alias Sa2aCrypto.{KeyRecord, KeyRef}
+  require Logger
 
   @enforce_keys [
     :service_key,
@@ -67,7 +68,7 @@ defmodule AuthorityService.Config do
        )}
     else
       {:error, _} = e -> e
-      _ -> {:error, :config_unreadable}
+      other -> {:error, {:config_unreadable, other}}
     end
   end
 
@@ -103,13 +104,25 @@ defmodule AuthorityService.Config do
 
           {:cont, {:ok, [rec | acc]}}
         else
-          _ -> {:halt, {:error, :registry_malformed}}
+          {:error, reason} -> {:halt, {:error, {:registry_malformed, reason}}}
+          :error -> {:halt, {:error, {:registry_malformed, :invalid_key}}}
+          other -> {:halt, {:error, {:registry_malformed, other}}}
         end
       end)
     else
-      _ -> {:error, :registry_malformed}
+      {:error, reason} -> {:error, {:registry_malformed, reason}}
+      {:ok, non_list} -> {:error, {:registry_malformed, {:expected_list, non_list}}}
+      other -> {:error, {:registry_malformed, other}}
     end
   rescue
-    _ -> {:error, :registry_malformed}
+    _e in [ArgumentError, FunctionClauseError] ->
+      {:error, :registry_malformed}
+
+    e ->
+      Logger.error(
+        "unexpected exception parsing registry: #{Exception.format(:error, e, __STACKTRACE__)}"
+      )
+
+      reraise e, __STACKTRACE__
   end
 end

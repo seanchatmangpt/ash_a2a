@@ -134,15 +134,19 @@ defmodule AshA2A.Authority.PEP do
   def pin_graph_digest(%AshA2A.Hilt.WorkOrder{} = work_order, opts \\ [])
       when is_list(opts) do
     check =
-      case Keyword.fetch(opts, :subject_graph_digest) do
-        {:ok, subject_digest} ->
-          AshA2A.Hilt.WorkOrder.checkpoint_graph_digest(work_order.graph_digest, subject_digest)
+      if is_binary(work_order.graph_digest) and work_order.graph_digest != "" do
+        case Keyword.fetch(opts, :subject_graph_digest) do
+          {:ok, subject_digest} ->
+            AshA2A.Hilt.WorkOrder.checkpoint_graph_digest(
+              work_order.graph_digest,
+              subject_digest
+            )
 
-        :error when is_nil(work_order.graph_digest) ->
-          {:error, :graph_digest_missing}
-
-        :error ->
-          :ok
+          :error ->
+            :ok
+        end
+      else
+        {:error, :graph_digest_missing}
       end
 
     with :ok <- check do

@@ -7,7 +7,8 @@ defmodule AshA2A.Authority.Lease do
   A signed authority lease: the bearer object evaluated by the algebraic
   two-port gate (`AshA2A.Authority.TwoPortGate`, loops-of-loops spec §1
   Loop 1). A lease binds one principal's authority over one command scope to
-  one semantic root, for a bounded clock window, under an Ed25519 signature.
+  one semantic root, for a bounded clock window, under an ML-DSA-87 signature
+  (under profile `0x0014` by default).
 
   ## The clock law (hybrid, precisely)
 
@@ -58,15 +59,19 @@ defmodule AshA2A.Authority.Lease do
   (every field except `:signature`), prefixed with a domain-separation tag.
   Encoding is `AshA2A.Json.canonical/1` — recursively sorted object
   keys — so signing and verification frame byte-identically on any VM. The
-  signature is Ed25519 (`Sa2aCrypto.Native.verify("EdDSA", msg, sig, pub)`,
-  which fails closed on `{:error, :bad_signature}` / `:bad_key` / malformed
-  input — nothing raises).
+  signature defaults to ML-DSA-87 under profile `0x0014` (via
+  `AshA2A.C2.CryptoVerifier`, which fails closed on `{:error, :bad_signature}` /
+  `:bad_key` / malformed input — nothing raises).
   """
 
   alias AshA2A.{Actuation, Command, Identity}
+  alias AshA2A.C2.CryptoVerifier
 
   @domain_tag "ash_a2a.lease/v1:"
   @lease_id_prefix "lease-"
+  @profile_cnsa2 0x0014
+  @profile_eu_nato_hybrid 0x0015
+  @refusal_alg :"0xE820"
 
   @enforce_keys [:lease_id, :scope_digest, :root_digest, :not_before, :expires_at]
   defstruct [
@@ -121,7 +126,7 @@ defmodule AshA2A.Authority.Lease do
       not_before: Keyword.fetch!(opts, :not_before),
       expires_at: Keyword.fetch!(opts, :expires_at),
       issued_monotonic_ms:
-        Keyword.get(opts, :issued_monotonic_ms, System.monotonic_time(:millisecond)),
+        Keyword.get_lazy(opts, :issued_monotonic_ms, &default_monotonic_ms/0),
       payload_map: Map.new(Keyword.get(opts, :payload_map, %{})),
       signature: Keyword.get(opts, :signature),
       nonce: Keyword.get_lazy(opts, :nonce, &generate_nonce/0)
@@ -139,19 +144,25 @@ defmodule AshA2A.Authority.Lease do
           :ok | {:error, %{reason: atom()}}
   def validate_renewal(new_expires_at, current, opts \\ [])
 
-  def validate_renewal(%DateTime{} = new, current, opts) do
+  def validate_renewal(%DateTime{} = new, current, opts) when is_list(opts) do
     now = Keyword.get_lazy(opts, :now, &DateTime.utc_now/0)
     ceiling_ms = Keyword.get_lazy(opts, :ceiling_ms, &ttl_ceiling_ms/0)
-    ceiling = DateTime.add(now, ceiling_ms, :millisecond)
 
     cond do
+      not match?(%DateTime{}, now) or not (is_integer(ceiling_ms) and ceiling_ms > 0) or
+          not (is_nil(current) or match?(%DateTime{}, current)) ->
+        {:error, %{reason: :invalid_expires_at}}
+
       DateTime.compare(new, now) != :gt ->
         {:error, %{reason: :renew_in_past}}
+
+      match?(%DateTime{}, current) and DateTime.compare(current, now) != :gt ->
+        {:error, %{reason: :grant_not_standing}}
 
       match?(%DateTime{}, current) and DateTime.compare(new, current) != :gt ->
         {:error, %{reason: :renew_not_monotonic}}
 
-      DateTime.compare(new, ceiling) == :gt ->
+      DateTime.compare(new, DateTime.add(now, ceiling_ms, :millisecond)) == :gt ->
         {:error, %{reason: :renew_beyond_ceiling, ceiling_ms: ceiling_ms}}
 
       true ->
@@ -175,7 +186,7 @@ defmodule AshA2A.Authority.Lease do
   Builds a lease bound to `command`: the scope digest is `Actuation.digest/1`
   over `scope_of/1`, the root digest defaults to the command's
   `semantic_subject.graph_digest` (the RDFC-1.0 root carried by the subject;
-  an opaque `sha256:`-prefixed string), `not_before` is now (wall), and
+  an opaque `sha512:`-prefixed string), `not_before` is now (wall), and
   `expires_at` is now + `:ttl_ms` (default 60_000).
 
   Options: `:ttl_ms`, `:lease_id`, `:payload_map`, `:issued_monotonic_ms`
@@ -184,21 +195,16 @@ defmodule AshA2A.Authority.Lease do
   """
   @spec for_command(Command.t(), keyword()) :: t()
   def for_command(%Command{} = command, opts \\ []) do
-    now = DateTime.utc_now()
+    now = Keyword.get_lazy(opts, :now, &default_utc_now/0)
 
     new(
-      lease_id:
-        Keyword.get(
-          opts,
-          :lease_id,
-          @lease_id_prefix <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
-        ),
+      lease_id: Keyword.get_lazy(opts, :lease_id, &generate_lease_id/0),
       scope_digest: scope_digest_for(command),
       root_digest: Keyword.get(opts, :root_digest, root_of(command)),
       not_before: now,
       expires_at: DateTime.add(now, ttl_ms(opts), :millisecond),
       issued_monotonic_ms:
-        Keyword.get(opts, :issued_monotonic_ms, System.monotonic_time(:millisecond)),
+        Keyword.get_lazy(opts, :issued_monotonic_ms, &default_monotonic_ms/0),
       payload_map: Keyword.get(opts, :payload_map, %{})
     )
   end
@@ -206,7 +212,7 @@ defmodule AshA2A.Authority.Lease do
   @doc """
   The command's target/subject scope map: the stable primitive identity of
   what the lease is allowed to cover. Digesting this map with
-  `AshA2A.Actuation.digest/1` (deterministic `term_to_binary` SHA-256 —
+  `AshA2A.Actuation.digest/1` (deterministic `term_to_binary` SHA-512 —
   chosen over `AshA2A.Semantic.CanonicalGraph` because a scope map is a plain
   term, not RDF) is conjunct (a) of the gate.
   """
@@ -258,31 +264,64 @@ defmodule AshA2A.Authority.Lease do
     }
   end
 
+  defguardp valid_key?(key)
+            when is_binary(key) or
+                   (is_tuple(key) and tuple_size(key) == 2 and is_binary(elem(key, 0)) and
+                      is_binary(elem(key, 1)))
+
   @doc """
-  Signs `lease` with an Ed25519 private key (raw 32 bytes). Returns the lease
-  with `:signature` set. `{:error, :bad_key}` when `Sa2aCrypto.Native`
-  refuses the key.
+  Signs `lease` with a private key (`binary()`, or `{c, p}` 2-tuple of binaries
+  for `0x0015` hybrid suites). Returns the lease with `:signature` set.
+
+  Options:
+    * `:alg` — signature suite (`:ml_dsa_87`, `:eddsa`, `:es256`, or a `0x0015`
+      hybrid suite). Defaults to `:ml_dsa_87`.
+    * `:profile` — cryptographic profile (`0x0014` / `:"0x0014"` / `"cnsa2-nss"` /
+      `"NIST-CNSA-2.0-PQC"`, `0x0015` / `:"0x0015"` / `"eu-nato-pqc2-hybrid"` /
+      `"EU-NATO-PQC2-HYBRID"`, or `:classical`). Defaults to `0x0014`. Under
+      `0x0014`, classical suites fail closed with `{:error, {:"0xE820", _}}`.
   """
-  @spec sign(t(), binary()) :: {:ok, t()} | {:error, :bad_key}
-  def sign(%__MODULE__{} = lease, private_key) when is_binary(private_key) do
-    case Sa2aCrypto.Native.sign("EdDSA", signing_input(lease), private_key) do
-      {:ok, signature} -> {:ok, %__MODULE__{lease | signature: signature}}
-      {:error, _} = error -> error
+  @spec sign(t(), binary() | {binary(), binary()}, keyword()) :: {:ok, t()} | {:error, term()}
+  def sign(%__MODULE__{} = lease, private_key, opts \\ [])
+      when valid_key?(private_key) and is_list(opts) do
+    {alg, profile} = resolve_crypto_opts(opts)
+
+    with {:ok, suite_id} <- admit_sign_suite(alg, profile),
+         {:ok, signature} <- sign_with_suite(suite_id, lease, private_key) do
+      {:ok, %__MODULE__{lease | signature: signature}}
     end
   end
 
   @doc """
-  Fail-closed Ed25519 verification of `signature` over the lease's public
-  map. `:ok | {:error, :bad_signature | :bad_key | :malformed}`. Any
-  unexpected shape is `{:error, :malformed}` — never a raise, never a pass.
-  """
-  @spec verify(t(), binary() | nil, binary() | nil) :: :ok | {:error, atom()}
-  def verify(_lease, nil, _public_key), do: {:error, :bad_signature}
-  def verify(_lease, _signature, nil), do: {:error, :bad_key}
+  Fail-closed verification of `signature` over the lease's public map via
+  `AshA2A.C2.CryptoVerifier`. Accepts `binary()` or `{c, p}` 2-tuple public
+  keys (for `0x0015` hybrid suites). Returns `:ok` on a valid signature or
+  `{:error, :bad_signature | :bad_key | :malformed | :unsupported_algorithm | {:"0xE820", term()}}`.
+  Any unexpected shape is `{:error, :malformed}` — never a raise, never a pass.
 
-  def verify(%__MODULE__{} = lease, signature, public_key)
-      when is_binary(signature) and is_binary(public_key) do
-    Sa2aCrypto.Native.verify("EdDSA", signing_input(lease), signature, public_key)
+  Options:
+    * `:alg` — signature suite (`:ml_dsa_87`, `:eddsa`, `:es256`, or a `0x0015`
+      hybrid suite). Defaults to `:ml_dsa_87`.
+    * `:profile` — cryptographic profile (`0x0014` / `:"0x0014"` / `"cnsa2-nss"` /
+      `"NIST-CNSA-2.0-PQC"`, `0x0015` / `:"0x0015"` / `"eu-nato-pqc2-hybrid"` /
+      `"EU-NATO-PQC2-HYBRID"`, or `:classical`). Defaults to `0x0014`. Under
+      `0x0014`, classical suites fail closed with
+      `{:error, {:"0xE820", {:classical_alg_forbidden_in_0x0014, alg}}}`.
+  """
+  @spec verify(t(), binary() | nil, binary() | {binary(), binary()} | nil, keyword()) ::
+          :ok | {:error, term()}
+  def verify(lease, signature, public_key, opts \\ [])
+  def verify(_lease, nil, _public_key, _opts), do: {:error, :bad_signature}
+  def verify(_lease, _signature, nil, _opts), do: {:error, :bad_key}
+
+  def verify(%__MODULE__{} = lease, signature, public_key, opts)
+      when is_binary(signature) and valid_key?(public_key) and is_list(opts) do
+    {alg, profile} = resolve_crypto_opts(opts)
+
+    case verify_with_profile(alg, lease, signature, public_key, profile) do
+      true -> :ok
+      {:error, _} = error -> error
+    end
   rescue
     # Framing a hostile lease (non-JSON-encodable payload_map) or a native
     # shape refusal is a malformed lease, never a raise into the gate.
@@ -291,7 +330,7 @@ defmodule AshA2A.Authority.Lease do
     _kind, _reason -> {:error, :malformed}
   end
 
-  def verify(_lease, _signature, _public_key), do: {:error, :malformed}
+  def verify(_lease, _signature, _public_key, _opts), do: {:error, :malformed}
 
   @doc """
   The scope digest the gate pins for `command` — the value conjunct (a)
@@ -300,11 +339,13 @@ defmodule AshA2A.Authority.Lease do
   @spec scope_digest_for(Command.t()) :: String.t()
   def scope_digest_for(%Command{} = command), do: Actuation.digest(scope_of(command))
 
-  @doc "True when the lease's wall-clock window excludes now."
-  @spec wall_expired?(t()) :: boolean()
-  def wall_expired?(%__MODULE__{expires_at: expires_at}) do
+  @doc "True when the lease's wall-clock window excludes now (fails closed on nil or non-DateTime bounds)."
+  @spec wall_expired?(term()) :: boolean()
+  def wall_expired?(%__MODULE__{expires_at: %DateTime{} = expires_at}) do
     DateTime.compare(DateTime.utc_now(), expires_at) != :lt
   end
+
+  def wall_expired?(_), do: true
 
   # --- helpers ---------------------------------------------------------------
 
@@ -346,4 +387,124 @@ defmodule AshA2A.Authority.Lease do
   defp task_value(nil), do: nil
   defp task_value(%Identity{value: value}), do: value
   defp task_value(other), do: other
+
+  defp default_monotonic_ms, do: System.monotonic_time(:millisecond)
+  defp default_utc_now, do: DateTime.utc_now()
+
+  defp generate_lease_id,
+    do: @lease_id_prefix <> Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+
+  defp resolve_crypto_opts(opts) do
+    alg = normalize_alg(Keyword.get(opts, :alg, :ml_dsa_87))
+    profile = normalize_profile(Keyword.get(opts, :profile, @profile_cnsa2))
+
+    {alg, profile}
+  end
+
+  defp normalize_alg("EdDSA"), do: :eddsa
+  defp normalize_alg("ES256"), do: :es256
+  defp normalize_alg("ML-DSA-87"), do: :ml_dsa_87
+  defp normalize_alg(alg), do: alg
+
+  defp normalize_profile(p)
+       when p in [@profile_cnsa2, :"0x0014", :cnsa2_nss, "cnsa2-nss", "NIST-CNSA-2.0-PQC"],
+       do: @profile_cnsa2
+
+  defp normalize_profile(p)
+       when p in [
+              @profile_eu_nato_hybrid,
+              :"0x0015",
+              :eu_nato_hybrid,
+              "eu-nato-pqc2-hybrid",
+              "EU-NATO-PQC2-HYBRID"
+            ],
+       do: @profile_eu_nato_hybrid
+
+  defp normalize_profile(other), do: other
+
+  defp sign_with_suite(suite_id, lease, {c, p}) when is_binary(c) and is_binary(p) do
+    if Sa2aCrypto.Suite.profile_of(suite_id) == :hybrid do
+      Sa2aCrypto.Native.sign(suite_id, signing_input(lease), {c, p})
+    else
+      {:error, :bad_key}
+    end
+  end
+
+  defp sign_with_suite(suite_id, lease, private_key) when is_binary(private_key) do
+    Sa2aCrypto.Native.sign(suite_id, signing_input(lease), private_key)
+  end
+
+  defp admit_sign_suite(alg, :classical) do
+    if alg in [:eddsa, :es256] do
+      {:ok, CryptoVerifier.suite_id(alg, :classical)}
+    else
+      {:error, :unsupported_algorithm}
+    end
+  end
+
+  defp admit_sign_suite(alg, @profile_cnsa2) do
+    case CryptoVerifier.suite_id(alg, @profile_cnsa2) do
+      id when is_binary(id) ->
+        {:ok, id}
+
+      nil ->
+        if CryptoVerifier.supported?(alg, :classical) do
+          {:error, {@refusal_alg, {:classical_alg_forbidden_in_0x0014, alg}}}
+        else
+          case Sa2aCrypto.Suite.admit(@profile_cnsa2, alg, :admit) do
+            {:error, _} = err -> err
+            :ok -> {:error, {@refusal_alg, {:unsupported_cnsa2_alg, alg}}}
+          end
+        end
+    end
+  end
+
+  defp admit_sign_suite(alg, @profile_eu_nato_hybrid) do
+    case CryptoVerifier.suite_id(alg, @profile_eu_nato_hybrid) do
+      id when is_binary(id) ->
+        case Sa2aCrypto.Suite.admit(@profile_eu_nato_hybrid, id, :admit) do
+          :ok -> {:ok, id}
+          {:error, _} = err -> err
+        end
+
+      nil ->
+        candidate = CryptoVerifier.suite_id(alg, :classical) || alg
+
+        case Sa2aCrypto.Suite.admit(@profile_eu_nato_hybrid, candidate, :admit) do
+          {:error, _} = err -> err
+          :ok -> {:error, {@refusal_alg, {:unsupported_eu_nato_alg, alg}}}
+        end
+    end
+  end
+
+  defp admit_sign_suite(_alg, profile) do
+    {:error, {@refusal_alg, {:unsupported_crypto_profile, profile}}}
+  end
+
+  defp verify_with_profile(alg, lease, signature, public_key, :classical) do
+    if alg in [:eddsa, :es256] do
+      CryptoVerifier.verify(
+        alg,
+        signing_input(lease),
+        signature,
+        public_key,
+        :classical
+      )
+    else
+      {:error, :unsupported_algorithm}
+    end
+  end
+
+  defp verify_with_profile(alg, lease, signature, public_key, profile)
+       when profile in [@profile_cnsa2, @profile_eu_nato_hybrid] do
+    if is_binary(CryptoVerifier.suite_id(alg, profile)) do
+      CryptoVerifier.verify(alg, signing_input(lease), signature, public_key, profile)
+    else
+      CryptoVerifier.verify(alg, <<>>, signature, public_key, profile)
+    end
+  end
+
+  defp verify_with_profile(_alg, _lease, _signature, _public_key, profile) do
+    {:error, {@refusal_alg, {:unsupported_crypto_profile, profile}}}
+  end
 end

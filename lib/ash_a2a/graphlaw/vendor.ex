@@ -226,25 +226,16 @@ defmodule AshA2A.GraphLaw.Vendor do
   @doc """
   Builds the manifest document for an artifact's bytes, its executed probe,
   and a provenance map.
-
-  Pure: it computes digests and shapes the document; it performs no I/O other
-  than the real `b3sum` invocation behind `AshA2A.GraphLaw.Manifest.blake3_hex/2`.
   """
   @spec manifest(binary(), map(), map(), keyword()) :: map()
   def manifest(bytes, probe, provenance, opts \\ []) do
-    blake3 =
-      case Keyword.get(opts, :blake3) do
-        nil -> nil
-        hex -> hex
-      end
-
     %{
       "schema" => Manifest.schema(),
       "artifact" => %{
         "name" => GraphLaw.artifact_name(),
         "bytes" => byte_size(bytes),
         "sha256" => Manifest.sha256_hex(bytes),
-        "blake3" => blake3
+        "sha512" => Manifest.sha512_hex(bytes)
       },
       "graphlaw_version" => probe.graphlaw_version,
       "provenance" => provenance,
@@ -321,23 +312,22 @@ defmodule AshA2A.GraphLaw.Vendor do
          [_, version] <- Regex.run(~r/^version\s*=\s*"([^"]+)"/m, body) do
       version
     else
-      _ -> nil
+      {:error, _reason} -> nil
+      nil -> nil
     end
   end
 
   defp host_abi(probe) do
     %{
       "note" =>
-        "The module is instantiated directly; wasm-pack's JS glue is not used. " <>
-          "See docs/explanation/graphlaw-wasm-integration.md.",
+        "WASI preview1 JSON ABI v1: gl_alloc(len) -> ptr, gl_call(ptr, len) -> (out_ptr << 32 | out_len), gl_free(out_ptr, out_len) -> ().",
+      "import_module" => "wasi_snapshot_preview1",
       "imports" => probe.imports,
       "exports" => probe.exports,
       "string_abi" => %{
-        "malloc" => "__wbindgen_export2(len, align) -> ptr",
-        "realloc" => "__wbindgen_export3(ptr, old_len, new_len, align) -> ptr",
-        "free" => "__wbindgen_export4(ptr, len, align) -> ()",
-        "ret_area" => "__wbindgen_add_to_stack_pointer(-16) -> retptr, +16 to restore",
-        "call" => "fn(retptr, ptr0, len0, ...) then read two LE i32 at retptr+0/+4 => (ptr, len)"
+        "alloc" => "gl_alloc(len: i32) -> i32",
+        "call" => "gl_call(ptr: i32, len: i32) -> i64 ((out_ptr << 32) | out_len)",
+        "free" => "gl_free(ptr: i32, len: i32) -> ()"
       }
     }
   end
@@ -349,8 +339,6 @@ defmodule AshA2A.GraphLaw.Vendor do
       "method" =>
         "real WebAssembly instantiation and execution via priv/graphlaw/host/graphlaw_host.mjs",
       "graphlaw_version" => probe.graphlaw_version,
-      "blake3_hex_abc" => probe.blake3_abc,
-      "blake3_hex_abc_matches_published_vector" => probe.blake3_abc_matches_published_vector,
       "fixtures" => %{
         "base.ttl" => probe.graph_hash_base,
         "reordered.ttl" => probe.graph_hash_reordered,

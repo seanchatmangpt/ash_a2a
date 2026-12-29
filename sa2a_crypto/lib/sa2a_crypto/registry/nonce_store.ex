@@ -73,7 +73,15 @@ defmodule Sa2aCrypto.NonceStore do
            :ok <- :file.sync(s.io) do
         {:reply, :ok, %{s | entries: Map.put(s.entries, key, expires)}}
       else
-        _ -> {:reply, {:error, :not_durable}, s}
+        {:error, _reason} ->
+          _ = :file.close(s.io)
+
+          with :ok <- rewrite(s.path, s.entries),
+               {:ok, io} <- open(s.path) do
+            {:reply, {:error, :not_durable}, %{s | io: io}}
+          else
+            {:error, reason} -> {:stop, {:cas_recovery_failed, reason}, {:error, :not_durable}, s}
+          end
       end
     end
   end

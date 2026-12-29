@@ -149,15 +149,25 @@ defmodule AshA2A.Protocol.Agent.Runtime do
               {[], {{:chunk, part}, [part | acc], outcome, totals}}
 
             {:chunk, held} ->
-              store_chunk(server, task_id, artifact_id, held, false)
-              {[held], {{:chunk, part}, [part | acc], outcome, totals}}
+              case store_chunk(server, task_id, artifact_id, held, false) do
+                :ok ->
+                  {[held], {{:chunk, part}, [part | acc], outcome, totals}}
+
+                {:error, reason} ->
+                  {:halt, {pending, acc, {:error, reason}, {count, bytes}}}
+              end
           end
         end
       end,
       fn
         {{:chunk, held}, acc, _outcome, totals} ->
-          store_chunk(server, task_id, artifact_id, held, true)
-          {[held], {nil, acc, :complete, totals}}
+          case store_chunk(server, task_id, artifact_id, held, true) do
+            :ok ->
+              {[held], {nil, acc, :complete, totals}}
+
+            {:error, reason} ->
+              {:halt, {{:chunk, held}, acc, {:error, reason}, totals}}
+          end
 
         {nil, acc, _outcome, totals} ->
           {[], {nil, acc, :complete, totals}}
@@ -209,13 +219,26 @@ defmodule AshA2A.Protocol.Agent.Runtime do
       end
 
     case reply do
-      {:ok, generation} -> Process.put({@chunk_generation_key, task_id}, generation)
-      _ -> Process.delete({@chunk_generation_key, task_id})
+      {:ok, generation} ->
+        Process.put({@chunk_generation_key, task_id}, generation)
+        Process.put({@chunk_last_key, task_id}, last?)
+        :ok
+
+      :not_stored ->
+        Process.delete({@chunk_generation_key, task_id})
+        Process.put({@chunk_last_key, task_id}, last?)
+        :ok
+
+      {:error, _reason} = error ->
+        Process.delete({@chunk_generation_key, task_id})
+        Process.delete({@chunk_last_key, task_id})
+        error
+
+      other ->
+        Process.delete({@chunk_generation_key, task_id})
+        Process.delete({@chunk_last_key, task_id})
+        {:error, other}
     end
-
-    Process.put({@chunk_last_key, task_id}, last?)
-
-    :ok
   end
 
   @doc """
@@ -342,13 +365,13 @@ defmodule AshA2A.Protocol.Agent.Runtime do
       # accepts any non-terminal state, so a follow-up message with the
       # same task_id resumes it.
       auth_failure?(reason) ->
-        agent_msg = Message.new_agent("Auth required: #{inspect(reason)}")
+        agent_msg = Message.new_agent("Auth required: #{inspect(SafeError.redact(reason))}")
         State.transition(task, :auth_required, agent_msg)
 
       # Attempted-and-errored: the handler ran and something failed mid-run
       # -- terminal `:failed`.
       true ->
-        error_msg = Message.new_agent("Error: #{inspect(reason)}")
+        error_msg = Message.new_agent("Error: #{inspect(SafeError.redact(reason))}")
         State.transition(task, :failed, error_msg)
     end
   end

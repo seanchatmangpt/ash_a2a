@@ -28,10 +28,12 @@ defmodule AshA2A.Mcp.Server do
   """
 
   alias AshA2A.CommandBus
+  alias AshA2A.Genesis.Ingress
   alias AshA2A.Mcp.Schema
   alias AshA2A.Protocol
   alias AshA2A.Protocol.{Message, Part}
-  alias AshA2A.Transport.Principal
+  alias AshA2A.Semantic.Refusal
+  alias AshA2A.Transport.{Principal, SafeError}
 
   @latest "2025-11-25"
   @supported [@latest, "2025-06-18", "2025-03-26"]
@@ -41,6 +43,8 @@ defmodule AshA2A.Mcp.Server do
   @server_info "io.modelcontextprotocol/serverInfo"
   @page_size 50
   @forbidden_keys ["a2a.auth", "a2a.owner", "a2a.tenant", "ash_a2a.owner", "ash_a2a.tenant"]
+  @ambient_session_keys ["session_id", "session_state", "session", "ambient_session"]
+  @zero_sha256_hex String.duplicate("0", 64)
 
   @type session :: %{
           initialized: boolean(),
@@ -93,7 +97,12 @@ defmodule AshA2A.Mcp.Server do
 
   def handle(%{"jsonrpc" => "2.0", "method" => method} = message, session, ctx)
       when is_binary(method) do
-    params = Map.get(message, "params") || %{}
+    params =
+      case Map.fetch(message, "params") do
+        :error -> %{}
+        {:ok, nil} -> %{}
+        {:ok, v} -> v
+      end
 
     case Map.fetch(message, "id") do
       {:ok, id} when is_binary(id) or is_integer(id) ->
@@ -119,34 +128,47 @@ defmodule AshA2A.Mcp.Server do
     {error(id, -32_600, "not a JSON-RPC 2.0 request"), session}
   end
 
-  defp notification("notifications/initialized", session), do: %{session | ready: true}
+  defp notification("notifications/initialized", %{initialized: true} = session),
+    do: %{session | ready: true}
+
   defp notification(_method, session), do: session
 
-  defp request("initialize", params, id, session, _ctx) do
-    case params["protocolVersion"] do
-      requested when is_binary(requested) ->
-        version = if requested in @supported, do: requested, else: @latest
+  defp request("initialize", params, id, session, ctx) do
+    meta = if is_map(params["_meta"]), do: params["_meta"], else: %{}
 
-        result = %{
-          "protocolVersion" => version,
-          "capabilities" => %{"tools" => %{"listChanged" => false}},
-          "serverInfo" => %{
-            "name" => "ash_a2a",
-            "version" => to_string(Application.spec(:ash_a2a, :vsn) || "0.0.0")
-          }
-        }
+    cond do
+      meta[@pv] == @stateless ->
+        {error(id, -32_600, "0xE841: initialize forbidden in stateless MCP"), session}
 
-        {result(id, result), %{session | initialized: true, protocol_version: version}}
+      Ingress.check_mcp_stateless(stateless_envelope(params, meta, ctx)) != :ok ->
+        {error(id, -32_600, "0xE841: ambient session state forbidden in stateless MCP"), session}
 
-      _ ->
-        {error(id, -32_602, "initialize needs params.protocolVersion"), session}
+      true ->
+        case params["protocolVersion"] do
+          requested when is_binary(requested) ->
+            version = if requested in @supported, do: requested, else: @latest
+
+            result = %{
+              "protocolVersion" => version,
+              "capabilities" => %{"tools" => %{"listChanged" => false}},
+              "serverInfo" => %{
+                "name" => "ash_a2a",
+                "version" => to_string(Application.spec(:ash_a2a, :vsn) || "0.0.0")
+              }
+            }
+
+            {result(id, result), %{session | initialized: true, protocol_version: version}}
+
+          _ ->
+            {error(id, -32_602, "initialize needs params.protocolVersion"), session}
+        end
     end
   end
 
   # 2026-07-28 stateless era: a request carrying `_meta[@pv]` is self-describing
   # and needs no session. Requests without it fall through to the legacy clauses.
   defp request(method, %{"_meta" => %{@pv => version} = meta} = params, id, session, ctx)
-       when method not in ["initialize", "ping"] do
+       when method != "initialize" do
     cond do
       version not in stateless_versions() ->
         data = %{"supported" => stateless_versions(), "requested" => version}
@@ -156,7 +178,15 @@ defmodule AshA2A.Mcp.Server do
         {error(id, -32_602, "_meta needs #{@caps}"), session}
 
       true ->
-        {stateless(method, Map.delete(params, "_meta"), id, version, ctx), session}
+        case Ingress.check_mcp_stateless(stateless_envelope(params, meta, ctx)) do
+          :ok ->
+            {stateless(method, Map.put(params, "_meta", Map.delete(meta, @pv)), id, version, ctx),
+             session}
+
+          {:error, :"0xE841"} ->
+            {error(id, -32_600, "0xE841: ambient session state forbidden in stateless MCP"),
+             session}
+        end
     end
   end
 
@@ -181,7 +211,12 @@ defmodule AshA2A.Mcp.Server do
 
   defp request("tools/call", params, id, session, ctx) do
     name = params["name"]
-    arguments = Map.get(params, "arguments") || %{}
+    arguments =
+      case Map.fetch(params, "arguments") do
+        :error -> %{}
+        {:ok, nil} -> %{}
+        {:ok, v} -> v
+      end
 
     cond do
       not is_binary(name) ->
@@ -193,7 +228,7 @@ defmodule AshA2A.Mcp.Server do
       true ->
         case Schema.lookup(ctx.domain, name) do
           {:ok, tool} ->
-            {total_reply(id, call_tool(tool, arguments, ctx)), session}
+            {total_reply(id, call_tool(tool, arguments, params, ctx)), session}
 
           :error ->
             {error(id, -32_602, "Unknown tool: #{name}"), session}
@@ -246,10 +281,11 @@ defmodule AshA2A.Mcp.Server do
   # `AshA2A.Protocol.call(agent, message, opts)`. The agent resolves the skill
   # from `message.metadata[:skill]`; observe skills take its fast path and
   # change/external_do reach `CommandBus` through `Agent.__dispatch__/4`.
-  defp call_tool(tool, arguments, ctx) do
+  defp call_tool(tool, arguments, params, ctx) do
     {task_id, arguments} = Map.pop(arguments, "taskId")
     input = Map.drop(arguments, @forbidden_keys)
     task_id = if is_binary(task_id) and task_id != "", do: task_id
+    meta = if is_map(params["_meta"]), do: params["_meta"], else: %{}
 
     message =
       struct!(Message.new_user([Part.Data.new(input)]),
@@ -258,18 +294,139 @@ defmodule AshA2A.Mcp.Server do
       )
 
     outcome =
-      try do
-        Protocol.call(agent(ctx, tool), message, call_opts(ctx, task_id))
-      rescue
-        e -> {:error, %{code: :internal_error, message: Exception.message(e)}}
-      catch
-        kind, reason -> {:error, %{code: :internal_error, message: "#{kind}: #{inspect(reason)}"}}
+      with :ok <- enforce_mcp_pin(tool, params, meta, ctx),
+           :ok <- enforce_delegation(meta, ctx) do
+        dispatch_outcome =
+          try do
+            Protocol.call(agent(ctx, tool), message, call_opts(ctx, task_id))
+          rescue
+            e -> {:error, %{code: :internal_error, message: Exception.message(e)}}
+          catch
+            kind, reason ->
+              {:error, SafeError.internal(:internal_error, {kind, reason}, __STACKTRACE__)}
+          end
+
+        enforce_task_transition(dispatch_outcome, task_id, ctx)
       end
 
     outcome
     |> render(tool, ctx)
     |> attach_command_receipt(outcome, tool, message)
   end
+
+  defp stateless_envelope(params, meta, ctx) do
+    %{stateless: true}
+    |> Map.merge(Map.take(params, @ambient_session_keys))
+    |> Map.merge(Map.take(meta, @ambient_session_keys))
+    |> put_ctx_ambient_session(ctx)
+  end
+
+  defp put_ctx_ambient_session(envelope, ctx) when is_map(ctx) do
+    envelope =
+      if Map.get(ctx, :ambient_session) do
+        Map.put(envelope, :ambient_session, true)
+      else
+        envelope
+      end
+
+    case Map.get(ctx, :ambient_session_id) do
+      nil -> envelope
+      session_id -> Map.put(envelope, :session_id, session_id)
+    end
+  end
+
+  defp put_ctx_ambient_session(envelope, _ctx), do: envelope
+
+  defp enforce_mcp_pin(tool, params, meta, ctx) do
+    name = tool[:name] || params["name"]
+
+    pinned =
+      case Map.get(ctx, :pinned_tools) do
+        %{} = pinned_tools -> Map.get(pinned_tools, name)
+        _ -> nil
+      end || tool[:d_disc]
+
+    client_d_disc = meta["d_disc"]
+
+    if pinned != nil and client_d_disc != nil and client_d_disc != pinned do
+      {:error, :"0xE840"}
+    else
+      d_disc = pinned || client_d_disc
+
+      if d_disc != nil or ctx[:require_mcp_pin] == true or Map.has_key?(meta, "d_exec") do
+        d_exec =
+          tool[:d_exec] ||
+            :crypto.hash(:sha512, :erlang.term_to_binary(Schema.wire(tool), [:deterministic]))
+            |> Base.encode16(case: :lower)
+
+        descriptor = %{d_disc: d_disc, d_exec: d_exec}
+
+        if ctx[:require_ni_pin] == true do
+          Ingress.check_mcp_pin_ni(descriptor)
+        else
+          Ingress.check_mcp_pin(descriptor)
+        end
+      else
+        :ok
+      end
+    end
+  end
+
+  defp enforce_delegation(meta, ctx) do
+    ctx_edges = ctx[:delegation_edges]
+    meta_edges = meta["delegatesTo"]
+
+    cond do
+      Map.has_key?(meta, "delegatesTo") and not is_list(meta_edges) ->
+        {:error, :"0xE843"}
+
+      not is_nil(ctx_edges) and not is_list(ctx_edges) ->
+        {:error, :"0xE843"}
+
+      true ->
+        edges =
+          ((ctx_edges || []) ++ (meta_edges || []))
+          |> normalize_delegation_edges()
+
+        opts =
+          case Map.get(ctx, :max_delegation_depth) do
+            nil -> []
+            max_depth -> [max_depth: max_depth]
+          end
+
+        Ingress.check_delegation(edges, opts)
+    end
+  end
+
+  defp normalize_delegation_edges(edges) when is_list(edges) do
+    Enum.map(edges, fn
+      {from, to} -> {from, to}
+      [from, to] -> {from, to}
+      %{"from" => from, "to" => to} -> {from, to}
+      other -> other
+    end)
+  end
+
+  defp normalize_delegation_edges(other), do: other
+
+  defp enforce_task_transition(
+         {:ok, %AshA2A.Protocol.Task{status: %{state: to_state}}} = outcome,
+         task_id,
+         ctx
+       ) do
+    from_state = Map.get(ctx, :from_state) || if(is_nil(task_id), do: :submitted, else: nil)
+
+    if is_nil(from_state) do
+      outcome
+    else
+      case Ingress.check_task_transition(from_state, to_state) do
+        :ok -> outcome
+        {:error, :"0xE842"} = refusal -> refusal
+      end
+    end
+  end
+
+  defp enforce_task_transition(outcome, _task_id, _ctx), do: outcome
 
   # `Agent.__dispatch__/4` routes :change/:external_do through CommandBus, which
   # files the committed `AshA2A.Receipt` in the configured store under
@@ -286,7 +443,9 @@ defmodule AshA2A.Mcp.Server do
 
       Map.put(result, "structuredContent", Map.put(structured, "receipt", AshA2A.Json.safe(evidence)))
     else
-      _ -> result
+      false -> result
+      true -> result
+      :error -> result
     end
   end
 
@@ -390,7 +549,7 @@ defmodule AshA2A.Mcp.Server do
   defp render({:error, reason}, _tool, _ctx), do: render_error(reason)
 
   defp render(other, _tool, _ctx),
-    do: render_error(%{code: :unexpected_result, message: inspect(other, limit: 5)})
+    do: render_error(SafeError.internal(:unexpected_result, other, []))
 
   # -- blobs ----------------------------------------------------------------
 
@@ -512,10 +671,9 @@ defmodule AshA2A.Mcp.Server do
     end
   end
 
-  defp loup_receipt("loup-receipt:" <> hex) do
-    if Regex.match?(~r/\A[0-9a-fA-F]{64}\z/, hex), do: String.downcase(hex)
+  defp loup_receipt("loup-receipt:" <> hex) when byte_size(hex) == 64 do
+    if hex != @zero_sha256_hex and Regex.match?(~r/\A[0-9a-f]{64}\z/, hex), do: hex
   end
-
   defp loup_receipt(_), do: nil
 
   defp ok_result(text, structured) do
@@ -548,40 +706,88 @@ defmodule AshA2A.Mcp.Server do
 
   defp safe_json(term) do
     case term |> AshA2A.Json.safe() |> Jason.encode() do
-      {:ok, json} -> json
-      _ -> inspect(term, limit: 50, printable_limit: 1000)
+      {:ok, json} ->
+        json
+
+      {:error, reason} ->
+        %{ref: ref} = SafeError.internal(:json_encode_failed, reason, [])
+        Jason.encode!(%{"error" => "json_encode_failed", "ref" => ref})
     end
   end
 
   defp render_error(reason) do
     code = refusal_code(reason)
     classes = CommandBus.__sa2a_refusal_codes__()
+    atom = atom_code(reason)
 
-    body = %{"code" => code, "detail" => inspect(reason, limit: 20, printable_limit: 500)}
+    body = %{"code" => code, "detail" => safe_detail(reason, code)}
 
-    body =
-      case Map.fetch(classes, atom_code(reason)) do
-        {:ok, class} -> Map.put(body, "class", to_string(class))
-        :error -> body
+    class =
+      case Map.fetch(classes, atom) do
+        {:ok, class} ->
+          class
+
+        :error ->
+          if is_atom(atom) and not is_nil(atom) do
+            case Refusal.classify(atom) do
+              :blocked_unknown -> nil
+              classified -> classified
+            end
+          end
       end
+
+    body = if class, do: Map.put(body, "class", to_string(class)), else: body
 
     %{"content" => [%{"type" => "text", "text" => safe_json(body)}], "isError" => true}
   end
 
+  defp safe_detail(reason, code) do
+    case SafeError.redact(reason) do
+      detail when is_atom(detail) ->
+        Atom.to_string(detail)
+
+      detail when is_binary(detail) ->
+        detail
+
+      %{code: c, ref: ref} when (is_atom(c) or is_binary(c)) and is_binary(ref) ->
+        "#{c} (ref=#{ref})"
+
+      %{code: c} when is_atom(c) or is_binary(c) ->
+        to_string(c)
+
+      {tag, sub} when is_atom(tag) and is_atom(sub) ->
+        "#{tag}: #{sub}"
+
+      tuple when is_tuple(tuple) and tuple_size(tuple) > 0 and is_atom(elem(tuple, 0)) ->
+        Atom.to_string(elem(tuple, 0))
+
+      _other ->
+        code
+    end
+  end
+
   @doc """
   Best-effort cancel of the A2A task behind an in-flight `tools/call` message.
-  Answers `:ok` when a `{:cancel, task_id}` was sent to the agent, `:skip` when
-  the call carries no task id (a new task's id is unknown until it replies).
-  Never raises.
+  Verifies caller ownership via `{:ash_a2a_get_task, principal, task_id}` and
+  enforces `Ingress.check_task_transition(task.status.state, :canceled)` before
+  forwarding `{:cancel, task_id}` to the agent. Answers `:skip` when the call
+  carries no task id (a new task's id is unknown until it replies). Never raises.
   """
-  @spec cancel_call(term(), ctx()) :: :ok | :skip
+  @spec cancel_call(term(), ctx()) :: :ok | :skip | {:error, term()}
   def cancel_call(%{"params" => %{"name" => name, "arguments" => %{"taskId" => task_id}}}, ctx)
-      when is_binary(name) and is_binary(task_id) and task_id != "" do
-    with {:ok, tool} <- Schema.lookup(ctx.domain, name) do
-      Protocol.safe_call(agent(ctx, tool), {:cancel, task_id}, 5_000)
-      :ok
+      when is_binary(name) and is_binary(task_id) and task_id != "" and is_map(ctx) do
+    principal = Principal.key(Map.get(ctx, :principal))
+
+    with {:ok, tool} <- Schema.lookup(ctx.domain, name),
+         target_agent = agent(ctx, tool),
+         {:ok, %{status: %{state: task_state}}} <-
+           Protocol.safe_call(target_agent, {:ash_a2a_get_task, principal, task_id}, 5_000),
+         :ok <- Ingress.check_task_transition(task_state, :canceled) do
+      Protocol.safe_call(target_agent, {:cancel, task_id}, 5_000)
     else
-      _ -> :skip
+      :error -> :skip
+      {:ok, _malformed_task} -> {:error, :"0xE842"}
+      {:error, _reason} = error -> error
     end
   catch
     _kind, _reason -> :skip
@@ -606,7 +812,12 @@ defmodule AshA2A.Mcp.Server do
          {offset, ""} when offset >= 0 <- Integer.parse(bin) do
       slice(items, offset)
     else
-      _ -> :error
+      :error ->
+        :error
+
+      {offset, rest}
+      when is_integer(offset) and is_binary(rest) and (offset < 0 or rest != "") ->
+        :error
     end
   end
 

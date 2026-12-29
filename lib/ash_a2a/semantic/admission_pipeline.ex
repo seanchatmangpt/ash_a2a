@@ -171,10 +171,11 @@ defmodule AshA2A.Semantic.AdmissionPipeline do
       `%{outcome: :admitted | :refused, standing:, stage:, code:}`
   """
 
-  alias AshA2A.GraphLaw.Wasm
+  alias AshA2A.GraphLaw.{Manifest, Wasm}
 
   alias AshA2A.Semantic.{
     Admission,
+    AdmissionHash,
     CanonicalGraph,
     IR,
     LawDocument,
@@ -201,6 +202,9 @@ defmodule AshA2A.Semantic.AdmissionPipeline do
   ]
 
   @required_stages Keyword.keys(@stage_standing)
+
+  @sha512_prefixed ~r/\Asha512:[0-9a-f]{128}\z/
+  @zero_sha512 "sha512:" <> String.duplicate("0", 128)
 
   @refusal_codes %{
     law_without_standing: :refused_meta_rigor,
@@ -325,7 +329,7 @@ defmodule AshA2A.Semantic.AdmissionPipeline do
     result =
       case engine_report(candidate, opts) do
         {:ok, engine} ->
-          run_stages(candidate, Map.merge(engine, %{law: law_manifest(opts), opts: opts}), opts)
+          run_stages(candidate, Map.merge(engine, %{law: law_manifest(opts), opts: opts}))
 
         {:error, %Refusal{} = refusal} ->
           {:error, emit_refusal(refusal)}
@@ -406,7 +410,7 @@ defmodule AshA2A.Semantic.AdmissionPipeline do
 
   # --- ordered stages ---------------------------------------------------
 
-  defp run_stages(candidate, engine, opts) do
+  defp run_stages(candidate, engine) do
     initial = {Standing.initial(), []}
 
     Enum.reduce_while(@required_stages, {:ok, initial}, fn stage, {:ok, {standing, passed}} ->
@@ -432,7 +436,7 @@ defmodule AshA2A.Semantic.AdmissionPipeline do
       end
     end)
     |> case do
-      {:ok, {standing, passed}} -> finalize(candidate, engine, standing, passed, opts)
+      {:ok, {standing, passed}} -> finalize(candidate, engine, standing, passed)
       {:error, %Refusal{}} = refusal -> refusal
     end
   end
@@ -653,6 +657,12 @@ defmodule AshA2A.Semantic.AdmissionPipeline do
 
   # --- law standing (meta-admission) -------------------------------------
 
+  # Leave `require_engine: false` here: `engine_report/2` already executed the
+  # live engine (including `graphlaw_version`, supporting PERF-01 in-BEAM
+  # WasmexHost without requiring `node`), `law_manifest/1` does not forward
+  # `admit/2` transport overrides (`:wasm_path`, `:node`, `:host_script`) to
+  # `EngineProbe`, and `MetaAdmission.document_standing/4` re-verifies the
+  # live engine artifact digest at use time via `RootManifest.verify_use/2`.
   defp law_manifest(opts) do
     case Keyword.fetch(opts, :root_manifest) do
       {:ok, %RootManifest{} = manifest} ->
@@ -743,6 +753,14 @@ defmodule AshA2A.Semantic.AdmissionPipeline do
     end
   end
 
+  @dialect_undetermined_codes %{
+    "SHEX" => :shex_undetermined,
+    "SHACL" => :shacl_undetermined,
+    "DATALOG" => :datalog_undetermined,
+    "N3_DENIAL" => :n3_denial_undetermined,
+    "OWL_RL" => :owl_rl_undetermined
+  }
+
   # The single point where an engine dialect verdict becomes a stage outcome.
   # `ADMITTED` is the only pass. `REFUSED` is a determined violation.
   # `UNSUPPORTED` / `PROFILE_NOT_ADMITTED` / anything else / a missing dialect
@@ -756,10 +774,8 @@ defmodule AshA2A.Semantic.AdmissionPipeline do
         {:error, Refusal.violated(stage, violation_code, standing, evidence: entry)}
 
       {:ok, %{"status" => status} = entry} when status in ~w(UNSUPPORTED PROFILE_NOT_ADMITTED) ->
-        {:error,
-         Refusal.undetermined(stage, :"#{String.downcase(dialect)}_undetermined", standing,
-           evidence: entry
-         )}
+        code = Map.get(@dialect_undetermined_codes, dialect, :dialect_undetermined)
+        {:error, Refusal.undetermined(stage, code, standing, evidence: entry)}
 
       {:ok, entry} ->
         {:error,
@@ -833,7 +849,7 @@ defmodule AshA2A.Semantic.AdmissionPipeline do
   # guard on top of each stage's own fail-closed check -- a stage added to
   # `@required_stages` but never wired into `run_stage/4` cannot silently
   # widen what "admitted" means, and an early `:halt` cannot reach here.
-  defp finalize(candidate, engine, standing, passed, opts) do
+  defp finalize(candidate, engine, standing, passed) do
     passed_stages = passed |> Enum.map(&elem(&1, 0)) |> Enum.reverse()
 
     cond do
@@ -848,7 +864,7 @@ defmodule AshA2A.Semantic.AdmissionPipeline do
       true ->
         case Standing.advance(standing, Standing.terminal()) do
           {:ok, admitted} ->
-            build_result(candidate, engine, admitted, passed_stages, passed, opts)
+            build_result(candidate, engine, admitted, passed_stages, passed)
 
           {:error, detail} ->
             {:error,
@@ -861,13 +877,13 @@ defmodule AshA2A.Semantic.AdmissionPipeline do
     end
   end
 
-  defp build_result(candidate, engine, admitted, passed_stages, passed, opts) do
+  defp build_result(candidate, engine, admitted, passed_stages, passed) do
     report = engine.report
 
-    # The admission receipt identity is a real BLAKE3 digest computed *by the
-    # engine* over the canonical tuple of what was judged and under what law --
-    # not an Elixir-side hash of an Elixir term. Identical admissions on
-    # different runtimes therefore produce an identical receipt identity.
+    # The admission receipt identity is a full 128-hex lowercase SHA-512 digest
+    # (`sha512:` prefix) over the canonical tuple of what was judged and under
+    # what law -- not an Elixir-side hash of an Elixir term. Identical
+    # admissions across runtimes therefore produce an identical receipt identity.
     digest_input =
       Enum.join(
         [
@@ -884,7 +900,7 @@ defmodule AshA2A.Semantic.AdmissionPipeline do
         "\n"
       )
 
-    case Wasm.blake3_hex(digest_input, opts) do
+    case sha512_digest(digest_input) do
       {:ok, digest} ->
         emit_stage(:admitted, :ok, admitted, nil, nil)
 
@@ -913,20 +929,33 @@ defmodule AshA2A.Semantic.AdmissionPipeline do
     end
   end
 
+  defp sha512_digest(input) when is_binary(input) do
+    digest = Manifest.sha512_hex(input)
+
+    if Regex.match?(@sha512_prefixed, digest) and digest != @zero_sha512 do
+      {:ok, digest}
+    else
+      {:error, {:"0xE820", :invalid_sha512_digest}}
+    end
+  end
+
+  defp sha512_digest(other),
+    do: {:error, {:"0xE820", {:invalid_digest_input, other}}}
+
   defp root_manifest_digest(%{law: {:ok, %RootManifest{digest: digest}}}), do: digest
   defp root_manifest_digest(_engine), do: ""
 
   defp law_digest_input(%Candidate{} = candidate) do
-    Enum.join(
-      [
-        candidate.profile_ttl,
-        candidate.shacl_shapes,
-        candidate.shex_schema,
-        candidate.shex_shape_map,
-        candidate.falsifiers
-      ],
-      " "
-    )
+    [
+      {"profile_ttl", candidate.profile_ttl},
+      {"shacl_shapes", candidate.shacl_shapes},
+      {"shex_schema", candidate.shex_schema},
+      {"shex_shape_map", candidate.shex_shape_map},
+      {"falsifiers", candidate.falsifiers}
+    ]
+    |> Enum.map_join(fn {tag, value} ->
+      AdmissionHash.netstring(tag) <> AdmissionHash.netstring(value || "")
+    end)
   end
 
   defp canonical_graph_hash(passed) do

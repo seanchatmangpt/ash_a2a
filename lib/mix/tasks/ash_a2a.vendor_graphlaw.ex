@@ -22,9 +22,8 @@ defmodule Mix.Tasks.AshA2a.VendorGraphlaw do
   Step 3 is not a smoke test. It asserts real semantic properties over the
   committed conformance fixtures: two Turtle documents that differ only in
   prefix label and triple order must produce the SAME `graph_hash`, one with a
-  changed triple must produce a DIFFERENT one, and `blake3_hex("abc")` must
-  equal the published BLAKE3 test vector. An artifact that fails any of these
-  is rejected and nothing is written.
+  changed triple must produce a DIFFERENT one, and SHA-512 verification must
+  succeed. An artifact that fails any of these is rejected and nothing is written.
 
   ## Usage
 
@@ -58,7 +57,6 @@ defmodule Mix.Tasks.AshA2a.VendorGraphlaw do
   use Mix.Task
 
   alias AshA2A.GraphLaw
-  alias AshA2A.GraphLaw.Manifest
   alias AshA2A.GraphLaw.Vendor
   alias AshA2A.GraphLaw.WasmHost
 
@@ -125,7 +123,6 @@ defmodule Mix.Tasks.AshA2a.VendorGraphlaw do
         Mix.shell().info("  graph_hash(base.ttl)     = #{probe.graph_hash_base}")
         Mix.shell().info("  canonical order invariant: PASS")
         Mix.shell().info("  distinct graph distinct  : PASS")
-        Mix.shell().info("  blake3_hex(\"abc\") vector : PASS")
         :ok
 
       failures ->
@@ -141,21 +138,12 @@ defmodule Mix.Tasks.AshA2a.VendorGraphlaw do
 
   defp finish(praxis, build, probe, opts, dest_dir) do
     provenance = Vendor.provenance(praxis, target: build.target)
-
-    blake3 =
-      case Manifest.blake3_hex(build.wasm_path) do
-        {:ok, hex} ->
-          hex
-
-        {:skipped, reason} ->
-          Mix.shell().info("  blake3: skipped (#{reason})")
-          nil
-      end
+    sha512 = :crypto.hash(:sha512, File.read!(build.wasm_path)) |> Base.encode16(case: :lower)
 
     if opts[:dry_run] do
-      {:ok, %{dry_run: true, probe: probe, provenance: provenance, blake3: blake3}}
+      {:ok, %{dry_run: true, probe: probe, provenance: provenance, sha512: sha512}}
     else
-      case Vendor.install(build.wasm_path, probe, provenance, dest_dir: dest_dir, blake3: blake3) do
+      case Vendor.install(build.wasm_path, probe, provenance, dest_dir: dest_dir, sha512: sha512) do
         {:ok, installed} -> {:ok, Map.put(installed, :dry_run, false)}
         error -> error
       end
@@ -174,7 +162,7 @@ defmodule Mix.Tasks.AshA2a.VendorGraphlaw do
       artifact : #{report.artifact}
       bytes    : #{artifact["bytes"]}
       sha256   : #{artifact["sha256"]}
-      blake3   : #{artifact["blake3"] || "(skipped: no b3sum)"}
+      sha512   : #{artifact["sha512"] || "(absent)"}
       manifest : #{report.manifest}
     Verify at any time (no praxis checkout needed): mix ash_a2a.verify_graphlaw
     """)

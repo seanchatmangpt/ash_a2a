@@ -227,7 +227,7 @@ defmodule AshA2A.Chicago.Fixtures.ReceiptBindingAttestation do
   def persist!(dir, name, receipt) do
     path = Path.join([dir, "receipt_binding", name <> ".etf"])
     File.mkdir_p!(Path.dirname(path))
-    File.write!(path, :erlang.term_to_binary(receipt))
+    File.write!(path, :erlang.term_to_binary(receipt, [:deterministic]))
     path
   end
 

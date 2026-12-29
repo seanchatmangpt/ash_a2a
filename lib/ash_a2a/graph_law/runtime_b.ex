@@ -46,8 +46,7 @@ defmodule AshA2A.GraphLaw.RuntimeB do
     graphlaw_version: 0,
     validate_all: 5,
     graph_hash: 1,
-    run_hooks: 2,
-    blake3_hex: 1
+    run_hooks: 2
   }
 
   @impl true
@@ -123,13 +122,17 @@ defmodule AshA2A.GraphLaw.RuntimeB do
 
   @impl true
   def call(session, fun, args) when is_atom(fun) and is_list(args) do
-    expected = Map.fetch!(@arity, fun)
+    case Map.fetch(@arity, fun) do
+      :error ->
+        {:error, %{code: :graphlaw_unknown_function, function: fun}}
 
-    if length(args) != expected do
-      {:error,
-       %{code: :graphlaw_arity_mismatch, function: fun, expected: expected, got: length(args)}}
-    else
-      request(session, %{op: "call", fn: Atom.to_string(fun), args: args})
+      {:ok, expected} ->
+        if length(args) != expected do
+          {:error,
+           %{code: :graphlaw_arity_mismatch, function: fun, expected: expected, got: length(args)}}
+        else
+          request(session, %{op: "call", fn: Atom.to_string(fun), args: args})
+        end
     end
   end
 

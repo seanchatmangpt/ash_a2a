@@ -226,8 +226,8 @@ defmodule AshA2A.Planning.HddlSolver do
 
     try do
       Port.close(port)
-    catch
-      _, _ -> :ok
+    rescue
+      ArgumentError -> :ok
     end
 
     receive do

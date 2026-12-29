@@ -11,5 +11,10 @@ defmodule AshA2A.Authority.Source.DenyAll do
   @behaviour AshA2A.Authority.Source
 
   @impl true
+  def check(actor_id, action, _context, opts)
+      when is_binary(actor_id) and actor_id != "" and is_binary(action) and action != "" and
+             is_list(opts),
+      do: :deny
+
   def check(_actor_id, _action, _context, _opts), do: :deny
 end

@@ -127,7 +127,7 @@ defmodule AshA2A.GraphLaw.WasmDriver do
 
   # PERF-01: when the application's warm `AshA2A.GraphLaw.WasmexHost` has
   # loaded the pinned engine and the caller did not ask for specific bytes
-  # (`:wasm_path`, `PRAXIS_GRAPHLAW_WASM`) or for the node runtime
+  # (`:wasm_path`, `GRAPHLAW_WASM`) or for the node runtime
   # (`transport: :node`), the batch runs in-BEAM in one host transaction
   # sequence -- same engine bytes, same per-call result shape, no spawn.
   defp in_beam?(opts) do
@@ -135,7 +135,7 @@ defmodule AshA2A.GraphLaw.WasmDriver do
       AshA2A.GraphLaw.WasmexHost.serves?(wasm_path(opts))
   end
 
-  @exports ~w(graphlaw_version graph_hash blake3_hex run_hooks validate_all)
+  @exports ~w(graphlaw_version graph_hash run_hooks validate_all)
 
   # An unknown export is a per-call error (the node driver's shape), not a
   # failure of the whole batch; only the known calls run on the host.
@@ -305,18 +305,7 @@ defmodule AshA2A.GraphLaw.WasmDriver do
   @spec graph_hash(String.t(), keyword()) :: {:ok, String.t()} | {:error, error()}
   def graph_hash(ttl, opts \\ []) when is_binary(ttl), do: single({"graph_hash", [ttl]}, opts)
 
-  @doc """
-  BLAKE3 hex digest of a binary, computed by the engine.
-
-  Deliberately routed through the *same* wasm module that produces
-  `graph_hash/2`, so both sides of a conformance comparison agree on one
-  BLAKE3 implementation rather than two independently-chosen ones.
-  """
-  @spec blake3_hex(String.t(), keyword()) :: {:ok, String.t()} | {:error, error()}
-  def blake3_hex(input, opts \\ []) when is_binary(input),
-    do: single({"blake3_hex", [input]}, opts)
-
-  @doc "Engine version string, e.g. `\"praxis-graphlaw v26.7.5\"`."
+  @doc "Engine version string, e.g. `\"26.12.29\"`."
   @spec version(keyword()) :: {:ok, String.t()} | {:error, error()}
   def version(opts \\ []), do: single({"graphlaw_version", []}, opts)
 

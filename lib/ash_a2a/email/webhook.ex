@@ -106,7 +106,8 @@ defmodule AshA2A.Email.Webhook do
          [_user, pass] <- String.split(dec, ":", parts: 2) do
       pass
     else
-      _ -> nil
+      :error -> nil
+      [_no_colon] -> nil
     end
   end
 
@@ -137,7 +138,16 @@ defmodule AshA2A.Email.Webhook do
 
   defp sns_cert_url?(url) do
     case URI.parse(url) do
-      %URI{scheme: "https", host: host, path: path} when is_binary(host) and is_binary(path) ->
+      %URI{
+        scheme: "https",
+        userinfo: nil,
+        host: host,
+        port: port,
+        path: path,
+        query: nil,
+        fragment: nil
+      }
+      when is_binary(host) and is_binary(path) and port in [nil, 443] ->
         Regex.match?(~r/\Asns\.[a-z0-9-]+\.amazonaws\.com(\.cn)?\z/, host) and
           String.ends_with?(path, ".pem")
 

@@ -180,19 +180,21 @@ defmodule Sa2aCrypto.Native do
 
       :hybrid ->
         with {:ok, {c, p}} <- Suite.hybrid_parts(alg) |> tag(:unsupported_algorithm),
-             {cpriv, ppriv} <- priv || {:error, :bad_key},
+             {:ok, {cpriv, ppriv}} <- hybrid_priv(priv),
              {:ok, cs} <- sign(c, msg, cpriv),
              {:ok, ps} <- sign(p, msg, ppriv) do
           {:ok, join_hybrid(cs, ps)}
         else
           {:error, _} = e -> e
-          _ -> {:error, :bad_key}
         end
 
       _ ->
         {:error, :unsupported_algorithm}
     end
   end
+
+  defp hybrid_priv({cpriv, ppriv}), do: {:ok, {cpriv, ppriv}}
+  defp hybrid_priv(_), do: {:error, :bad_key}
 
   defp safe_sign(fun) do
     {:ok, fun.()}

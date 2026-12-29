@@ -22,7 +22,7 @@ defmodule Actuator.Wire.TLS do
   def ssl_options(opts) do
     files = for k <- [:certfile, :keyfile, :cacertfile], do: opts[k]
 
-    if Enum.all?(files, &(is_binary(&1) and File.regular?(&1))) do
+    if Enum.all?(files, &regular_file?/1) do
       {:ok,
        [
          :binary,
@@ -33,6 +33,7 @@ defmodule Actuator.Wire.TLS do
          {:backlog, @backlog},
          {:ip, Keyword.get(opts, :ip, {127, 0, 0, 1})},
          {:versions, [:"tlsv1.3"]},
+         {:supported_groups, [:secp384r1, :secp256r1]},
          {:certfile, String.to_charlist(opts[:certfile])},
          {:keyfile, String.to_charlist(opts[:keyfile])},
          {:cacertfile, String.to_charlist(opts[:cacertfile])},
@@ -43,6 +44,12 @@ defmodule Actuator.Wire.TLS do
       {:error, :mtls_config_incomplete}
     end
   end
+
+  defp regular_file?(path) when is_binary(path) and path != "" do
+    match?({:ok, %File.Stat{type: :regular}}, File.lstat(path))
+  end
+
+  defp regular_file?(_), do: false
 
   @impl true
   def init(opts) do

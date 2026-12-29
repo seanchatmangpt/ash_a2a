@@ -58,17 +58,19 @@ defmodule AshA2A.Authority.Broker.IssuedBinding do
   """
   @spec check(t(), Authority.t(), DateTime.t() | nil) ::
           :ok | {:error, :token_binding_mismatch | :authority_mismatch}
-  def check(record, %Authority{} = presented, current_expires_at) do
+  def check(%{} = record, %Authority{} = presented, current_expires_at) do
     cond do
-      record.subject != Identity.external(presented.subject) or
-          record.capability_id != presented.capability_id ->
+      not matching_non_empty_binding?(record, presented) ->
         {:error, :token_binding_mismatch}
 
-      not same_instant?(record.issued_at, presented.issued_at) ->
+      not same_instant?(Map.get(record, :issued_at), presented.issued_at) ->
         {:error, :authority_mismatch}
 
-      not (same_instant?(record.expires_at, presented.expires_at) or
-               same_instant?(current_expires_at, presented.expires_at)) ->
+      not Map.has_key?(record, :expires_at) ->
+        {:error, :authority_mismatch}
+
+      not (same_expires_at?(Map.get(record, :expires_at), presented.expires_at) or
+               same_expires_at?(current_expires_at, presented.expires_at)) ->
         {:error, :authority_mismatch}
 
       true ->
@@ -76,7 +78,32 @@ defmodule AshA2A.Authority.Broker.IssuedBinding do
     end
   end
 
-  defp same_instant?(nil, nil), do: true
+  defp matching_non_empty_binding?(record, presented) do
+    record_subject = Map.get(record, :subject)
+    record_capability = Map.get(record, :capability_id)
+    presented_subject = external_subject(presented.subject)
+    presented_capability = presented.capability_id
+
+    non_empty_binary?(record_subject) and
+      non_empty_binary?(presented_subject) and
+      record_subject == presented_subject and
+      non_empty_binary?(record_capability) and
+      non_empty_binary?(presented_capability) and
+      record_capability == presented_capability
+  end
+
+  defp external_subject(%Identity{value: value} = subject)
+       when is_binary(value) and value != "" do
+    Identity.external(subject)
+  end
+
+  defp external_subject(_), do: nil
+
+  defp non_empty_binary?(value), do: is_binary(value) and value != ""
+
   defp same_instant?(%DateTime{} = a, %DateTime{} = b), do: DateTime.compare(a, b) == :eq
   defp same_instant?(_a, _b), do: false
+
+  defp same_expires_at?(nil, nil), do: true
+  defp same_expires_at?(a, b), do: same_instant?(a, b)
 end

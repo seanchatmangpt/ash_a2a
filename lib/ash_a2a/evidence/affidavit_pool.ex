@@ -32,9 +32,12 @@ defmodule AshA2A.Evidence.AffidavitPool do
   the supervisor: `AshAffidavit.Host` defers the load, answers every request
   with a typed `{:error, %AshAffidavit.Refusal{}}` (`:wasm_not_vendored`,
   `:wasm_unreadable`, `:wasm_invalid`), stays supervised, and retries the
-  load in the background. Through this pool's facade the typed refusal
-  surfaces with the caller-visible shape `AshA2A.Evidence.Affidavit` already
-  returns: `{:error, {:refused_affidavit, refusal}}` (load refusals
+  load in the background. `call/3` passes the raw `%AshAffidavit.Refusal{}`
+  through verbatim (`{:refused | :trap | :unsupported, %AshAffidavit.Refusal{}}`),
+  whereas the facade (`assemble_receipt/2`, `verify_receipt/2`,
+  `conform_trace/3`) mirrors `AshA2A.Evidence.Affidavit` by returning the
+  redacted `%{code: ..., class: ...}` map inside
+  `{:error, {:refused_affidavit, %{code: ..., class: ...}}}` (load refusals
   (`:wasm_not_vendored`, `:wasm_unreadable`, `:wasm_invalid`) are class
   `:blocked_resource`, i.e. the `:refused` outcome). When the pool itself is
   not started, `call/3` and the facade return the typed
@@ -74,6 +77,14 @@ defmodule AshA2A.Evidence.AffidavitPool do
   @doc false
   @impl Supervisor
   def init(opts) do
+    expected = AshAffidavit.WasmConfig.expected_sha256(opts)
+
+    if :unpinned in Keyword.get_values(opts, :expected_sha256) or not is_binary(expected) or
+         byte_size(expected) != 64 do
+      raise ArgumentError,
+            "AffidavitPool refuses unpinned or invalid :expected_sha256 (#{inspect(expected)}); engine digest pinning is required"
+    end
+
     {name, opts} = Keyword.pop(opts, :name, __MODULE__)
     registry = registry(name)
     host_opts = opts |> Keyword.drop([:size]) |> Keyword.put(:registry, registry)
@@ -197,44 +208,58 @@ defmodule AshA2A.Evidence.AffidavitPool do
   @spec assemble_receipt(name(), [map()]) :: {:ok, map()} | {:error, term()}
   @spec assemble_receipt([map()]) :: {:ok, map()} | {:error, term()}
   def assemble_receipt(events) when is_list(events), do: assemble_receipt(__MODULE__, events)
+  def assemble_receipt(_events), do: {:error, :invalid_input}
 
-  def assemble_receipt(name, events) when is_list(events) do
-    case call(name, %{"op" => "assemble", "events" => events}) do
-      {:ok, res} -> {:ok, res}
-      {:refused, ref} -> {:error, {:refused_affidavit, ref}}
-      {:trap, trap} -> {:error, {:affidavit_trap, trap}}
-      {:unsupported, unsup} -> {:error, {:unsupported_affidavit, unsup}}
-      {:error, _} = unavailable -> unavailable
-    end
+  def assemble_receipt(name, events) when is_atom(name) and is_list(events) do
+    call(name, %{"op" => "assemble", "events" => events})
+    |> map_outcome(&{:ok, &1})
   end
+
+  def assemble_receipt(_name, _events), do: {:error, :invalid_input}
 
   @doc "Verifies an assembled affidavit receipt, via the pool."
   @spec verify_receipt(name(), map() | binary()) :: {:ok, boolean()} | {:error, term()}
   @spec verify_receipt(map() | binary()) :: {:ok, boolean()} | {:error, term()}
-  def verify_receipt(receipt), do: verify_receipt(__MODULE__, receipt)
-
-  def verify_receipt(name, receipt) do
-    case call(name, %{"op" => "verify", "receipt" => receipt}) do
-      {:ok, %{"accepted" => accepted}} -> {:ok, accepted}
-      {:refused, ref} -> {:error, {:refused_affidavit, ref}}
-      {:trap, trap} -> {:error, {:affidavit_trap, trap}}
-      {:unsupported, unsup} -> {:error, {:unsupported_affidavit, unsup}}
-      {:error, _} = unavailable -> unavailable
+  def verify_receipt(receipt) do
+    if AshA2A.Evidence.Affidavit.available?() do
+      verify_receipt(__MODULE__, receipt)
+    else
+      {:error, :ash_affidavit_unavailable}
     end
   end
+
+  def verify_receipt(name, receipt) when is_atom(name) do
+    call(name, %{"op" => "verify", "receipt" => receipt})
+    |> map_outcome(fn
+      %{"accepted" => accepted} when is_boolean(accepted) -> {:ok, accepted}
+      _other -> {:error, :malformed_affidavit_response}
+    end)
+  end
+
+  def verify_receipt(_name, _receipt), do: {:error, :invalid_input}
 
   @doc "Verifies process model conformance over an event trace, via the pool."
   @spec conform_trace(name(), [map()], map()) :: {:ok, map()} | {:error, term()}
   @spec conform_trace([map()], map()) :: {:ok, map()} | {:error, term()}
   def conform_trace(model, trace), do: conform_trace(__MODULE__, model, trace)
 
-  def conform_trace(name, model, trace) when is_list(model) and is_map(trace) do
-    case call(name, %{"op" => "conform", "model" => model, "trace" => trace}) do
-      {:ok, res} -> {:ok, res}
-      {:refused, ref} -> {:error, {:refused_affidavit, ref}}
-      {:trap, trap} -> {:error, {:affidavit_trap, trap}}
-      {:unsupported, unsup} -> {:error, {:unsupported_affidavit, unsup}}
-      {:error, _} = unavailable -> unavailable
-    end
+  def conform_trace(name, model, trace)
+      when is_atom(name) and is_list(model) and is_map(trace) do
+    call(name, %{"op" => "conform", "model" => model, "trace" => trace})
+    |> map_outcome(&{:ok, &1})
   end
+
+  def conform_trace(_name, _model, _trace), do: {:error, :invalid_input}
+
+  defp map_outcome({:ok, res}, on_ok), do: on_ok.(res)
+  defp map_outcome({:refused, ref}, _on_ok), do: {:error, {:refused_affidavit, redact_refusal(ref)}}
+  defp map_outcome({:trap, trap}, _on_ok), do: {:error, {:affidavit_trap, redact_refusal(trap)}}
+
+  defp map_outcome({:unsupported, unsup}, _on_ok),
+    do: {:error, {:unsupported_affidavit, redact_refusal(unsup)}}
+
+  defp map_outcome({:error, _} = unavailable, _on_ok), do: unavailable
+
+  defp redact_refusal(%{code: code, class: class}), do: %{code: code, class: class}
+  defp redact_refusal(_other), do: %{code: :unknown, class: :unknown}
 end

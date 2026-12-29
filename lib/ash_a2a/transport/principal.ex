@@ -24,7 +24,7 @@ defmodule AshA2A.Transport.Principal do
   joined with `"|"`. The default (no config) is the first present of
   `:sub`, `:id` (atom or string key), scoped by `:iss` when present (the
   same subject from two issuers is two principals). An identity map carrying none of the
-  claims is keyed by a SHA-256 digest of its canonical term encoding -- still
+  claims is keyed by a SHA-512 digest of its canonical term encoding -- still
   deterministic and non-leaking, but not refresh-stable, so ownership fails
   closed on refresh for such identities rather than open.
   """
@@ -183,7 +183,7 @@ defmodule AshA2A.Transport.Principal do
   def key(nil), do: :anonymous
   def key({key, _tenant}) when is_binary(key) or key == :anonymous, do: key
   # A bare binary identity is typically the raw bearer credential: never embed
-  # it, key by a SHA-256 prefix instead.
+  # it, key by a SHA-512 prefix instead.
   def key(identity) when is_binary(identity) do
     "id:" <> hmac_hex("bearer", identity, 16)
   end
@@ -217,12 +217,12 @@ defmodule AshA2A.Transport.Principal do
     inspect({kind, scheme, iss})
   end
 
-  # Keyed HMAC-SHA256, domain-separated by `domain`. Same secret precedence as
+  # Keyed HMAC-SHA512, domain-separated by `domain`. Same secret precedence as
   # the API-key identity path in `AshA2A.Protocol.Plug.SecurityValidators`
   # (`:api_key_identity_secret`, then `:standing_ledger_key`, then per-VM
   # random); that accessor is private, so the precedence is mirrored here.
   defp hmac_hex(domain, data, len) do
-    :crypto.mac(:hmac, :sha256, identity_secret(), [domain, 0, data])
+    :crypto.mac(:hmac, :sha512, identity_secret(), [domain, 0, data])
     |> Base.encode16(case: :lower)
     |> binary_part(0, len)
   end
@@ -235,7 +235,7 @@ defmodule AshA2A.Transport.Principal do
       _ ->
         case Application.get_env(:ash_a2a, :standing_ledger_key) do
           ledger when is_binary(ledger) and byte_size(ledger) >= 16 ->
-            :crypto.mac(:hmac, :sha256, ledger, "ash_a2a/principal_identity/v1")
+            :crypto.mac(:hmac, :sha512, ledger, "ash_a2a/principal_identity/v1")
 
           _ ->
             vm_random_secret()

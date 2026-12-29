@@ -453,15 +453,19 @@ defmodule AshA2A.Semantic.FalsifierSuite do
     result = do_admit(graph)
 
     # RFC-SA2A-002 §12 attempt evidence, emitted where the decision is made.
+    {outcome, code, tripped} =
+      case result do
+        :ok ->
+          {:admitted, nil, ""}
+
+        {:error, %{code: code, detail: %{falsifiers: ids}}} ->
+          {:refused, code, Enum.map_join(ids, ",", &Atom.to_string/1)}
+      end
+
     :telemetry.execute([:ash_a2a, :semantic, :falsifier_suite, :admit], %{}, %{
-      outcome: if(result == :ok, do: :admitted, else: :refused),
-      code: with({:error, %{code: code}} <- result, do: code, else: (_ -> nil)),
-      tripped:
-        with(
-          {:error, %{detail: %{falsifiers: ids}}} <- result,
-          do: Enum.map_join(ids, ",", &Atom.to_string/1),
-          else: (_ -> "")
-        ),
+      outcome: outcome,
+      code: code,
+      tripped: tripped,
       falsifier_count: length(@ids)
     })
 
@@ -956,13 +960,21 @@ defmodule AshA2A.Semantic.FalsifierSuite do
       end
 
     # RFC-SA2A-002 §12 attempt evidence, emitted where the decision is made.
+    {outcome, code, target_kind} =
+      case result do
+        :ok ->
+          {:admitted, nil, nil}
+
+        {:error, %{code: code, detail: %{target_kind: kind}}} ->
+          {:refused, code, kind}
+      end
+
     :telemetry.execute([:ash_a2a, :semantic, :sparql_update, :decision], %{}, %{
-      outcome: if(result == :ok, do: :admitted, else: :refused),
+      outcome: outcome,
       mutating: form != nil,
       form: form,
-      code: with({:error, %{code: code}} <- result, do: code, else: (_ -> nil)),
-      target_kind:
-        with({:error, %{detail: %{target_kind: kind}}} <- result, do: kind, else: (_ -> nil))
+      code: code,
+      target_kind: target_kind
     })
 
     result

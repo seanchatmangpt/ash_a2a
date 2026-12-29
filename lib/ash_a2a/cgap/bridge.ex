@@ -23,6 +23,10 @@ defmodule AshA2A.Cgap.Bridge do
   @pccf_off_epoch_digest 24
   @pccf_off_epoch_gamma 56
   @pccf_off_bulletproof 64
+  @pccf_v2_len 768
+  @pccf_v2_body_len 704
+  @pccf_v2_digest_len 64
+  @err_pccf_v2_conservation_mismatch 0xE607
 
   @doc """
   Returns the path to the vendored `pccf_verifier_wasm.wasm` binary inside
@@ -266,6 +270,8 @@ defmodule AshA2A.Cgap.Bridge do
   # 1. pccf-verifier-wasm (736B envelope)
   # ---------------------------------------------------------------------------
 
+  @pccf_magic "PCCF0001"
+
   @doc """
   Verifies a 736-byte PCCf hot-path envelope and returns its parsed `PccfView` map.
 
@@ -273,31 +279,68 @@ defmodule AshA2A.Cgap.Bridge do
   - `0..8`: `marking_le` (u64 little-endian)
   - `8..24`: `aid_slot` (16 bytes)
   - `24..56`: `epoch_anchor_digest` (32 bytes)
-  - `56..64`: `epoch_gamma` (8 bytes)
+  - `56..64`: `epoch_gamma` (8 bytes, must equal `"PCCF0001"`)
   - `64..736`: `bulletproof` (672 bytes)
 
-  Any length other than 736 fails closed with `PCCF-R01`.
+  Any length other than 736 fails closed with `PCCF-R01`, and any `epoch_gamma`
+  other than `"PCCF0001"` fails closed with `:pccf_bad_magic`.
   """
+  @deprecated "Retired 736-byte PCCf v1 envelope; use verify_pccf_v2_envelope/1 (768-byte SHA-512)"
   @spec verify_pccf_envelope(binary()) ::
-          {:ok, map()} | {:error, {:pccf_r01_bad_length, non_neg_integer(), String.t()}}
+          {:ok, map()}
+          | {:error,
+             {:pccf_r01_bad_length, non_neg_integer(), String.t()}
+             | {:pccf_bad_magic, binary(), String.t()}}
   def verify_pccf_envelope(bytes) when is_binary(bytes) do
     case bytes do
       <<marking_le::little-unsigned-integer-size(64), aid_slot::binary-size(16),
-        epoch_anchor_digest::binary-size(32), epoch_gamma::binary-size(8),
+        epoch_anchor_digest::binary-size(32), @pccf_magic::binary,
         bulletproof::binary-size(672)>> ->
         {:ok,
          %{
            marking_le: marking_le,
            aid_slot: aid_slot,
            epoch_anchor_digest: epoch_anchor_digest,
-           epoch_gamma: epoch_gamma,
+           epoch_gamma: @pccf_magic,
            bulletproof: bulletproof
          }}
+
+      <<_marking_le::little-unsigned-integer-size(64), _aid_slot::binary-size(16),
+        _epoch_anchor_digest::binary-size(32), epoch_gamma::binary-size(8),
+        _bulletproof::binary-size(672)>> ->
+        {:error, {:pccf_bad_magic, epoch_gamma, "PCCF bad magic want=#{@pccf_magic}"}}
 
       _ ->
         got = byte_size(bytes)
         {:error, {:pccf_r01_bad_length, got, "PCCF-R01 BadLength got=#{got} want=#{@pccf_len}"}}
     end
+  end
+
+  @doc """
+  Verifies a 768-byte PCCf v2 envelope (`704 B body + 64 B SHA-512 tail`) using
+  pure-OTP `:crypto.hash(:sha512, body)` and constant-time `:crypto.hash_equals/2`.
+
+  Refuses any non-768-byte input with
+  `{:error, {:refusal, 0xE607, :pccf_v2_length_mismatch}}` and any digest
+  mismatch with `{:error, {:refusal, 0xE607, :pccf_v2_digest_mismatch}}`.
+  """
+  @spec verify_pccf_v2_envelope(binary()) ::
+          {:ok, %{body: binary(), digest: binary(), byte_length: 768}}
+          | {:error, {:refusal, 0xE607, :pccf_v2_length_mismatch | :pccf_v2_digest_mismatch}}
+  def verify_pccf_v2_envelope(
+        <<body::binary-size(@pccf_v2_body_len), digest::binary-size(@pccf_v2_digest_len)>>
+      ) do
+    expected = :crypto.hash(:sha512, body)
+
+    if :crypto.hash_equals(expected, digest) do
+      {:ok, %{body: body, digest: digest, byte_length: @pccf_v2_len}}
+    else
+      {:error, {:refusal, @err_pccf_v2_conservation_mismatch, :pccf_v2_digest_mismatch}}
+    end
+  end
+
+  def verify_pccf_v2_envelope(_bytes) do
+    {:error, {:refusal, @err_pccf_v2_conservation_mismatch, :pccf_v2_length_mismatch}}
   end
 
   @doc """
@@ -475,21 +518,26 @@ defmodule AshA2A.Cgap.Bridge do
           utc: utc
         } = header
       ) do
+    alloc_sig = Map.get(header, :alloc_signature)
+
     cond do
       build_profile != "release" ->
         {:error, {:disqualified_profile, build_profile}}
 
-      not (is_binary(plane) and plane != "") ->
+      not valid_header_field?(plane) ->
         {:error, :invalid_plane}
 
       not valid_git_sha?(git_sha) ->
         {:error, :git_identity_missing}
 
-      not (is_binary(target_binary) and target_binary != "") ->
+      not valid_header_field?(target_binary) ->
         {:error, :invalid_target_binary}
 
       not (is_integer(cores) and cores >= 1) ->
         {:error, :cores_unavailable}
+
+      not (is_nil(alloc_sig) or valid_header_field?(alloc_sig)) ->
+        {:error, :invalid_alloc_signature}
 
       not (valid_load_axis?(l1) and valid_load_axis?(l5) and valid_load_axis?(l15)) ->
         {:error, :invalid_load_avg}
@@ -507,11 +555,7 @@ defmodule AshA2A.Cgap.Bridge do
         ]
 
         alloc_lines =
-          case Map.get(header, :alloc_signature) do
-            nil -> []
-            sig when is_binary(sig) and sig != "" -> ["alloc-signature: #{sig}"]
-            _ -> []
-          end
+          if is_nil(alloc_sig), do: [], else: ["alloc-signature: #{alloc_sig}"]
 
         tail_lines = [
           "load-avg: #{l1} #{l5} #{l15}",
@@ -633,7 +677,8 @@ defmodule AshA2A.Cgap.Bridge do
   """
   @spec decode_wire_frame(binary()) ::
           {:ok, %{frame_ordinal: non_neg_integer(), crc32: non_neg_integer(), payload: binary()}}
-          | {:error, :bad_magic | :truncated_frame | :payload_too_large | :crc_mismatch}
+          | {:error,
+             :bad_magic | :truncated_frame | :trailing_bytes | :payload_too_large | :crc_mismatch}
   def decode_wire_frame(
         <<@wire_magic::binary, crc::big-unsigned-integer-size(32),
           len::big-unsigned-integer-size(32), frame_ordinal::big-unsigned-integer-size(32),
@@ -646,8 +691,11 @@ defmodule AshA2A.Cgap.Bridge do
       byte_size(rest) < len ->
         {:error, :truncated_frame}
 
+      byte_size(rest) > len ->
+        {:error, :trailing_bytes}
+
       true ->
-        <<payload::binary-size(^len), _::binary>> = rest
+        <<payload::binary-size(^len)>> = rest
 
         if :erlang.crc32(payload) == crc do
           {:ok, %{frame_ordinal: frame_ordinal, crc32: crc, payload: payload}}
@@ -697,8 +745,17 @@ defmodule AshA2A.Cgap.Bridge do
              {:ok, _rendered} <- render_receipt_header(header) do
           {:ok, header}
         else
-          {:error, reason} -> {:error, reason}
-          _ -> {:error, :malformed_receipt_header}
+          {:error, reason} ->
+            {:error, reason}
+
+          :error ->
+            {:error, :malformed_receipt_header}
+
+          {cores, remainder} when is_integer(cores) and is_binary(remainder) ->
+            {:error, :malformed_receipt_header}
+
+          load_parts when is_list(load_parts) ->
+            {:error, :malformed_receipt_header}
         end
 
       _ ->
@@ -707,6 +764,12 @@ defmodule AshA2A.Cgap.Bridge do
   end
 
   defp parse_receipt_lines(_), do: {:error, :malformed_receipt_header}
+
+  defp valid_header_field?(val) when is_binary(val) and val != "" do
+    not String.contains?(val, ["\r", "\n", <<0>>])
+  end
+
+  defp valid_header_field?(_), do: false
 
   defp valid_git_sha?(sha) when is_binary(sha) and byte_size(sha) == 40 do
     Regex.match?(~r/\A[0-9a-fA-F]{40}\z/, sha)

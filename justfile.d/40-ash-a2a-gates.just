@@ -28,9 +28,9 @@ gate-courts FILE='':
     if [ -n "{{FILE}}" ]; then {{A2A_HERMETIC}} mix test "{{FILE}}"; else {{A2A_HERMETIC}} mix test test/courts/03_langsec_wire_quarantine_court_test.exs test/courts/06_task_store_statemachine_court_test.exs test/courts/07_lease_handover_reactor_court_test.exs test/courts/11_chaos_let_it_crash_court_test.exs test/courts/13_semantic_court_test.exs test/courts/15_consequence_kernel_court_test.exs; fi
 
 # v26.12.15 fleet wave (hand-run): test-file ratchet — the sealed baseline
-# pins exactly 20 *_test.exs files under test/.
+# pins 24 *_test.exs files under test/ (matching test_policy.toml).
 ratchet:
-    test "$(find test -name '*_test.exs' | wc -l | tr -d ' ')" -eq 20
+    test "$(find test -name '*_test.exs' | wc -l | tr -d ' ')" -eq 24
 
 # v26.12.15 fleet wave (hand-run): restore mix.lock after sealed-baseline
 # runs that touched the lock.

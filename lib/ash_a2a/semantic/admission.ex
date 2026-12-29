@@ -169,12 +169,16 @@ defmodule AshA2A.Semantic.Admission do
   defp invented_namespace_term(field, item) when field in [:entities, :relations] do
     term = Map.get(item, if(field == :entities, do: "type", else: "predicate"))
 
-    with term when is_binary(term) <- term,
-         [prefix, _local] <- String.split(term, ":", parts: 2),
-         false <- Map.has_key?(Vocabulary.prefixes(), prefix) do
-      term
+    if is_binary(term) do
+      case String.split(term, ":", parts: 2) do
+        [prefix, _local] ->
+          if Map.has_key?(Vocabulary.prefixes(), prefix), do: nil, else: term
+
+        [_unprefixed] ->
+          nil
+      end
     else
-      _ -> nil
+      nil
     end
   end
 

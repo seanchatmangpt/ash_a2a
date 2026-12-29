@@ -23,7 +23,8 @@ defmodule AshA2A.Email.Sender.SMTP do
         ])
 
       smtp_opts =
-        Keyword.take(opts, [:relay, :port, :username, :password]) ++ [auth: :if_available]
+        Keyword.take(opts, [:relay, :port, :username, :password]) ++
+          [auth: :if_available, tls: Keyword.get(opts, :tls, :always)]
 
       # credo:disable-for-next-line
       case apply(:gen_smtp_client, :send_blocking, [{msg.from, [msg.to], raw}, smtp_opts]) do

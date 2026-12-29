@@ -8,5 +8,11 @@ defmodule AshA2A.C2.ResourceEnvelope do
 
   def bound?(r, e, c),
     do:
-      r.principal == e.principal and r.effect_digest == e.digest and r.generation == c.generation
+      is_binary(c.principal) and byte_size(c.principal) > 0 and c.principal === r.principal and
+        is_binary(c.effect_digest) and byte_size(c.effect_digest) > 0 and
+        c.effect_digest === r.effect_digest and
+        is_integer(r.generation) and r.generation >= 0 and
+        is_integer(r.budget) and r.budget > 0 and
+        r.principal === e.principal and r.effect_digest === e.digest and
+        r.generation === c.generation
 end

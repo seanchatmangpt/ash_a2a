@@ -178,7 +178,9 @@ defmodule AshA2A.Domain.Router do
   end
 
   defp mounted_base_url(nil, _path), do: nil
-  defp mounted_base_url(base_url, path), do: Path.join(base_url, path)
+
+  defp mounted_base_url(base, path),
+    do: String.trim_trailing(base, "/") <> "/" <> String.trim_leading(path, "/")
 
   defp prefix_segments(path) do
     path

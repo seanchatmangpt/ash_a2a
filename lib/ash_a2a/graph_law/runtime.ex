@@ -52,8 +52,8 @@ defmodule AshA2A.GraphLaw.Runtime do
   @typedoc "An opaque, implementation-owned handle to one live WASM session."
   @type session :: term()
 
-  @typedoc "The five GraphLaw entry points exported by the WASM module."
-  @type fun_name :: :graphlaw_version | :validate_all | :graph_hash | :run_hooks | :blake3_hex
+  @typedoc "The four GraphLaw entry points exposed by every runtime host."
+  @type fun_name :: :graphlaw_version | :validate_all | :graph_hash | :run_hooks
 
   @doc "Stable host identity, e.g. `\"BEAM/Wasmex\"`. Appears in the receipt."
   @callback host_id() :: String.t()
@@ -120,13 +120,11 @@ defmodule AshA2A.GraphLaw.Runtime do
 
   Resolution order: `opts[:wasm_path]`, then
   `Application.get_env(:ash_a2a, :graphlaw_wasm_path)`, then the
-  `PRAXIS_GRAPHLAW_WASM` environment variable, then the vendored,
+  `GRAPHLAW_WASM` environment variable, then the vendored,
   git-tracked artifact `AshA2A.GraphLaw.wasm_path/0`
-  (`priv/graphlaw/praxis_graphlaw.wasm`). That copy is byte-identical to the
-  module `praxis` builds -- `priv/graphlaw/MANIFEST.json` pins its sha256 and
-  `mix ash_a2a.verify_graphlaw` checks it -- so the default is the module the
-  court is a statement about, present in every checkout, not a stale copy.
-  Point `PRAXIS_GRAPHLAW_WASM` at a fresh `praxis` build to test that instead.
+  (`priv/graphlaw/graphlaw.wasm`). `priv/graphlaw/MANIFEST.json` pins its
+  sha256/sha512 and `mix ash_a2a.verify_graphlaw` checks it.
+  Point `GRAPHLAW_WASM` at a fresh build to test that instead.
   """
   @spec wasm_path(keyword()) :: String.t()
   def wasm_path(opts \\ []) do

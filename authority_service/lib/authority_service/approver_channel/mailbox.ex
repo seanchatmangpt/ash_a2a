@@ -42,7 +42,10 @@ defmodule AuthorityService.ApproverChannel.Mailbox do
   `(effect_digest, generation)`.
   """
   @spec submit(GenServer.server(), String.t(), String.t(), non_neg_integer(), map()) ::
-          :ok | {:error, atom()}
+          :ok
+          | {:error,
+             atom()
+             | {:approval_verify_exception | :malformed_approval_exception, module(), String.t()}}
   def submit(server, approver_id, effect_digest, generation, approval)
       when is_binary(approver_id) and is_binary(effect_digest) and is_integer(generation) and
              generation >= 0 do
@@ -104,10 +107,13 @@ defmodule AuthorityService.ApproverChannel.Mailbox do
          true <- msg["effect_digest"] == digest and msg["generation"] == generation do
       :ok
     else
-      _ -> {:error, :approval_invalid}
+      {:valid, _} -> {:error, :approval_invalid}
+      {:invalid, _} -> {:error, :approval_invalid}
+      {:error, _} -> {:error, :approval_invalid}
+      false -> {:error, :approval_invalid}
     end
   rescue
-    _ -> {:error, :approval_invalid}
+    e -> {:error, {:approval_verify_exception, e.__struct__, Exception.message(e)}}
   end
 
   @impl true
@@ -125,10 +131,16 @@ defmodule AuthorityService.ApproverChannel.Mailbox do
          true <- is_binary(e.kid) and is_binary(e.nonce) do
       {:ok, %{envelope: e, message: bytes}}
     else
-      _ -> {:error, :malformed_approval}
+      :error -> {:error, :malformed_approval}
+      false -> {:error, :malformed_approval}
+      {:error, :malformed_envelope} -> {:error, :malformed_approval}
     end
   rescue
-    _ -> {:error, :malformed_approval}
+    e in [ArgumentError, UnicodeConversionError] ->
+      {:error, :malformed_approval}
+
+    e ->
+      {:error, {:malformed_approval_exception, e.__struct__, Exception.message(e)}}
   end
 
   defp parse(_), do: {:error, :malformed_approval}

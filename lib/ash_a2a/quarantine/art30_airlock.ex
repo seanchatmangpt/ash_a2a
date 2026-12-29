@@ -280,18 +280,20 @@ defmodule AshA2A.Quarantine.Art30Airlock do
   # --- seal (0xE503) ---------------------------------------------------------
 
   defp check_seal(%{payload: payload, seal: seal}) do
-    cond do
-      not valid_seal_format?(seal) ->
-        refuse(:refused_witness_invalid, "unsealed: seal must be 64 lowercase hex characters")
+    if not valid_seal_format?(seal) do
+      refuse(:refused_witness_invalid, "unsealed: seal must be 64 lowercase hex characters")
+    else
+      expected = digest(payload)
 
-      digest(payload) == seal ->
+      if is_binary(expected) and is_binary(seal) and byte_size(expected) == byte_size(seal) and
+           :crypto.hash_equals(expected, seal) do
         {:ok, seal}
-
-      true ->
+      else
         refuse(
           :refused_witness_invalid,
           "seal does not reproduce over the presented payload (tampered)"
         )
+      end
     end
   end
 

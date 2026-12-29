@@ -275,12 +275,16 @@ defmodule AshA2A.Transport.GRPC.Server do
     end
   end
 
+  @default_stream_max_idle_ms 300_000
+
   # `ctx[:stream_max_idle_ms]` bounds the silence on the downlink (same knob
-  # as `follow/6`); absent, the stream waits for the session as before.
+  # as `follow/6`); absent, defaults to 300_000 ms so silent streams cannot
+  # hang indefinitely.
   defp idle_timeout(ctx) do
     case Map.get(ctx, :stream_max_idle_ms) do
       ms when is_integer(ms) and ms > 0 -> ms
-      _ -> :infinity
+      :infinity -> :infinity
+      _ -> @default_stream_max_idle_ms
     end
   end
 
@@ -513,7 +517,7 @@ defmodule AshA2A.Transport.GRPC.Server do
 
   defp dispatch_unary(method, req, resp_mod, call_ctx, trace, wire) do
     with {:ok, params} <- to_params(req),
-         {params, call_ctx} = bind_request(params, call_ctx, trace),
+         {:ok, params, call_ctx} <- bind_request(params, call_ctx, trace),
          {:ok, result} <- dispatch_call(method, params, call_ctx) do
       Downgrade.strip(to_pb!(resp_mod, result), wire)
     else
@@ -544,22 +548,29 @@ defmodule AshA2A.Transport.GRPC.Server do
   # -- request binding: tenant, trace ---------------------------------------
 
   @tenant_keys ["ash_a2a.tenant", "a2a.tenant"]
+  @reserved_metadata_keys ["a2a.auth", "ash_a2a.owner" | @tenant_keys]
 
-  # Binds the proto request `tenant` field (the only lawful tenant source)
-  # into call metadata under "ash_a2a.tenant" and scopes the principal;
-  # client-supplied tenant metadata is dropped. A valid traceparent (gRPC
-  # metadata wins over the message's own) rides in the message metadata the
-  # dispatcher's correlation reads.
+  # Binds the proto request `tenant` field (or a host-pinned tenant from
+  # `ctx.opts.metadata` / `ctx.principal`) into call metadata under
+  # "ash_a2a.tenant" and scopes the principal; client-supplied reserved
+  # metadata keys ("a2a.auth", "ash_a2a.owner", tenant keys) are dropped. Fails
+  # closed if a host-pinned tenant conflicts with client `params["tenant"]` or
+  # if metadata and principal disagree. A valid traceparent (gRPC metadata wins
+  # over the message's own) rides in the message metadata the dispatcher's
+  # correlation reads.
   defp bind_request(params, ctx, trace) do
-    tenant =
+    client_tenant =
       case Map.get(params, "tenant") do
         t when is_binary(t) and t != "" -> t
         _ -> nil
       end
 
-    params = params |> scrub_tenant() |> inject_trace(trace)
-    ctx = ctx |> bind_tenant_metadata(tenant) |> scope_principal(tenant)
-    {params, ctx}
+    with {:ok, tenant} <- resolve_tenant(ctx, client_tenant),
+         {:ok, ctx} <- bind_tenant_metadata(ctx, tenant),
+         {:ok, ctx} <- scope_principal(ctx, tenant) do
+      params = params |> scrub_tenant() |> inject_trace(trace)
+      {:ok, params, ctx}
+    end
   end
 
   defp scrub_tenant(params) do
@@ -576,7 +587,7 @@ defmodule AshA2A.Transport.GRPC.Server do
 
   defp scrub_metadata_at(map, key) do
     case Map.get(map, key) do
-      %{} = md -> Map.put(map, key, Map.drop(md, @tenant_keys))
+      %{} = md -> Map.put(map, key, Map.drop(md, @reserved_metadata_keys))
       _ -> map
     end
   end
@@ -604,40 +615,122 @@ defmodule AshA2A.Transport.GRPC.Server do
 
   defp inject_trace(params, _trace), do: params
 
-  defp bind_tenant_metadata(ctx, nil), do: ctx
+  defp resolve_tenant(ctx, client_tenant) do
+    with {:ok, meta_tenant} <- metadata_tenant(ctx),
+         {:ok, principal_tenant} <- principal_tenant(ctx) do
+      cond do
+        not is_nil(meta_tenant) and not is_nil(principal_tenant) and
+            meta_tenant != principal_tenant ->
+          {:error, tenant_mismatch_error()}
 
-  defp bind_tenant_metadata(ctx, tenant) do
-    opts =
-      case Map.get(ctx, :opts) do
-        %{} = opts -> opts
-        opts when is_list(opts) -> if Keyword.keyword?(opts), do: Map.new(opts), else: %{}
-        _ -> %{}
+        pinned = meta_tenant || principal_tenant ->
+          if not is_nil(client_tenant) and client_tenant != pinned do
+            {:error, tenant_mismatch_error()}
+          else
+            {:ok, pinned}
+          end
+
+        true ->
+          {:ok, client_tenant}
       end
-
-    md =
-      case Map.get(opts, :metadata) do
-        %{} = md -> Map.drop(md, @tenant_keys)
-        _ -> %{}
-      end
-
-    Map.put(ctx, :opts, Map.put(opts, :metadata, Map.put(md, "ash_a2a.tenant", tenant)))
+    end
   end
 
-  defp scope_principal(ctx, nil), do: ctx
+  defp metadata_tenant(ctx) do
+    ctx
+    |> Map.get(:opts)
+    |> normalize_opts()
+    |> Map.get(:metadata)
+    |> normalize_metadata_map()
+    |> extract_map_tenant()
+  end
+
+  defp principal_tenant(ctx) do
+    case Map.get(ctx, :principal) do
+      {_key, tenant} when is_binary(tenant) and tenant != "" -> {:ok, tenant}
+      {_key, bad} when not is_nil(bad) and bad != "" -> {:error, tenant_mismatch_error()}
+      _ -> {:ok, nil}
+    end
+  end
+
+  defp extract_map_tenant(md) do
+    values =
+      @tenant_keys
+      |> Enum.flat_map(fn key ->
+        case Map.get(md, key) do
+          t when is_binary(t) and t != "" -> [t]
+          _ -> []
+        end
+      end)
+      |> Enum.uniq()
+
+    case values do
+      [] -> {:ok, nil}
+      [tenant] -> {:ok, tenant}
+      [_ | _] -> {:error, tenant_mismatch_error()}
+    end
+  end
+
+  defp normalize_opts(%{} = opts), do: opts
+
+  defp normalize_opts(opts) when is_list(opts),
+    do: if(Keyword.keyword?(opts), do: Map.new(opts), else: %{})
+
+  defp normalize_opts(_), do: %{}
+
+  defp normalize_metadata_map(%{} = md), do: md
+
+  defp normalize_metadata_map(md) when is_list(md) do
+    if Keyword.keyword?(md),
+      do: Map.new(md, fn {k, v} -> {to_string(k), v} end),
+      else: %{}
+  end
+
+  defp normalize_metadata_map(_), do: %{}
+
+  defp bind_tenant_metadata(ctx, nil), do: {:ok, ctx}
+
+  defp bind_tenant_metadata(ctx, tenant) do
+    opts = normalize_opts(Map.get(ctx, :opts))
+    raw_md = normalize_metadata_map(Map.get(opts, :metadata))
+
+    with {:ok, existing} <- extract_map_tenant(raw_md) do
+      if not is_nil(existing) and existing != tenant do
+        {:error, tenant_mismatch_error()}
+      else
+        md = raw_md |> Map.drop(@tenant_keys) |> Map.put("ash_a2a.tenant", tenant)
+        {:ok, Map.put(ctx, :opts, Map.put(opts, :metadata, md))}
+      end
+    end
+  end
+
+  defp scope_principal(ctx, nil), do: {:ok, ctx}
 
   defp scope_principal(ctx, tenant) do
-    key =
-      case Map.get(ctx, :principal, :anonymous) do
-        {key, _old_tenant} -> key
-        key -> key
-      end
+    case Map.get(ctx, :principal, :anonymous) do
+      {_key, old_tenant}
+      when not is_nil(old_tenant) and old_tenant != "" and old_tenant != tenant ->
+        {:error, tenant_mismatch_error()}
 
-    Map.put(ctx, :principal, Principal.scope(key, tenant))
+      {key, _old_tenant} ->
+        {:ok, Map.put(ctx, :principal, Principal.scope(key, tenant))}
+
+      key ->
+        {:ok, Map.put(ctx, :principal, Principal.scope(key, tenant))}
+    end
+  end
+
+  defp tenant_mismatch_error do
+    GRPC.RPCError.exception(
+      status: 7,
+      message: "tenant does not match host-pinned tenant",
+      details: [error_info("PERMISSION_DENIED", "tenant mismatch")]
+    )
   end
 
   defp start_stream("SendStreamingMessage", req, ctx, auth, trace) do
     with {:ok, params} <- to_params(req),
-         {params, ctx} = bind_request(params, ctx, trace),
+         {:ok, params, ctx} <- bind_request(params, ctx, trace),
          {:stream, "message/stream", params, _id} <-
            Dispatch.call_detailed("SendStreamingMessage", params, handler!(), ctx) do
       start_message_stream(params, ctx, auth)
@@ -659,7 +752,7 @@ defmodule AshA2A.Transport.GRPC.Server do
 
   defp start_stream("SubscribeToTask", req, ctx, _auth, trace) do
     with {:ok, params} <- to_params(req),
-         {params, ctx} = bind_request(params, ctx, trace),
+         {:ok, params, ctx} <- bind_request(params, ctx, trace),
          {:stream, "tasks/resubscribe", params, _id} <-
            Dispatch.call_detailed("SubscribeToTask", params, handler!(), ctx) do
       start_resubscribe_stream(params, ctx)
@@ -985,18 +1078,18 @@ defmodule AshA2A.Transport.GRPC.Server do
   # option refuses the call (INTERNAL) instead of silently admitting it.
   defp auth!(mat), do: mat |> auth_inner() |> enforce_caller(mat)
 
-  # Any verified auth passes; anonymous (nil) passes only when allowed.
-  # This includes an interceptor that returns `:ok` (no identity): it is
-  # anonymous and is refused with UNAUTHENTICATED(16) unless `allow_anonymous`
+  # Only a verified auth map carrying a non-nil `:identity` passes
+  # unconditionally; nil, empty maps, or maps lacking `:identity` are treated as
+  # anonymous and refused with UNAUTHENTICATED(16) unless `allow_anonymous`
   # is true in the endpoint env (`GRPC.Supervisor` option `:allow_anonymous`)
   # or `Principal.allow_anonymous?/1` is true by application config.
-  defp enforce_caller(nil, mat) do
+  defp enforce_caller(%{identity: id} = auth, _mat) when not is_nil(id), do: auth
+
+  defp enforce_caller(_auth, mat) do
     if anonymous_allowed?(mat),
       do: nil,
       else: raise(GRPC.RPCError, status: 16, message: ~s({"error":"Unauthorized"}))
   end
-
-  defp enforce_caller(auth, _mat), do: auth
 
   defp anonymous_allowed?(mat) do
     case Application.get_env(:ash_a2a, AshA2A.Transport.GRPC.Server.Endpoint, []) do
@@ -1016,13 +1109,20 @@ defmodule AshA2A.Transport.GRPC.Server do
   # (or its local port cannot be determined), so callers fall back to the
   # global key.
   defp listener_value(kw, mat, field) do
-    with %{} = listeners <- Keyword.get(kw, :listeners),
-         port when is_integer(port) <- local_port(mat),
-         %{} = entry <- Map.get(listeners, {Map.get(mat, :endpoint), port}),
-         value when not is_nil(value) <- Map.get(entry, field) do
+    with {:listeners, %{} = listeners} <- {:listeners, Keyword.get(kw, :listeners)},
+         {:port, port} when is_integer(port) <- {:port, local_port(mat)},
+         {:entry, %{} = entry} <-
+           {:entry, Map.get(listeners, {Map.get(mat, :endpoint), port})},
+         {:value, value} when not is_nil(value) <- {:value, Map.get(entry, field)} do
       value
     else
-      _ -> Keyword.get(kw, field)
+      {:listeners, nil} -> Keyword.get(kw, field)
+      {:listeners, non_map} when not is_map(non_map) -> Keyword.get(kw, field)
+      {:port, nil} -> Keyword.get(kw, field)
+      {:port, non_int} when not is_integer(non_int) -> Keyword.get(kw, field)
+      {:entry, nil} -> Keyword.get(kw, field)
+      {:entry, non_map} when not is_map(non_map) -> Keyword.get(kw, field)
+      {:value, nil} -> Keyword.get(kw, field)
     end
   end
 
@@ -1030,14 +1130,20 @@ defmodule AshA2A.Transport.GRPC.Server do
   # so read the accepted socket: the request process is spawned under the
   # connection process (its `$ancestors`), which is linked to the socket port.
   defp local_port(mat) do
-    with %{pid: pid} when is_pid(pid) <- Map.get(mat, :payload),
+    with {:payload, %{pid: pid}} when is_pid(pid) <- {:payload, Map.get(mat, :payload)},
          {:dictionary, dict} <- Process.info(pid, :dictionary),
-         ancestors when is_list(ancestors) <- Keyword.get(dict, :"$ancestors") do
+         {:ancestors, ancestors} when is_list(ancestors) <-
+           {:ancestors, Keyword.get(dict, :"$ancestors")} do
       ancestors
       |> Enum.filter(&is_pid/1)
       |> Enum.find_value(&socket_port/1)
     else
-      _ -> nil
+      {:payload, nil} -> nil
+      {:payload, %{pid: pid}} when not is_pid(pid) -> nil
+      {:payload, payload} when not is_map(payload) or not is_map_key(payload, :pid) -> nil
+      nil -> nil
+      {:ancestors, nil} -> nil
+      {:ancestors, non_list} when not is_list(non_list) -> nil
     end
   end
 
@@ -1054,7 +1160,7 @@ defmodule AshA2A.Transport.GRPC.Server do
           nil
       end)
     else
-      _ -> nil
+      nil -> nil
     end
   end
 
@@ -1195,13 +1301,20 @@ defmodule AshA2A.Transport.GRPC.Server do
   # stream names that endpoint. Anything it does not set falls back to the
   # server-wide value.
   defp scoped(mat, key, default) do
-    with endpoint when is_atom(endpoint) and not is_nil(endpoint) <- Map.get(mat, :endpoint),
-         kw when is_list(kw) <- Application.get_env(:ash_a2a, __MODULE__),
-         %{^endpoint => own} <- Keyword.get(kw, :endpoints, %{}),
+    with {:endpoint, endpoint} when is_atom(endpoint) and not is_nil(endpoint) <-
+           {:endpoint, Map.get(mat, :endpoint)},
+         {:env, kw} when is_list(kw) <- {:env, Application.get_env(:ash_a2a, __MODULE__)},
+         {:endpoints, %{^endpoint => own}} <- {:endpoints, Keyword.get(kw, :endpoints, %{})},
          {:ok, value} <- Keyword.fetch(own, key) do
       value
     else
-      _ -> default
+      {:endpoint, nil} -> default
+      {:endpoint, non_atom} when not is_atom(non_atom) -> default
+      {:env, nil} -> default
+      {:env, non_list} when not is_list(non_list) -> default
+      {:endpoints, %{}} -> default
+      {:endpoints, non_map} when not is_map(non_map) -> default
+      :error -> default
     end
   end
 

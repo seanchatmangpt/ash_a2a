@@ -41,13 +41,23 @@ defmodule AshA2A.CommandBus.AdmissionAdapter.GraphLaw do
   @behaviour AshA2A.CommandBus.AdmissionAdapter
 
   @default_engine AshA2A.Semantic.Engine.AshGraphLaw
+  @iriref_forbidden [?<, ?>, ?", ?{, ?}, ?|, ?^, ?`, ?\\, ?%]
 
   @impl true
-  def admit(command, _skill, %{opts: opts}) do
+  def admit(command, _skill, %{opts: opts}) when is_list(opts) do
     case Keyword.get(opts, :shapes) do
-      nil -> :ok
-      shapes when is_binary(shapes) -> validate(command, shapes, opts)
-      _ -> {:refuse, :graphlaw_unavailable, "shapes must be a binary"}
+      nil ->
+        :ok
+
+      shapes when is_binary(shapes) ->
+        if String.valid?(shapes) and String.trim(shapes) != "" do
+          validate(command, shapes, opts)
+        else
+          {:refuse, :graphlaw_unavailable, "shapes must be a non-empty valid UTF-8 binary"}
+        end
+
+      _ ->
+        {:refuse, :graphlaw_unavailable, "shapes must be a binary"}
     end
   end
 
@@ -57,21 +67,39 @@ defmodule AshA2A.CommandBus.AdmissionAdapter.GraphLaw do
     if engine_available?(engine) do
       data_fun = Keyword.get(opts, :shacl_data_fun, &command_turtle/1)
 
-      case engine.validate_shacl(data_fun.(command), shapes) do
-        {:ok, report} -> conforms(report)
-        {:error, _} -> {:refuse, :shacl_nonconformant, "SHACL validation refused"}
+      if is_function(data_fun, 1) do
+        case engine.validate_shacl(data_fun.(command), shapes) do
+          {:ok, report} ->
+            conforms(report)
+
+          {:error, reason} ->
+            {:refuse, :graphlaw_unavailable, "SHACL engine error: #{inspect(reason)}"}
+
+          other ->
+            {:refuse, :graphlaw_unavailable, "unexpected SHACL engine response: #{inspect(other)}"}
+        end
+      else
+        {:refuse, :graphlaw_unavailable, "shacl_data_fun must be a 1-arity function"}
       end
     else
       {:refuse, :graphlaw_unavailable, "shapes configured but graphlaw engine unavailable"}
     end
   end
 
-  defp engine_available?(engine) do
-    Code.ensure_loaded?(engine) and function_exported?(engine, :available?, 0) and
-      engine.available?()
-  rescue
-    _ -> false
+  defp engine_available?(engine) when is_atom(engine) do
+    try do
+      Code.ensure_loaded?(engine) and
+        function_exported?(engine, :available?, 0) and
+        function_exported?(engine, :validate_shacl, 2) and
+        engine.available?() === true
+    rescue
+      _ -> false
+    catch
+      :exit, _ -> false
+    end
   end
+
+  defp engine_available?(_engine), do: false
 
   defp conforms(report) do
     value =
@@ -90,21 +118,67 @@ defmodule AshA2A.CommandBus.AdmissionAdapter.GraphLaw do
 
   @doc false
   @spec command_turtle(map()) :: String.t()
-  def command_turtle(command) do
-    id = value(Map.get(command, :command_id))
+  def command_turtle(command) when is_map(command) do
+    id = command |> Map.get(:command_id) |> value() |> require_non_empty_utf8!(:command_id)
+    cap_id = command |> Map.get(:capability_id) |> require_non_empty_utf8!(:capability_id)
+
+    principal_id =
+      command |> Map.get(:principal_id) |> value() |> require_non_empty_utf8!(:principal_id)
 
     """
-    <urn:ash_a2a:command:#{id}> a <urn:ash_a2a:Command> ;
-      <urn:ash_a2a:capability_id> #{lit(Map.get(command, :capability_id))} ;
-      <urn:ash_a2a:principal_id> #{lit(value(Map.get(command, :principal_id)))} .
+    <urn:ash_a2a:command:#{escape_iriref(id)}> a <urn:ash_a2a:Command> ;
+      <urn:ash_a2a:capability_id> #{lit(cap_id)} ;
+      <urn:ash_a2a:principal_id> #{lit(principal_id)} .
     """
+  end
+
+  def command_turtle(command) do
+    raise ArgumentError, "command must be a map, got: #{inspect(command)}"
   end
 
   defp value(%{value: v}), do: v
   defp value(v), do: v
 
-  defp lit(v) do
-    s = v |> to_string() |> String.replace("\\", "\\\\") |> String.replace("\"", "\\\"")
-    ~s("#{s}")
+  defp require_non_empty_utf8!(val, field) when is_binary(val) and byte_size(val) > 0 do
+    if String.valid?(val) do
+      val
+    else
+      raise ArgumentError, "#{field} must be valid UTF-8"
+    end
+  end
+
+  defp require_non_empty_utf8!(val, field) do
+    raise ArgumentError, "#{field} must be a non-empty UTF-8 binary, got: #{inspect(val)}"
+  end
+
+  defp escape_iriref(id) do
+    URI.encode(id, fn byte ->
+      byte > 0x20 and byte < 0x7F and byte not in @iriref_forbidden
+    end)
+  end
+
+  defp lit(v) when is_binary(v) do
+    if not String.valid?(v) do
+      raise ArgumentError, "literal value must be valid UTF-8"
+    end
+
+    escaped =
+      for <<cp::utf8 <- v>>, into: "" do
+        case cp do
+          ?\\ -> "\\\\"
+          ?" -> "\\\""
+          ?\n -> "\\n"
+          ?\r -> "\\r"
+          ?\t -> "\\t"
+          c when c >= 0x00 and c <= 0x1F -> "\\u" <> hex4(c)
+          c -> <<c::utf8>>
+        end
+      end
+
+    ~s("#{escaped}")
+  end
+
+  defp hex4(c) do
+    c |> Integer.to_string(16) |> String.pad_leading(4, "0")
   end
 end

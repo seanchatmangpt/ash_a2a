@@ -579,12 +579,13 @@ defmodule AshA2A.Chicago.Courts.OfflineReplay do
   defp missing_receipt(ctx, f, base, root) do
     mutations(ctx, f, base, root, [
       {"final_file_deleted", {"replay_receipt_missing", "links_present"},
-       fn dir -> Fx.delete_file!(dir, Fx.link(Fx.manifest(dir), 2, "final")) end, []},
+       fn dir -> Fx.delete_file!(dir, Fx.link(Fx.manifest(dir), 2, "final")) end,
+       [allow_unanchored: true]},
       {"prepared_link_removed_reforged", {"replay_receipt_missing", "reconstruction_complete"},
        fn dir ->
          Fx.remove_link!(dir, Fx.link(Fx.manifest(dir), 2, "prepared"))
          Fx.reforge!(dir)
-       end, []}
+       end, [allow_unanchored: true]}
     ])
   end
 
@@ -597,19 +598,20 @@ defmodule AshA2A.Chicago.Courts.OfflineReplay do
     end
 
     mutations(ctx, f, base, root, [
-      {"prepared_final_swapped", {"replay_link_broken", "link_chaining"}, swap, []},
+      {"prepared_final_swapped", {"replay_link_broken", "link_chaining"}, swap,
+       [allow_unanchored: true]},
       {"prepared_final_swapped_reforged",
        {"replay_receipt_order_violation", "reconstruction_order"},
        fn dir ->
          swap.(dir)
          Fx.reforge!(dir)
-       end, []},
+       end, [allow_unanchored: true]},
       {"dedup_retry_moved_first_reforged",
        {"replay_receipt_order_violation", "reconstruction_order"},
        fn dir ->
          Fx.move_command_first!(dir, 3)
          Fx.reforge!(dir)
-       end, []}
+       end, [allow_unanchored: true]}
     ])
   end
 
@@ -623,13 +625,14 @@ defmodule AshA2A.Chicago.Courts.OfflineReplay do
     end
 
     mutations(ctx, f, base, root, [
-      {"final_input_digest_rewritten", {"replay_digest_mismatch", "link_digests"}, rewrite, []},
+      {"final_input_digest_rewritten", {"replay_digest_mismatch", "link_digests"}, rewrite,
+       [allow_unanchored: true]},
       {"final_input_digest_rewritten_reforged",
        {"replay_identity_divergence", "reconstruction_identity"},
        fn dir ->
          rewrite.(dir)
          Fx.reforge!(dir)
-       end, []}
+       end, [allow_unanchored: true]}
     ])
   end
 
@@ -652,7 +655,7 @@ defmodule AshA2A.Chicago.Courts.OfflineReplay do
        fn dir ->
          Fx.rewrite_receipt!(dir, Fx.link(Fx.manifest(dir), 1, "final"), foreign)
          Fx.reforge!(dir)
-       end, []},
+       end, [allow_unanchored: true]},
       {"both_grants_rewritten_reforged",
        {"replay_authority_divergence", "reconstruction_authority"},
        fn dir ->
@@ -660,7 +663,7 @@ defmodule AshA2A.Chicago.Courts.OfflineReplay do
          Fx.rewrite_receipt!(dir, Fx.link(m, 1, "prepared"), foreign)
          Fx.rewrite_receipt!(dir, Fx.link(m, 1, "final"), foreign)
          Fx.reforge!(dir)
-       end, []}
+       end, [allow_unanchored: true]}
     ])
   end
 
@@ -674,12 +677,16 @@ defmodule AshA2A.Chicago.Courts.OfflineReplay do
         with {:ok, double} <-
                Fx.produce(env, dir, executed: 1, dedup_retry: false, double_actuation: true) do
           rows = Fx.rows(double.operations)
-          {:ok, real} = OfflineReplay.verify_fresh(double.dir, producer: double.pid)
+
+          {:ok, real} =
+            OfflineReplay.verify_fresh(double.dir, producer: double.pid, allow_unanchored: true)
 
           spliced = Fx.copy_chain(base, root, "spliced")
           Fx.splice_command!(spliced, 1)
           Fx.reforge!(spliced)
-          {:ok, splice} = OfflineReplay.verify_fresh(spliced, producer: base.pid)
+
+          {:ok, splice} =
+            OfflineReplay.verify_fresh(spliced, producer: base.pid, allow_unanchored: true)
 
           {:ok, rows, [{"real_double_actuation", real}, {"spliced_segment_reforged", splice}]}
         end
@@ -725,17 +732,17 @@ defmodule AshA2A.Chicago.Courts.OfflineReplay do
        fn dir ->
          change.(dir)
          Fx.reforge!(dir, link_root: :keep, basis_root: :keep)
-       end, []},
+       end, [allow_unanchored: true]},
       {"basis_root_left", {"replay_root_divergence", "basis_root"},
        fn dir ->
          change.(dir)
          Fx.reforge!(dir, basis_root: :keep)
-       end, []},
+       end, [allow_unanchored: true]},
       {"both_roots_reforged_anchored", {"replay_root_divergence", "anchor_basis_root"},
        fn dir ->
          change.(dir)
          Fx.reforge!(dir)
-       end, [basis_root: base.seal["basis_root"]]}
+       end, [basis_root: base.seal["basis_root"], allow_unanchored: true]}
     ])
   end
 

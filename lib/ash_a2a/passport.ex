@@ -96,6 +96,7 @@ defmodule AshA2A.Passport do
   @digest_member "sha256"
 
   @hex_digest_length 64
+  @zero_hex_digest String.duplicate("0", @hex_digest_length)
 
   defmodule Document do
     @moduledoc """
@@ -428,7 +429,7 @@ defmodule AshA2A.Passport do
          {:ok, leaves} <- decode_leaves(signed_leaves(merkle)) do
       case Merkle.root(leaves) do
         {:ok, root} ->
-          if hex_encode(root) == String.downcase(merkle["root"]) do
+          if hex_encode(root) == merkle["root"] do
             :ok
           else
             {:error,
@@ -589,7 +590,7 @@ defmodule AshA2A.Passport do
             :crypto.mac(:hmac, :sha256, key, <<protected_b64::binary, ?., jcs_bytes::binary>>)
 
           cond do
-            protected[@digest_member] != digest ->
+            not secure_equal?(protected[@digest_member], digest) ->
               {:error,
                {:digest_mismatch,
                 %{index: index, expected: protected[@digest_member], actual: digest}}}
@@ -717,7 +718,7 @@ defmodule AshA2A.Passport do
     case Map.get(map, "merkle") do
       %{"root" => root, "leaves" => leaves} = merkle
       when is_binary(root) and byte_size(root) == @hex_digest_length and is_list(leaves) ->
-        if Enum.all?(leaves, &is_hex_digest/1) do
+        if is_hex_digest(root) and Enum.all?(leaves, &is_hex_digest/1) do
           {:ok, merkle}
         else
           {:bad, "merkle"}
@@ -729,7 +730,7 @@ defmodule AshA2A.Passport do
   end
 
   defp is_hex_digest(s) when is_binary(s) and byte_size(s) == @hex_digest_length do
-    String.match?(s, ~r/^[0-9a-fA-F]{64}$/)
+    s != @zero_hex_digest and Regex.match?(~r/\A[0-9a-f]{64}\z/, s)
   end
 
   defp is_hex_digest(_), do: false
@@ -753,7 +754,8 @@ defmodule AshA2A.Passport do
 
   defp hex_encode(bin), do: Base.encode16(bin, case: :lower)
 
-  defp secure_equal?(a, b) when byte_size(a) == byte_size(b), do: :crypto.hash_equals(a, b)
+  defp secure_equal?(a, b) when is_binary(a) and is_binary(b) and byte_size(a) == byte_size(b),
+    do: :crypto.hash_equals(a, b)
   defp secure_equal?(_, _), do: false
 
   defp jason_round_trip(map), do: map |> Jason.encode!() |> Jason.decode!()

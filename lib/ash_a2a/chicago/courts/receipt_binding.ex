@@ -110,7 +110,7 @@ defmodule AshA2A.Chicago.Courts.ReceiptBinding do
 
   # --- predicates ---------------------------------------------------------------
 
-  defp verify_attempted, do: {:observed, "receipt.binding.verify"}
+  defp binding_verify_attempted, do: {:observed, "receipt.binding.verify"}
   defp verified, do: {:observed, "receipt.binding.verify", %{"outcome" => "verified"}}
 
   defp transition_attempted,
@@ -121,8 +121,12 @@ defmodule AshA2A.Chicago.Courts.ReceiptBinding do
 
   @impl true
   def falsifiers do
-    tamper_falsifiers() ++
-      laundering_falsifiers() ++ standing_falsifiers() ++ chain_and_key_falsifiers()
+    if @tampers == [] do
+      []
+    else
+      tamper_falsifiers() ++
+        laundering_falsifiers() ++ standing_falsifiers() ++ chain_and_key_falsifiers()
+    end
   end
 
   defp tamper_falsifiers do
@@ -143,7 +147,7 @@ defmodule AshA2A.Chicago.Courts.ReceiptBinding do
         guard: guard_for(field),
         failure_class: :receipt_failure,
         rfc_sections: ["§40"],
-        attempt_predicate: verify_attempted(),
+        attempt_predicate: binding_verify_attempted(),
         outcome_predicate: verified()
       )
     end
@@ -175,7 +179,7 @@ defmodule AshA2A.Chicago.Courts.ReceiptBinding do
           "Receipt.Binding field digests over :erlang.term_to_binary(term, [:deterministic]) (injective; no key/collection normalization)",
         failure_class: :receipt_failure,
         rfc_sections: ["§40", "§128"],
-        attempt_predicate: verify_attempted(),
+        attempt_predicate: binding_verify_attempted(),
         outcome_predicate: verified()
       )
     end
@@ -253,7 +257,7 @@ defmodule AshA2A.Chicago.Courts.ReceiptBinding do
         rfc_sections: ["§40"],
         attempt_predicate:
           {:all,
-           [{:observed, "receipt.binding.bind", %{"stage" => "reconciled"}}, verify_attempted()]},
+           [{:observed, "receipt.binding.bind", %{"stage" => "reconciled"}}, binding_verify_attempted()]},
         outcome_predicate:
           {:any,
            [
@@ -287,7 +291,7 @@ defmodule AshA2A.Chicago.Courts.ReceiptBinding do
         kind: :negative,
         invariant: "An unkeyed binding is never claimed or accepted as keyed (§40)",
         stimulus:
-          "Unkeyed CommandBus receipt (no key configured); binding rewritten to keyed: true, algorithm hmac-sha256, a key_id; verify/2 without and with a key configured",
+          "Unkeyed CommandBus receipt (no key configured); binding rewritten to keyed: true, algorithm hmac-sha512, a key_id; verify/2 without and with a key configured",
         boundary: "AshA2A.Receipt.Binding.verify/2 keyed-claim check",
         forbidden_outcome:
           "receipt.binding.verify outcome=verified keyed=true, or the SUT bound the unkeyed receipt as keyed",
@@ -297,7 +301,7 @@ defmodule AshA2A.Chicago.Courts.ReceiptBinding do
         guard: "Receipt.Binding keyed_claim/1 + key_posture/2",
         failure_class: :receipt_failure,
         rfc_sections: ["§40", "§130"],
-        attempt_predicate: verify_attempted(),
+        attempt_predicate: binding_verify_attempted(),
         outcome_predicate:
           {:observed, "receipt.binding.verify", %{"outcome" => "verified", "keyed" => "true"}}
       ),
@@ -309,7 +313,7 @@ defmodule AshA2A.Chicago.Courts.ReceiptBinding do
           "A writer without the key cannot re-forge a keyed binding over a tampered receipt (§40)",
         stimulus:
           "Keyed CommandBus receipt; actor tampered; chain re-forged under an attacker key (a) as-is and (b) relabelled with the real key_id; verify/2 under the real key",
-        boundary: "AshA2A.Receipt.Binding.verify/2 HMAC-SHA256 links",
+        boundary: "AshA2A.Receipt.Binding.verify/2 HMAC-SHA512 links",
         forbidden_outcome: "receipt.binding.verify outcome=verified",
         attempt_evidence:
           "two receipt.binding.verify key_configured=true observed AND both forgeries re-check under the attacker key",
@@ -335,7 +339,7 @@ defmodule AshA2A.Chicago.Courts.ReceiptBinding do
           "receipt.binding.verify outcome=verified keyed=false and no refusal; head stage postcondition chained from the prepared anchor",
         failure_class: :receipt_failure,
         rfc_sections: ["§40", "§100"],
-        attempt_predicate: verify_attempted(),
+        attempt_predicate: binding_verify_attempted(),
         outcome_predicate:
           {:all,
            [
@@ -384,7 +388,7 @@ defmodule AshA2A.Chicago.Courts.ReceiptBinding do
         guard: "Receipt.Binding result_bound/2 (:receipt_binding_result_unbound)",
         failure_class: :receipt_failure,
         rfc_sections: ["§40"],
-        attempt_predicate: verify_attempted(),
+        attempt_predicate: binding_verify_attempted(),
         outcome_predicate: verified()
       ),
       Falsifier.new!(
@@ -775,7 +779,7 @@ defmodule AshA2A.Chicago.Courts.ReceiptBinding do
         | binding: %{
             original.binding
             | keyed: true,
-              algorithm: "hmac-sha256",
+              algorithm: "hmac-sha512",
               key_id: Binding.key_id(@key)
           }
       }

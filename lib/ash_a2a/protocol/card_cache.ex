@@ -375,20 +375,33 @@ defmodule AshA2A.Protocol.CardCache do
   defp load(cache_dir, url) do
     path = cache_path(cache_dir, url)
 
-    with {:ok, raw} <- File.read(path),
-         {:ok, map} <- Jason.decode(raw),
-         %{"body" => body, "fetched_at" => fetched_at}
-         when is_binary(body) and is_integer(fetched_at) <- map do
-      %{
-        url: url,
-        body: body,
-        etag: map["etag"],
-        last_modified: map["last_modified"],
-        cache_control: map["cache_control"],
-        fetched_at: fetched_at
-      }
-    else
-      _ -> nil
+    case File.read(path) do
+      {:ok, raw} ->
+        decode_cached_entry(url, raw)
+
+      {:error, _reason} ->
+        nil
+    end
+  end
+
+  defp decode_cached_entry(url, raw) do
+    case Jason.decode(raw) do
+      {:ok, %{"body" => body, "fetched_at" => fetched_at} = map}
+      when is_binary(body) and is_integer(fetched_at) ->
+        %{
+          url: url,
+          body: body,
+          etag: map["etag"],
+          last_modified: map["last_modified"],
+          cache_control: map["cache_control"],
+          fetched_at: fetched_at
+        }
+
+      {:ok, _invalid_entry} ->
+        nil
+
+      {:error, _reason} ->
+        nil
     end
   end
 

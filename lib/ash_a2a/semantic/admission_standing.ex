@@ -92,14 +92,26 @@ defmodule AshA2A.Semantic.AdmissionStanding do
   """
   @spec advance(t(), t()) :: {:ok, t()} | {:error, map()}
   def advance(standing, next) do
-    with {:ok, from} <- rank(standing),
-         {:ok, to} <- rank(next),
-         true <- to == from + 1 do
-      {:ok, next}
-    else
-      _ ->
-        {:error, %{code: :standing_transition_invalid, from: standing, to: next}}
+    case rank(standing) do
+      {:ok, from} ->
+        case rank(next) do
+          {:ok, to} when to == from + 1 ->
+            {:ok, next}
+
+          {:ok, _to} ->
+            invalid_transition(standing, next)
+
+          :error ->
+            invalid_transition(standing, next)
+        end
+
+      :error ->
+        invalid_transition(standing, next)
     end
+  end
+
+  defp invalid_transition(standing, next) do
+    {:error, %{code: :standing_transition_invalid, from: standing, to: next}}
   end
 
   @doc "True iff `standing` is at or beyond `target` on the ladder."

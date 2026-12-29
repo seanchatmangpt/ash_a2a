@@ -45,6 +45,11 @@ defmodule AshA2A.Bidi.Stream do
     timeout = Keyword.get(opts, :timeout, @default_timeout)
     on_timeout = Keyword.get(opts, :on_timeout, :halt)
 
+    unless on_timeout in [:halt, :skip] do
+      raise ArgumentError,
+            "invalid :on_timeout option #{inspect(on_timeout)}; expected :halt or :skip"
+    end
+
     Stream.resource(
       fn -> :ok end,
       fn acc ->
@@ -52,7 +57,7 @@ defmodule AshA2A.Bidi.Stream do
           {:ok, input} -> {[input], acc}
           :eof -> {:halt, acc}
           :timeout when on_timeout == :halt -> {:halt, acc}
-          :timeout -> {[], acc}
+          :timeout when on_timeout == :skip -> {[], acc}
         end
       end,
       fn :ok -> :ok end

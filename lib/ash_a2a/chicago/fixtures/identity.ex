@@ -226,7 +226,7 @@ defmodule AshA2A.Chicago.Fixtures.Identity do
   end
 
   defp wasm_bytes do
-    path = Path.join(to_string(:code.priv_dir(:ash_a2a)), "graphlaw/praxis_graphlaw.wasm")
+    path = Path.join(to_string(:code.priv_dir(:ash_a2a)), "graphlaw/graphlaw.wasm")
 
     case File.read(path) do
       {:ok, <<0, ?a, ?s, ?m, _::binary>> = bytes} -> bytes

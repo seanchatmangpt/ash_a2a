@@ -110,7 +110,7 @@ defmodule AshA2A.Authority.SecurityPreflight do
         tmp_dir_violation(
           :receipt_store_ekv_data_dir_in_tmp,
           receipt_store_ekv?(),
-          Application.get_env(:ash_a2a, :receipt_store_ekv_opts, []),
+          receipt_store_ekv_opts(),
           "ash_a2a_receipt_store_ekv"
         ),
         tmp_dir_violation(
@@ -239,14 +239,27 @@ defmodule AshA2A.Authority.SecurityPreflight do
   end
 
   defp receipt_store_violation do
-    if Application.get_env(:ash_a2a, :receipt_store, AshA2A.ReceiptStore.Memory) ==
-         AshA2A.ReceiptStore.Memory do
-      %{
-        code: :receipt_store_non_durable,
-        detail:
-          ":receipt_store is AshA2A.ReceiptStore.Memory (the default); receipts and replay " <>
-            "state are lost on restart. Configure AshA2A.ReceiptStore.Ekv or a durable store."
-      }
+    raw = Application.get_env(:ash_a2a, :receipt_store, AshA2A.ReceiptStore.Memory)
+
+    case configured_module(raw) do
+      AshA2A.ReceiptStore.Memory ->
+        %{
+          code: :receipt_store_non_durable,
+          detail:
+            ":receipt_store is AshA2A.ReceiptStore.Memory (the default); receipts and replay " <>
+              "state are lost on restart. Configure AshA2A.ReceiptStore.Ekv or a durable store."
+        }
+
+      nil ->
+        %{
+          code: :receipt_store_non_durable,
+          detail:
+            ":receipt_store (#{safe_receipt_store_label(raw)}) is missing, invalid, or not a loaded module; " <>
+              "configure AshA2A.ReceiptStore.Ekv or a durable store."
+        }
+
+      _module ->
+        nil
     end
   end
 
@@ -292,8 +305,28 @@ defmodule AshA2A.Authority.SecurityPreflight do
     end)
   end
 
-  defp receipt_store_ekv? do
-    Application.get_env(:ash_a2a, :receipt_store) == AshA2A.ReceiptStore.Ekv
+  defp receipt_store_ekv?, do: receipt_store_module() == AshA2A.ReceiptStore.Ekv
+
+  defp receipt_store_ekv_opts do
+    base =
+      case Application.get_env(:ash_a2a, :receipt_store_ekv_opts, []) do
+        opts when is_list(opts) -> if Keyword.keyword?(opts), do: opts, else: []
+        _ -> []
+      end
+
+    case Application.get_env(:ash_a2a, :receipt_store) do
+      {_module, opts} when is_list(opts) ->
+        if Keyword.keyword?(opts), do: Keyword.merge(base, opts), else: base
+
+      _ ->
+        base
+    end
+  end
+
+  defp receipt_store_module do
+    :ash_a2a
+    |> Application.get_env(:receipt_store, AshA2A.ReceiptStore.Memory)
+    |> configured_module()
   end
 
   defp broker_ekv?, do: broker_module() == AshA2A.Authority.Broker.Ekv
@@ -306,10 +339,34 @@ defmodule AshA2A.Authority.SecurityPreflight do
   end
 
   defp broker_module do
-    case Application.get_env(:ash_a2a, :authority_broker) do
-      {module, _opts} when is_atom(module) -> module
-      module when is_atom(module) -> module
-      _ -> nil
-    end
+    :ash_a2a
+    |> Application.get_env(:authority_broker)
+    |> configured_module()
   end
+
+  defp configured_module({module, _opts}), do: loaded_module(module)
+  defp configured_module(module), do: loaded_module(module)
+
+  defp safe_receipt_store_label(raw) when is_atom(raw),
+    do: inspect(raw, limit: 5, printable_limit: 64)
+
+  defp safe_receipt_store_label({module, _opts}) when is_atom(module),
+    do: "{#{inspect(module, limit: 5, printable_limit: 64)}, <opts>}"
+
+  defp safe_receipt_store_label(%struct_mod{}),
+    do: "<struct #{inspect(struct_mod, limit: 5, printable_limit: 64)}>"
+
+  defp safe_receipt_store_label(raw) when is_tuple(raw), do: "<tuple/#{tuple_size(raw)}>"
+  defp safe_receipt_store_label(raw) when is_map(raw), do: "<map>"
+  defp safe_receipt_store_label(raw) when is_list(raw), do: "<list>"
+  defp safe_receipt_store_label(raw) when is_binary(raw), do: "<binary>"
+  defp safe_receipt_store_label(raw) when is_number(raw), do: "<number>"
+  defp safe_receipt_store_label(_raw), do: "<term>"
+
+  defp loaded_module(module)
+       when is_atom(module) and not is_boolean(module) and not is_nil(module) do
+    if Code.ensure_loaded?(module), do: module, else: nil
+  end
+
+  defp loaded_module(_), do: nil
 end

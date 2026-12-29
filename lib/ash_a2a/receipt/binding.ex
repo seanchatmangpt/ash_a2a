@@ -41,7 +41,7 @@ defmodule AshA2A.Receipt.Binding do
 
   ## Exact-term digests (§128)
 
-  Field digests are SHA-256 over `:erlang.term_to_binary/2` with
+  Field digests are SHA-512 over `:erlang.term_to_binary/2` with
   `:deterministic` -- an injective encoding. A bound field re-encoded as a
   keyword list, a list of string-keyed pairs, a JSON-style string-keyed map,
   an external identity string, or nested one level deeper is a different term
@@ -51,9 +51,9 @@ defmodule AshA2A.Receipt.Binding do
   ## Keyed MAC
 
   When `config :ash_a2a, :receipt_binding_key` holds a non-empty binary, link
-  digests are HMAC-SHA256 under that key (`algorithm: "hmac-sha256"`,
+  digests are HMAC-SHA512 under that key (`algorithm: "hmac-sha512"`,
   `keyed: true`, `key_id` a fingerprint of the key -- never the key). With
-  no key, links are unkeyed SHA-256 and the binding records `keyed: false`;
+  no key, links are unkeyed SHA-512 and the binding records `keyed: false`;
   it is never described as keyed. Unkeyed binding detects accidental and
   partial tampering; a writer who rewrites a field *and* recomputes every
   digest defeats it -- only the keyed mode closes that, and only against a
@@ -148,18 +148,27 @@ defmodule AshA2A.Receipt.Binding do
   @spec configured_key() :: binary() | nil
   def configured_key do
     case Application.get_env(:ash_a2a, :receipt_binding_key) do
-      key when is_binary(key) and byte_size(key) > 0 -> key
-      _ -> nil
+      nil -> nil
+      key -> validate_configured_key!(key)
     end
+  end
+
+  defp validate_configured_key!(key) when is_binary(key) and byte_size(key) > 0, do: key
+
+  defp validate_configured_key!(key) do
+    size = if is_binary(key), do: "#{byte_size(key)} bytes", else: "not a binary"
+
+    raise ArgumentError,
+          "config :ash_a2a, :receipt_binding_key must be a non-empty binary " <>
+            "(got #{size}); refusing to downgrade receipt binding under a malformed key"
   end
 
   @doc "A non-secret fingerprint naming `key` (never the key itself)."
   @spec key_id(binary()) :: String.t()
   def key_id(key) when is_binary(key) do
-    "hmac-sha256:" <>
-      (:crypto.hash(:sha256, "ash_a2a.receipt.binding.key_id:" <> key)
-       |> Base.encode16(case: :lower)
-       |> binary_part(0, 16))
+    "hmac-sha512:" <>
+      (:crypto.hash(:sha512, "ash_a2a.receipt.binding.key_id:" <> key)
+       |> Base.encode16(case: :lower))
   end
 
   @doc """
@@ -232,10 +241,16 @@ defmodule AshA2A.Receipt.Binding do
   """
   @spec verify(Receipt.t() | map(), keyword()) :: {:ok, map()} | refusal()
   def verify(receipt, opts \\ []) do
-    key = key_opt(opts)
-    result = check(receipt, key: key)
-    emit_verify(receipt, result, key)
-    result
+    case verify_key_opt(opts) do
+      {:ok, key} ->
+        result = check(receipt, key: key)
+        emit_verify(receipt, result, key)
+        result
+
+      {:error, _} = refusal ->
+        emit_verify(receipt, refusal, configured_key())
+        refusal
+    end
   end
 
   @doc "`verify/2` without telemetry (used inside transitions and replay)."
@@ -243,9 +258,8 @@ defmodule AshA2A.Receipt.Binding do
   def check(receipt, opts \\ [])
 
   def check(%Receipt{} = receipt, opts) do
-    key = key_opt(opts)
-
-    with {:ok, binding} <- well_formed(Map.get(receipt, :binding)),
+    with {:ok, key} <- verify_key_opt(opts),
+         {:ok, binding} <- well_formed(Map.get(receipt, :binding)),
          :ok <- keyed_claim(binding),
          :ok <- key_posture(binding, key),
          head = List.last(binding.links),
@@ -273,7 +287,7 @@ defmodule AshA2A.Receipt.Binding do
   @spec field_digests(Receipt.t(), atom()) :: %{atom() => String.t()}
   def field_digests(%Receipt{} = receipt, stage) when stage in @stages do
     Map.new(@fields, fn field ->
-      {field, sha256({@domain, field, field_value(receipt, field, stage)})}
+      {field, sha512({@domain, field, field_value(receipt, field, stage)})}
     end)
   end
 
@@ -321,11 +335,11 @@ defmodule AshA2A.Receipt.Binding do
            links: [_ | _] = links
          } = binding
        )
-       when algorithm in ["sha256", "hmac-sha256"] and is_boolean(keyed) and
+       when algorithm in ["sha512", "hmac-sha512"] and is_boolean(keyed) and
               (is_nil(key_id) or is_binary(key_id)) do
     fields_ok? =
       Enum.sort(Map.keys(fields)) == Enum.sort(@fields) and
-        Enum.all?(Map.values(fields), &is_binary/1)
+        Enum.all?(Map.values(fields), &sha512_hex128?/1)
 
     links_ok? =
       Enum.all?(links, fn
@@ -347,19 +361,19 @@ defmodule AshA2A.Receipt.Binding do
     do: refuse(:receipt_binding_malformed, "binding is not a version-#{@version} binding map")
 
   defp keyed_claim(%{keyed: true} = binding) do
-    if binding.algorithm == "hmac-sha256" and is_binary(binding.key_id) and
-         Enum.all?(binding.links, &String.starts_with?(&1.digest, "hmac-sha256:")),
+    if binding.algorithm == "hmac-sha512" and hmac_sha512_hex128?(binding.key_id) and
+         Enum.all?(binding.links, &hmac_sha512_hex128?(&1.digest)),
        do: :ok,
        else:
          refuse(
            :receipt_binding_keyed_claim_unbacked,
-           "binding claims keyed but carries no HMAC-SHA256 material"
+           "binding claims keyed but carries no HMAC-SHA512 material"
          )
   end
 
   defp keyed_claim(%{keyed: false} = binding) do
-    if binding.algorithm == "sha256" and is_nil(binding.key_id) and
-         Enum.all?(binding.links, &String.starts_with?(&1.digest, "sha256:")),
+    if binding.algorithm == "sha512" and is_nil(binding.key_id) and
+         Enum.all?(binding.links, &sha512_hex128?(&1.digest)),
        do: :ok,
        else: refuse(:receipt_binding_malformed, "unkeyed binding carries keyed material")
   end
@@ -372,12 +386,25 @@ defmodule AshA2A.Receipt.Binding do
       )
 
   defp key_posture(%{keyed: true, key_id: key_id}, key) do
-    if key_id(key) == key_id,
+    configured_id = key_id(key)
+
+    if hash_equals?(configured_id, key_id),
       do: :ok,
-      else: refuse(:receipt_binding_key_mismatch, %{bound: key_id, configured: key_id(key)})
+      else: refuse(:receipt_binding_key_mismatch, %{bound: key_id, configured: configured_id})
   end
 
-  defp key_posture(%{keyed: false}, nil), do: :ok
+  defp key_posture(%{keyed: false}, nil) do
+    case configured_key() do
+      nil ->
+        :ok
+
+      _configured ->
+        refuse(
+          :receipt_binding_downgraded,
+          "a receipt binding key is configured; an unkeyed binding does not verify"
+        )
+    end
+  end
 
   defp key_posture(%{keyed: false}, _key),
     do:
@@ -387,14 +414,14 @@ defmodule AshA2A.Receipt.Binding do
       )
 
   defp fields_match(bound, current) do
-    case Enum.filter(@fields, &(Map.get(bound, &1) != Map.get(current, &1))) do
+    case Enum.filter(@fields, &(not hash_equals?(Map.get(bound, &1), Map.get(current, &1)))) do
       [] -> :ok
       fields -> refuse(:receipt_binding_field_mismatch, %{fields: fields})
     end
   end
 
   defp head_matches(head, current, key) do
-    if link(head.stage, head.predecessor, current, key).digest == head.digest,
+    if hash_equals?(link(head.stage, head.predecessor, current, key).digest, head.digest),
       do: :ok,
       else: refuse(:receipt_binding_digest_mismatch, %{stage: head.stage})
   end
@@ -406,7 +433,7 @@ defmodule AshA2A.Receipt.Binding do
       root.stage != :prepared ->
         refuse(:receipt_binding_chain_broken, "the chain does not start at a prepared anchor")
 
-      prepared.digest != root.digest ->
+      not hash_equals?(prepared.digest, root.digest) ->
         refuse(
           :receipt_binding_chain_broken,
           "the prepared anchor does not bind this receipt's identity"
@@ -415,7 +442,7 @@ defmodule AshA2A.Receipt.Binding do
       true ->
         rest
         |> Enum.reduce_while(root, fn link, previous ->
-          if link.stage in @transition_stages and link.predecessor == previous.digest,
+          if link.stage in @transition_stages and hash_equals?(link.predecessor, previous.digest),
             do: {:cont, link},
             else: {:halt, :broken}
         end)
@@ -430,13 +457,19 @@ defmodule AshA2A.Receipt.Binding do
   end
 
   defp result_bound(receipt, %{stage: :prepared}) do
-    if Map.get(receipt, :status) == :pending,
-      do: :ok,
-      else:
-        refuse(
-          :receipt_binding_result_unbound,
-          "a receipt with an observed result is bound only by its prepared anchor"
-        )
+    metadata = Map.get(receipt, :metadata)
+    no_postcondition? = not (is_map(metadata) and Map.has_key?(metadata, :postcondition))
+
+    if Map.get(receipt, :status) == :pending and
+         is_nil(Map.get(receipt, :terminal_status)) and
+         is_nil(Map.get(receipt, :reply)) and
+         no_postcondition?,
+       do: :ok,
+       else:
+         refuse(
+           :receipt_binding_result_unbound,
+           "a receipt with an observed result is bound only by its prepared anchor"
+         )
   end
 
   defp result_bound(_receipt, _head), do: :ok
@@ -455,27 +488,61 @@ defmodule AshA2A.Receipt.Binding do
   end
 
   defp mac(payload, nil),
-    do: "sha256:" <> Base.encode16(:crypto.hash(:sha256, payload), case: :lower)
+    do: "sha512:" <> Base.encode16(:crypto.hash(:sha512, payload), case: :lower)
 
   defp mac(payload, key),
-    do: "hmac-sha256:" <> Base.encode16(:crypto.mac(:hmac, :sha256, key, payload), case: :lower)
+    do: "hmac-sha512:" <> Base.encode16(:crypto.mac(:hmac, :sha512, key, payload), case: :lower)
 
-  defp sha256(term) do
-    "sha256:" <>
+  defp sha512(term) do
+    "sha512:" <>
       (term
        |> :erlang.term_to_binary([:deterministic])
-       |> then(&:crypto.hash(:sha256, &1))
+       |> then(&:crypto.hash(:sha512, &1))
        |> Base.encode16(case: :lower))
   end
 
-  defp algorithm(nil), do: "sha256"
-  defp algorithm(_key), do: "hmac-sha256"
+  defp algorithm(nil), do: "sha512"
+  defp algorithm(_key), do: "hmac-sha512"
+
+  defp sha512_hex128?(value) when is_binary(value),
+    do: Regex.match?(~r/\Asha512:[0-9a-f]{128}\z/, value)
+
+  defp sha512_hex128?(_other), do: false
+
+  defp hmac_sha512_hex128?(value) when is_binary(value),
+    do: Regex.match?(~r/\Ahmac-sha512:[0-9a-f]{128}\z/, value)
+
+  defp hmac_sha512_hex128?(_other), do: false
+
+  defp hash_equals?(a, b) when is_binary(a) and is_binary(b) and byte_size(a) == byte_size(b),
+    do: :crypto.hash_equals(a, b)
+
+  defp hash_equals?(_a, _b), do: false
 
   defp key_opt(opts) do
     case Keyword.fetch(opts, :key) do
-      {:ok, key} when is_binary(key) and byte_size(key) > 0 -> key
-      {:ok, _absent} -> nil
+      {:ok, nil} -> nil
+      {:ok, key} -> validate_configured_key!(key)
       :error -> configured_key()
+    end
+  end
+
+  defp verify_key_opt(opts) do
+    case key_opt(opts) do
+      nil ->
+        case configured_key() do
+          nil ->
+            {:ok, nil}
+
+          _configured ->
+            refuse(
+              :receipt_binding_downgraded,
+              "cannot override configured :ash_a2a, :receipt_binding_key with key: nil"
+            )
+        end
+
+      key ->
+        {:ok, key}
     end
   end
 

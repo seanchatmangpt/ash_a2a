@@ -18,6 +18,8 @@ if Code.ensure_loaded?(Plug) do
     import Plug.Conn
 
     @months ~w(Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec)
+    @cache_table :ash_a2a_card_serve_cache
+    @max_entries 128
 
     @doc """
     Sends the card `body` with `etag`, `last_modified` (an IMF-fixdate string)
@@ -71,12 +73,21 @@ if Code.ensure_loaded?(Plug) do
     defp weak_tag(tag), do: tag
 
     defp modified_since_check(conn, last_modified) do
-      with [ims | _] <- get_req_header(conn, "if-modified-since"),
-           {:ok, since} <- parse_http_date(ims),
-           {:ok, current} <- parse_http_date(last_modified) do
-        current <= since
-      else
-        _ -> false
+      case get_req_header(conn, "if-modified-since") do
+        [ims | _] ->
+          case parse_http_date(ims) do
+            {:ok, since} ->
+              case parse_http_date(last_modified) do
+                {:ok, current} -> current <= since
+                :error -> false
+              end
+
+            :error ->
+              false
+          end
+
+        [] ->
+          false
       end
     end
 
@@ -93,27 +104,35 @@ if Code.ensure_loaded?(Plug) do
     @spec parse_http_date(String.t()) :: {:ok, integer()} | :error
     def parse_http_date(value) when is_binary(value) do
       case Regex.run(
-             ~r/^\w{3}, (\d{2}) (\w{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/,
+             ~r/\A\w{3}, (\d{2}) (\w{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT\z/,
              String.trim(value)
            ) do
         [_, d, mon, y, h, mi, s] ->
-          with month when not is_nil(month) <- Enum.find_index(@months, &(&1 == mon)),
-               {day, ""} <- Integer.parse(d),
-               {year, ""} <- Integer.parse(y),
-               true <- :calendar.valid_date(year, month + 1, day) do
-            {hour, ""} = Integer.parse(h)
-            {min, ""} = Integer.parse(mi)
-            {sec, ""} = Integer.parse(s)
+          case Enum.find_index(@months, &(&1 == mon)) do
+            nil ->
+              :error
 
-            gregorian =
-              :calendar.datetime_to_gregorian_seconds({{year, month + 1, day}, {hour, min, sec}})
+            month ->
+              {day, ""} = Integer.parse(d)
+              {year, ""} = Integer.parse(y)
 
-            {:ok, gregorian - 62_167_219_200}
-          else
-            _ -> :error
+              if :calendar.valid_date(year, month + 1, day) do
+                {hour, ""} = Integer.parse(h)
+                {min, ""} = Integer.parse(mi)
+                {sec, ""} = Integer.parse(s)
+
+                gregorian =
+                  :calendar.datetime_to_gregorian_seconds(
+                    {{year, month + 1, day}, {hour, min, sec}}
+                  )
+
+                {:ok, gregorian - 62_167_219_200}
+              else
+                :error
+              end
           end
 
-        _ ->
+        nil ->
           :error
       end
     end
@@ -141,21 +160,36 @@ if Code.ensure_loaded?(Plug) do
     @spec signed_body(map(), keyword() | nil) :: binary()
     def signed_body(json, nil), do: Jason.encode!(json)
 
-    def signed_body(json, sign_with) when is_list(sign_with) do
+    def signed_body(json, sign_with) when is_list(sign_with) and sign_with != [] do
       unsigned = Jason.encode!(json)
 
       cache_key =
         {__MODULE__, :signed,
-         :crypto.hash(:sha256, [unsigned, :erlang.term_to_binary(Enum.sort(sign_with))])}
+         :crypto.hash(:sha512, [
+           unsigned,
+           :erlang.term_to_binary(Enum.sort(sign_with), [:deterministic])
+         ])}
 
-      case :persistent_term.get(cache_key, nil) do
-        nil ->
+      ensure_cache_table()
+
+      case :ets.lookup(@cache_table, cache_key) do
+        [{^cache_key, body}] ->
+          body
+
+        [] ->
           body = json |> sign(sign_with) |> Jason.encode!()
-          :persistent_term.put(cache_key, body)
-          body
+          AshA2A.Protocol.Plug.CardServe.CacheOwner.put(@cache_table, cache_key, body, @max_entries)
+      end
+    end
 
-        body ->
-          body
+    defp ensure_cache_table do
+      if :ets.whereis(@cache_table) == :undefined do
+        case AshA2A.Protocol.Plug.CardServe.CacheOwner.ensure_started(@cache_table) do
+          :ok -> :ok
+          {:error, _reason} -> raise RuntimeError, "failed to initialize agent card cache"
+        end
+      else
+        :ok
       end
     end
 
@@ -165,8 +199,9 @@ if Code.ensure_loaded?(Plug) do
     served through `signed_body/2`, such as the authenticated extended card.
     """
     @spec sign_card(map(), keyword()) :: map()
-    def sign_card(json, sign_with) when is_map(json) and is_list(sign_with),
-      do: sign(json, sign_with)
+    def sign_card(json, sign_with)
+        when is_map(json) and is_list(sign_with) and sign_with != [],
+        do: sign(json, sign_with)
 
     defp sign(json, sign_with) do
       case Keyword.fetch(sign_with, :jwk) do
@@ -189,8 +224,98 @@ if Code.ensure_loaded?(Plug) do
         {:ok, entry} ->
           AshA2A.Protocol.AgentCardSignature.attach(wire, [entry])
 
+        {:error, _reason} ->
+          raise ArgumentError, "cannot sign the agent card"
+      end
+    end
+  end
+
+  defmodule AshA2A.Protocol.Plug.CardServe.CacheOwner do
+    @moduledoc """
+    Long-lived owner of the `:ash_a2a_card_serve_cache` ETS table.
+
+    Started lazily and unlinked on first signed-card serve so HTTP request
+    process exit never drops the ETS table, and serializes bounded-cache
+    insertions with FIFO eviction at `@max_entries`.
+    """
+    use GenServer
+
+    @doc "Starts the cache owner unlinked if it is not already running."
+    @spec ensure_started(atom()) :: :ok | {:error, term()}
+    def ensure_started(table) when is_atom(table) do
+      case GenServer.start(__MODULE__, table, name: __MODULE__) do
+        {:ok, _pid} ->
+          :ok
+
+        {:error, {:already_started, pid}} ->
+          if :ets.whereis(table) == :undefined do
+            GenServer.call(pid, :ensure_ready)
+          else
+            :ok
+          end
+
         {:error, reason} ->
-          raise ArgumentError, "cannot sign the agent card: #{inspect(reason)}"
+          {:error, reason}
+      end
+    end
+
+    @doc "Inserts `body` under `key` with FIFO eviction when `table` reaches `max_entries`."
+    @spec put(atom(), term(), binary(), pos_integer()) :: binary()
+    def put(table, key, body, max_entries)
+        when is_atom(table) and is_binary(body) and is_integer(max_entries) and max_entries > 0 do
+      GenServer.call(__MODULE__, {:put, key, body, max_entries})
+    end
+
+    @impl GenServer
+    def init(table) do
+      :ets.new(table, [:named_table, :public, :set, read_concurrency: true])
+      {:ok, %{table: table, queue: :queue.new()}}
+    end
+
+    @impl GenServer
+    def handle_call(:ensure_ready, _from, %{table: table} = state) do
+      if :ets.whereis(table) == :undefined do
+        :ets.new(table, [:named_table, :public, :set, read_concurrency: true])
+        {:reply, :ok, %{state | queue: :queue.new()}}
+      else
+        {:reply, :ok, state}
+      end
+    end
+
+    @impl GenServer
+    def handle_call({:put, key, body, max_entries}, _from, %{table: table, queue: queue} = state) do
+      queue =
+        if :ets.whereis(table) == :undefined do
+          :ets.new(table, [:named_table, :public, :set, read_concurrency: true])
+          :queue.new()
+        else
+          queue
+        end
+
+      case :ets.lookup(table, key) do
+        [{^key, existing}] ->
+          {:reply, existing, %{state | queue: queue}}
+
+        [] ->
+          queue = evict_to_capacity(table, queue, max_entries)
+          :ets.insert(table, {key, body})
+          {:reply, body, %{state | queue: :queue.in(key, queue)}}
+      end
+    end
+
+    defp evict_to_capacity(table, queue, max_entries) do
+      if :ets.info(table, :size) >= max_entries do
+        case :queue.out(queue) do
+          {{:value, oldest_key}, rest} ->
+            :ets.delete(table, oldest_key)
+            evict_to_capacity(table, rest, max_entries)
+
+          {:empty, empty} ->
+            :ets.delete_all_objects(table)
+            empty
+        end
+      else
+        queue
       end
     end
   end

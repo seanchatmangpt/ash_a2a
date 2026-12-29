@@ -308,7 +308,10 @@ defmodule AshA2A.ReceiptOutbox do
           _ = File.rm(Path.join(dir(), filename))
           migrated
 
-        _other ->
+        {:ok, %Receipt{}} ->
+          migrated
+
+        {:error, _reason} ->
           migrated
       end
     end)

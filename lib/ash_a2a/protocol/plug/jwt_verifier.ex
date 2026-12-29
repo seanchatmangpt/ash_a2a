@@ -89,7 +89,7 @@ if Code.ensure_loaded?(Plug) and Code.ensure_loaded?(Joken) do
         audience: Keyword.get(opts, :audience),
         required_claims: Keyword.get(opts, :required_claims, ["sub"]),
         clock_skew: Keyword.get(opts, :clock_skew, 60),
-        require_exp: Keyword.get(opts, :require_exp, true),
+        require_exp: Keyword.get(opts, :require_exp) != false,
         jwks: Keyword.get(opts, :jwks),
         oidc_issuer: Keyword.get(opts, :oidc_issuer),
         jwks_ttl: Keyword.get(opts, :jwks_ttl, 300)
@@ -138,19 +138,19 @@ if Code.ensure_loaded?(Plug) and Code.ensure_loaded?(Joken) do
           [
             jwks: jwks,
             algorithms: "RS256",
-            required_claims: config.required_claims,
-            clock_skew: config.clock_skew,
-            require_exp: Map.get(config, :require_exp, true)
+            required_claims: Map.get(config, :required_claims, ["sub"]),
+            clock_skew: Map.get(config, :clock_skew, 60),
+            require_exp: Map.get(config, :require_exp) != false
           ]
-          |> maybe_put(:issuer, config.issuer || Map.get(config, :oidc_issuer))
-          |> maybe_put(:audience, config.audience)
+          |> maybe_put(:issuer, Map.get(config, :issuer) || Map.get(config, :oidc_issuer))
+          |> maybe_put(:audience, Map.get(config, :audience))
 
         case SecurityValidators.verify_jwt(token, cfg) do
           {:ok, claims} -> {:ok, claims}
-          {:error, %{detail: detail}} -> {:error, "RS256 verification failed: #{inspect(detail)}"}
+          {:error, %{detail: _}} -> {:error, "RS256 verification failed"}
         end
       else
-        {:error, %{detail: detail}} -> {:error, "JWKS unavailable: #{inspect(detail)}"}
+        {:error, %{detail: _}} -> {:error, "JWKS unavailable"}
       end
     end
 
@@ -163,6 +163,8 @@ if Code.ensure_loaded?(Plug) and Code.ensure_loaded?(Joken) do
         {:ok, claims}
       end
     end
+
+    def verify(_config, _token), do: {:error, "invalid JWT format"}
 
     defp maybe_put(kw, _key, nil), do: kw
     defp maybe_put(kw, key, value), do: Keyword.put(kw, key, value)
@@ -179,26 +181,38 @@ if Code.ensure_loaded?(Plug) and Code.ensure_loaded?(Joken) do
     end
 
     defp verify_algorithm(header, config) do
+      expected_alg = Map.get(config, :algorithm, "HS256")
+
       case Map.get(header, "alg") do
-        nil ->
+        alg when not is_binary(alg) ->
           {:error, "invalid JWT format"}
 
-        alg when alg == config.algorithm ->
+        ^expected_alg ->
           :ok
 
         alg ->
-          {:error, "algorithm mismatch: expected #{config.algorithm}, got #{alg}"}
+          {:error, "algorithm mismatch: expected #{expected_alg}, got #{alg}"}
       end
     end
 
-    defp build_signer(%{secret: nil}),
-      do: {:error, "no secret key configured for HMAC verification"}
+    defp build_signer(config) do
+      algorithm = Map.get(config, :algorithm, "HS256")
+      secret = Map.get(config, :secret)
 
-    defp build_signer(%{algorithm: "HS256", secret: secret}),
-      do: {:ok, Joken.Signer.create("HS256", secret)}
+      case {algorithm, secret} do
+        {_alg, s} when s in [nil, ""] ->
+          {:error, "no secret key configured for HMAC verification"}
 
-    defp build_signer(%{algorithm: algorithm}),
-      do: {:error, "unsupported algorithm: #{algorithm}"}
+        {"HS256", s} when is_binary(s) ->
+          {:ok, Joken.Signer.create("HS256", s)}
+
+        {"HS256", _s} ->
+          {:error, "no secret key configured for HMAC verification"}
+
+        {alg, _s} ->
+          {:error, "unsupported algorithm: #{alg}"}
+      end
+    end
 
     defp verify_signature(token, signer) do
       case Joken.verify(token, signer) do
@@ -210,18 +224,28 @@ if Code.ensure_loaded?(Plug) and Code.ensure_loaded?(Joken) do
     # -- Claims (not security-sensitive crypto) ---------------------------------
 
     defp validate_claims(claims, config) do
-      with :ok <- validate_required_claims(claims, config.required_claims),
-           :ok <- validate_issuer(claims, config.issuer),
-           :ok <- validate_audience(claims, config.audience),
+      clock_skew = Map.get(config, :clock_skew, 60)
+
+      with :ok <- validate_required_claims(claims, Map.get(config, :required_claims, ["sub"])),
+           :ok <- validate_issuer(claims, Map.get(config, :issuer)),
+           :ok <- validate_audience(claims, Map.get(config, :audience)),
            :ok <-
-             validate_expiration(claims, config.clock_skew, Map.get(config, :require_exp, true)),
-           :ok <- validate_not_before(claims, config.clock_skew) do
+             validate_expiration(claims, clock_skew, Map.get(config, :require_exp) != false),
+           :ok <- validate_not_before(claims, clock_skew) do
         :ok
       end
     end
 
     defp validate_required_claims(claims, required) do
-      missing = Enum.reject(required, &Map.has_key?(claims, &1))
+      missing =
+        Enum.reject(required, fn claim ->
+          case Map.fetch(claims, claim) do
+            {:ok, nil} -> false
+            {:ok, val} when is_binary(val) -> String.trim(val) != ""
+            {:ok, _val} -> true
+            :error -> false
+          end
+        end)
 
       case missing do
         [] -> :ok
@@ -234,7 +258,7 @@ if Code.ensure_loaded?(Plug) and Code.ensure_loaded?(Joken) do
     defp validate_issuer(claims, expected_issuer) do
       case Map.get(claims, "iss") do
         ^expected_issuer -> :ok
-        actual -> {:error, "issuer mismatch: expected #{expected_issuer}, got #{inspect(actual)}"}
+        _ -> {:error, "issuer mismatch"}
       end
     end
 
@@ -249,18 +273,18 @@ if Code.ensure_loaded?(Plug) and Code.ensure_loaded?(Joken) do
           if expected_audience in audiences do
             :ok
           else
-            {:error, "audience mismatch: #{expected_audience} not in #{inspect(audiences)}"}
+            {:error, "audience mismatch"}
           end
 
-        actual ->
-          {:error, "audience mismatch: expected #{expected_audience}, got #{inspect(actual)}"}
+        _ ->
+          {:error, "audience mismatch"}
       end
     end
 
     defp validate_expiration(claims, clock_skew, require_exp) do
       case Map.get(claims, "exp") do
         nil ->
-          if require_exp, do: {:error, "missing required claims: exp"}, else: :ok
+          if require_exp != false, do: {:error, "missing required claims: exp"}, else: :ok
 
         exp when is_number(exp) ->
           now = System.system_time(:second)

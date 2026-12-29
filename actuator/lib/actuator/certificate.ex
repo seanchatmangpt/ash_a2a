@@ -43,7 +43,7 @@ defmodule Actuator.Certificate do
          true <- ints?(m),
          true <-
            Enum.all?(~w(effect_digest principal audience), &(is_binary(m[&1]) and m[&1] != "")),
-         true <- Regex.match?(~r/\Asha256:[0-9a-f]{64}\z/, m["effect_digest"]),
+         true <- Regex.match?(~r/\Asha512:[0-9a-f]{128}\z/, m["effect_digest"]),
          {:ok, sigs} <- sigs(m["signatures"]) do
       {:ok,
        %__MODULE__{
@@ -59,7 +59,8 @@ defmodule Actuator.Certificate do
          signatures: sigs
        }}
     else
-      _ -> {:error, :malformed_certificate}
+      {:error, _reason} -> {:error, :malformed_certificate}
+      false -> {:error, :malformed_certificate}
     end
   end
 
@@ -79,7 +80,8 @@ defmodule Actuator.Certificate do
            {:ok, raw} <- Envelope.b64(s["signature"]) do
         {:cont, {:ok, [%{kid: s["kid"], alg: s["alg"], nonce: s["nonce"], signature: raw} | acc]}}
       else
-        _ -> {:halt, :error}
+        false -> {:halt, :error}
+        :error -> {:halt, :error}
       end
     end)
     |> case do

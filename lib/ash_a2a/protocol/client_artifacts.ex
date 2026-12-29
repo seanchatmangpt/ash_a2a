@@ -82,21 +82,40 @@ defmodule AshA2A.Protocol.ClientArtifacts do
 
   defp do_decode(updates) do
     Enum.reduce_while(updates, {:ok, []}, fn update, {:ok, acc} ->
-      with %{} <- update,
-           %{} = artifact_map <- update["artifact"],
-           last_chunk when last_chunk in [true, false, nil] <- update["lastChunk"],
-           {:ok, artifact} <- AshA2A.Protocol.JSON.decode(artifact_map, :artifact) do
-        {:cont, {:ok, [{artifact, update["append"] == true, last_chunk} | acc]}}
-      else
+      case decode_update(update) do
+        {:ok, entry} -> {:cont, {:ok, [entry | acc]}}
         {:error, _} = error -> {:halt, error}
-        _ -> {:halt, {:error, :invalid_artifact_update}}
       end
     end)
     |> case do
       {:ok, acc} -> {:ok, Enum.reverse(acc)}
-      error -> error
+      {:error, _} = error -> error
     end
   end
+
+  defp decode_update(%{} = update) do
+    case update["artifact"] do
+      %{} = artifact_map ->
+        decode_artifact(artifact_map, update["lastChunk"], update["append"] == true)
+
+      _invalid ->
+        {:error, :invalid_artifact_update}
+    end
+  end
+
+  defp decode_update(_invalid), do: {:error, :invalid_artifact_update}
+
+  defp decode_artifact(artifact_map, last_chunk, append?)
+       when last_chunk in [true, false, nil] do
+    case AshA2A.Protocol.JSON.decode(artifact_map, :artifact) do
+      {:ok, artifact} -> {:ok, {artifact, append?, last_chunk}}
+      {:error, _} = error -> error
+      _other -> {:error, :invalid_artifact_update}
+    end
+  end
+
+  defp decode_artifact(_artifact_map, _last_chunk, _append?),
+    do: {:error, :invalid_artifact_update}
 
   @doc """
   Applies decoded updates to `task` in list order. The artifact is stamped

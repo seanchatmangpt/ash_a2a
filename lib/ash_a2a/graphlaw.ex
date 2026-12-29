@@ -23,7 +23,7 @@ defmodule AshA2A.GraphLaw do
   See `docs/explanation/graphlaw-wasm-integration.md`.
   """
 
-  @artifact "praxis_graphlaw.wasm"
+  @artifact "graphlaw.wasm"
   @manifest "MANIFEST.json"
   @host "host/graphlaw_host.mjs"
 
@@ -46,12 +46,12 @@ defmodule AshA2A.GraphLaw do
   @spec wasm_path() :: String.t()
   def wasm_path, do: Path.join(dir(), @artifact)
 
-  @env_var "PRAXIS_GRAPHLAW_WASM"
+  @env_var "GRAPHLAW_WASM"
 
   @doc """
   The one wasm path resolver. Order: `opts[:wasm_path]`, then
   `config :ash_a2a, :graphlaw_wasm_path`, then the single env var
-  `PRAXIS_GRAPHLAW_WASM`, then the vendored artifact. Blank values are
+  `GRAPHLAW_WASM`, then the vendored artifact. Blank values are
   skipped; the file's existence is checked:
   `{:error, %{code: :graphlaw_wasm_missing, path: path}}` if absent.
   """
@@ -102,28 +102,35 @@ defmodule AshA2A.GraphLaw do
   """
   @spec fence(String.t()) :: :ok | {:error, map()}
   def fence(fun) when is_binary(fun) do
-    corpus = corpus()
-
-    if fun in corpus do
-      :ok
-    else
-      {:error, %{code: :graphlaw_out_of_corpus, function: fun, corpus: corpus}}
+    with {:ok, corpus} <- load_corpus() do
+      if fun in corpus do
+        :ok
+      else
+        {:error, %{code: :graphlaw_out_of_corpus, function: fun, corpus: corpus}}
+      end
     end
   end
 
   @doc false
   @spec corpus() :: [String.t()]
   def corpus do
-    case AshA2A.GraphLaw.ConformanceVectors.vectors() do
-      {:ok, vectors} ->
+    case load_corpus() do
+      {:ok, corpus} -> corpus
+      {:error, _} -> []
+    end
+  end
+
+  @spec load_corpus() :: {:ok, [String.t()]} | {:error, map()}
+  defp load_corpus do
+    with {:ok, vectors} <- AshA2A.GraphLaw.ConformanceVectors.vectors() do
+      corpus =
         vectors
         |> Enum.map(& &1["fn"])
         |> Enum.filter(&is_binary/1)
         |> Enum.uniq()
         |> Enum.sort()
 
-      {:error, _} ->
-        []
+      {:ok, corpus}
     end
   end
 end

@@ -5,7 +5,7 @@
 defmodule AshA2A.MixProject do
   use Mix.Project
 
-  @version "26.12.1"
+  @version "26.12.29"
 
   # Whole-suite line-coverage floor, enforced by `mix test.all --cover`.
   @coverage_threshold 75
@@ -385,53 +385,27 @@ defmodule AshA2A.MixProject do
   end
 
   # Sibling-checkout override for cross-repo development: with
-  # `ASH_A2A_LOCAL_DEPS=1`, :ash_graphlaw and :ash_pplan resolve from
-  # ../ash_graphlaw and ../ash_pplan instead of Hex. Versions are unchanged.
-  defp local_deps?, do: System.get_env("ASH_A2A_LOCAL_DEPS") == "1"
-
+  # `ASH_A2A_LOCAL_DEPS=1` resolves sibling packages from ../<repo> instead of Hex.
   # Publish order: graphlaw_ex -> ash_r2rml -> ash_a2a.
-  defp ash_graphlaw_dep do
-    if local_deps?(),
-      # SWAP_TO_HEX_ON_RELEASE
-      do: {:ash_graphlaw, path: "../ash_graphlaw"},
-      else: {:ash_graphlaw, "~> 26.10"}
+  defp sibling_deps("1") do
+    [
+      {:ash_graphlaw, path: "../ash_graphlaw"},
+      {:ash_pplan, path: "../ash_pplan", optional: true},
+      {:ash_r2rml, path: "../ash_r2rml", optional: true, override: true},
+      {:ash_ex4pm, path: "../ash_ex4pm"},
+      {:ex4pm, path: "../ex4pm", override: true},
+      {:pm4exunit, path: "../pm4exunit", only: :test}
+    ]
   end
 
-  defp ash_pplan_dep do
-    if local_deps?(),
-      # SWAP_TO_HEX_ON_RELEASE
-      do: {:ash_pplan, path: "../ash_pplan", optional: true},
-      else: {:ash_pplan, "~> 26.11", optional: true}
-  end
-
-  # Optional (see the deps/0 note: lib/ reaches AshR2RML only through
-  # Code.ensure_loaded?/1). Path form only under ASH_A2A_LOCAL_DEPS=1.
-  defp ash_r2rml_dep do
-    if local_deps?(),
-      # SWAP_TO_HEX_ON_RELEASE: path form only under ASH_A2A_LOCAL_DEPS=1 (ash_r2rml 26.11.x
-      # unreleased); override: true lets the sibling path win over Hex requirers. Drop override
-      # with the path.
-      do: {:ash_r2rml, path: "../ash_r2rml", optional: true, override: true},
-      else: {:ash_r2rml, "~> 26.11", optional: true}
-  end
-
-  # ash_ex4pm requires ex4pm == 26.11.10 via a path dep; a dependency's own
-  # `override: true` is ignored by Mix, so the root must declare it.
-  defp ash_ex4pm_deps do
-    if local_deps?(),
-      # SWAP_TO_HEX_ON_RELEASE: path form only under ASH_A2A_LOCAL_DEPS=1
-      do: [
-        {:ash_ex4pm, path: "../ash_ex4pm"},
-        {:ex4pm, path: "../ex4pm", override: true}
-      ],
-      else: [{:ash_ex4pm, "~> 26.10"}]
-  end
-
-  defp pm4exunit_dep do
-    if local_deps?(),
-      # SWAP_TO_HEX_ON_RELEASE: path form only under ASH_A2A_LOCAL_DEPS=1
-      do: {:pm4exunit, path: "../pm4exunit", only: :test},
-      else: {:pm4exunit, "~> 26.11", only: :test}
+  defp sibling_deps(_) do
+    [
+      {:ash_graphlaw, "~> 26.10"},
+      {:ash_pplan, "~> 26.11", optional: true},
+      {:ash_r2rml, "~> 26.11", optional: true},
+      {:ash_ex4pm, "~> 26.10"},
+      {:pm4exunit, "~> 26.11", only: :test}
+    ]
   end
 
   defp deps do
@@ -460,7 +434,6 @@ defmodule AshA2A.MixProject do
       # Dev only: its transitive Rustler/RocksDB NIF needs a Rust toolchain
       # and libclang, and nothing in lib/ or test/ references it.
       {:ggen_igniter, "~> 26.9", only: :dev},
-      ash_graphlaw_dep(),
       {:ash_affidavit, "~> 26.10"},
       # HTTP client used by AshA2A.Telemetry.OcelForwarder.
       {:req, "~> 0.5"},
@@ -473,8 +446,6 @@ defmodule AshA2A.MixProject do
       # fixtures and the simulation server's resource (AshA2A.Sim.Note) carry
       # policies.
       {:simple_sat, "~> 0.1 and >= 0.1.1", optional: true},
-      ash_pplan_dep(),
-      pm4exunit_dep(),
       # Mutation testing (`mix muzak.sec`); needs :test because its oracle is
       # the ExUnit suite. Compatibility shims live in `.muzak.exs`.
       {:muzak, "~> 1.1", only: :test, runtime: false},
@@ -484,7 +455,6 @@ defmodule AshA2A.MixProject do
       # (AshA2A.SemanticProjection, AshA2A.CallbackRegistry). A required dep
       # pulled :sparql, :json_ld and :sparql_client into every consumer's prod
       # closure, against the rule stated at `{:rdf, ...}` below.
-      ash_r2rml_dep(),
       # Required in the prod closure by :phoenix, :ash_json_api and
       # :open_api_spex, so it cannot be `only: :test`.
       {:plug, "~> 1.16"},
@@ -533,6 +503,6 @@ defmodule AshA2A.MixProject do
       # `mix check` gate stages.
       {:credo, "~> 1.7", only: :dev, runtime: false},
       {:sobelow, "~> 0.13", only: :dev, runtime: false}
-    ] ++ ash_ex4pm_deps()
+    ] ++ sibling_deps(System.get_env("ASH_A2A_LOCAL_DEPS"))
   end
 end

@@ -522,5 +522,5 @@ defmodule AshA2A.Protocol.JSONRPC.Error do
   end
 
   defp stringify(detail) when is_binary(detail), do: detail
-  defp stringify(detail), do: inspect(detail)
+  defp stringify(detail), do: inspect(AshA2A.Transport.SafeError.redact(detail))
 end

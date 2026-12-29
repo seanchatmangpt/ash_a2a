@@ -15,9 +15,9 @@ defmodule AshA2A.Semantic.WorkEnvelope do
   alias AshA2A.Semantic.CanonicalGraph
 
   @schema "gall.semantic-work/1"
-  @sha ~r/^[0-9a-f]{40}$/
-  @graph_digest ~r/^sha256:[0-9a-f]{64}$/
-  @repository_identity ~r/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+  @sha ~r/\A[0-9a-f]{40}\z/
+  @graph_digest ~r/\Asha256:[0-9a-f]{64}\z/
+  @repository_identity ~r/\A[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\z/
 
   @doc """
   Binds an authority-free checkpoint descriptor to the canonical Turtle graph.
@@ -35,7 +35,9 @@ defmodule AshA2A.Semantic.WorkEnvelope do
          :ok <- require_match(descriptor, "base_sha", @sha),
          :ok <- require_match(descriptor, "graph_digest", @graph_digest),
          :ok <- require_equal(descriptor, "graph_digest", observed_digest),
-         :ok <- capability_separation(descriptor) do
+         {:ok, required_capabilities} <- capabilities(descriptor, "required_capabilities"),
+         {:ok, forbidden_capabilities} <- capabilities(descriptor, "forbidden_capabilities"),
+         :ok <- capability_separation(required_capabilities, forbidden_capabilities) do
       {:ok,
        %{
          "schema" => @schema,
@@ -48,8 +50,8 @@ defmodule AshA2A.Semantic.WorkEnvelope do
          "canonicalization" => CanonicalGraph.algorithm_id(),
          "goal" => fetch(descriptor, "goal"),
          "verifier_suite" => fetch(descriptor, "verifier_suite"),
-         "required_capabilities" => capabilities(descriptor, "required_capabilities"),
-         "forbidden_capabilities" => capabilities(descriptor, "forbidden_capabilities"),
+         "required_capabilities" => required_capabilities,
+         "forbidden_capabilities" => forbidden_capabilities,
          "standing" => fetch(descriptor, "standing") || "UNKNOWN"
        }}
     end
@@ -121,11 +123,11 @@ defmodule AshA2A.Semantic.WorkEnvelope do
 
   def receipt(_, _), do: {:error, %{code: :refused_unbound_checkpoint}}
 
-  defp capability_separation(descriptor) do
-    required = MapSet.new(capabilities(descriptor, "required_capabilities"))
-    forbidden = MapSet.new(capabilities(descriptor, "forbidden_capabilities"))
+  defp capability_separation(required_list, forbidden_list) do
+    required = MapSet.new(required_list)
+    forbidden = MapSet.new(forbidden_list)
 
-    case MapSet.intersection(required, forbidden) |> MapSet.to_list() do
+    case MapSet.intersection(required, forbidden) |> MapSet.to_list() |> Enum.sort() do
       [] -> :ok
       overlap -> {:error, %{code: :refused_capability_contradiction, capabilities: overlap}}
     end
@@ -133,8 +135,16 @@ defmodule AshA2A.Semantic.WorkEnvelope do
 
   defp capabilities(map, key) do
     case fetch(map, key) do
-      list when is_list(list) -> Enum.map(list, &to_string/1)
-      _ -> []
+      nil ->
+        {:ok, []}
+
+      list when is_list(list) ->
+        if Enum.all?(list, &is_binary/1),
+          do: {:ok, list},
+          else: {:error, %{code: :refused_invalid_semantic_field, field: key}}
+
+      _ ->
+        {:error, %{code: :refused_invalid_semantic_field, field: key}}
     end
   end
 
@@ -183,7 +193,11 @@ defmodule AshA2A.Semantic.WorkEnvelope do
   end
 
   defp fetch(map, key) do
-    Map.get(map, key) || atom_key(map, key)
+    case Map.fetch(map, key) do
+      {:ok, nil} -> atom_key(map, key)
+      {:ok, value} -> value
+      :error -> atom_key(map, key)
+    end
   end
 
   defp atom_key(map, key) do

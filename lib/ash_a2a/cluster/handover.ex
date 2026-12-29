@@ -47,10 +47,12 @@ defmodule AshA2A.Cluster.Handover do
   @doc """
   Emits a cluster handover event for `task_id`.
 
-  Always `:ok`; telemetry fires unconditionally, PubSub broadcasts only when
-  `config :ash_a2a, :cluster_pubsub` is set.
+  Telemetry fires unconditionally; PubSub broadcasts only when
+  `config :ash_a2a, :cluster_pubsub` is set. Returns `:ok` when unset or when
+  the broadcast succeeds, and logs a warning plus returns `{:error, reason}` on
+  malformed `:cluster_pubsub` configuration or broadcast failure.
   """
-  @spec emit(String.t(), keyword()) :: :ok
+  @spec emit(String.t(), keyword()) :: :ok | {:error, term()}
   def emit(task_id, meta \\ []) when is_binary(task_id) do
     event =
       %{
@@ -62,43 +64,51 @@ defmodule AshA2A.Cluster.Handover do
 
     :telemetry.execute([:ash_a2a, :cluster, :handover], %{count: 1}, event)
 
-    # Config parsing is outside the guard: a malformed config is a programming
-    # error and must surface; only the broadcast itself is best-effort.
-    target = pubsub()
-
-    # A missing/stopped PubSub must never fail the checkpoint path.
-    case broadcast_handover(target, event) do
-      :ok -> :ok
-      {:error, _reason} -> :ok
+    case pubsub() do
+      {:ok, nil} -> :ok
+      {:ok, target} -> broadcast_handover(target, event)
+      {:error, _reason} = error -> error
     end
   end
 
   defp broadcast_handover({pubsub_name, topic}, event)
-       when is_atom(pubsub_name) and pubsub_name != nil do
+       when is_atom(pubsub_name) and pubsub_name not in [nil, true, false] and
+              is_binary(topic) and byte_size(topic) > 0 do
     try do
-      Phoenix.PubSub.broadcast(pubsub_name, topic, {:ash_a2a_cluster_handover, event})
+      case Phoenix.PubSub.broadcast(pubsub_name, topic, {:ash_a2a_cluster_handover, event}) do
+        :ok -> :ok
+        {:error, reason} -> log_broadcast_failure(pubsub_name, topic, reason)
+      end
     rescue
       error ->
-        reason = Exception.message(error)
-
-        Logger.warning(
-          "ash_a2a handover broadcast to #{inspect(pubsub_name)}/#{inspect(topic)} failed: #{reason}"
-        )
-
-        {:error, {:broadcast_failed, reason}}
+        log_broadcast_failure(pubsub_name, topic, error.__struct__)
     catch
       kind, value ->
-        reason = {kind, value}
-
-        Logger.warning(
-          "ash_a2a handover broadcast to #{inspect(pubsub_name)}/#{inspect(topic)} #{kind}: #{inspect(value)}"
-        )
-
-        {:error, {:broadcast_failed, reason}}
+        log_broadcast_failure(pubsub_name, topic, {kind, value_shape_tag(value)})
     end
   end
 
-  defp broadcast_handover(_target, _event), do: :ok
+  defp broadcast_handover(nil, _event), do: :ok
+
+  defp broadcast_handover(target, _event) do
+    tag = value_shape_tag(target)
+
+    Logger.warning(
+      "ash_a2a handover broadcast skipped: invalid PubSub target (#{inspect(tag)})"
+    )
+
+    {:error, {:invalid_cluster_pubsub, tag}}
+  end
+
+  defp log_broadcast_failure(pubsub_name, topic, reason) do
+    tag = reason_tag(reason)
+
+    Logger.warning(
+      "ash_a2a handover broadcast to #{inspect(pubsub_name)}/#{inspect(topic)} failed: #{inspect(tag)}"
+    )
+
+    {:error, {:broadcast_failed, tag}}
+  end
 
   @doc """
   Every durably checkpointed (suspended, adoptable) task in `store`.
@@ -318,11 +328,12 @@ defmodule AshA2A.Cluster.Handover do
           {:ok, %{task_id: String.t(), result: term()}} | {:error, map()}
   def rehydrate_one(store, %Task{} = task, resume_fun, opts \\ [])
       when is_function(resume_fun, 2) do
-    ttl = Keyword.get(opts, :claim_ttl_ms, @default_claim_ttl_ms)
+    ttl = positive_int!(opts, :claim_ttl_ms, @default_claim_ttl_ms)
     # Budgets only; each deadline is stamped when its phase starts.
-    release_budget = Keyword.get(opts, :release_deadline_ms, @release_deadline_ms)
-    max_failures = Keyword.get(opts, :max_renew_failures, @max_renew_failures)
-    max_lock_misses = Keyword.get(opts, :max_lock_unavailable, @max_lock_unavailable)
+    release_budget = positive_int!(opts, :release_deadline_ms, @release_deadline_ms)
+    completion_budget = positive_int!(opts, :completion_deadline_ms, @completion_deadline_ms)
+    max_failures = positive_int!(opts, :max_renew_failures, @max_renew_failures)
+    max_lock_misses = positive_int!(opts, :max_lock_unavailable, @max_lock_unavailable)
 
     renew_lock_retries = positive_int!(opts, :renew_lock_retries, @lock_retries)
     resume_timeout = positive_int!(opts, :resume_timeout_ms, @default_resume_timeout_ms)
@@ -333,9 +344,8 @@ defmodule AshA2A.Cluster.Handover do
         store,
         task,
         resume_fun,
-        opts,
-        {ttl, release_budget, max_failures, max_lock_misses, renew_lock_retries, resume_timeout,
-         store_timeout}
+        {ttl, release_budget, completion_budget, max_failures, max_lock_misses,
+         renew_lock_retries, resume_timeout, store_timeout}
       )
     end)
   end
@@ -370,9 +380,8 @@ defmodule AshA2A.Cluster.Handover do
          store,
          task,
          resume_fun,
-         opts,
-         {ttl, release_budget, max_failures, max_lock_misses, renew_lock_retries, resume_timeout,
-          store_timeout}
+         {ttl, release_budget, completion_budget, max_failures, max_lock_misses,
+          renew_lock_retries, resume_timeout, store_timeout}
        ) do
     case claim(store, task.id, ttl) do
       {:ok, claimed} ->
@@ -395,8 +404,7 @@ defmodule AshA2A.Cluster.Handover do
             # The completed task is rebuilt inside the lock from the CURRENT
             # stored task (never the claim-time snapshot), fenced on claim ref
             # and generation, so concurrent writes are not lost.
-            completion_deadline =
-              deadline(Keyword.get(opts, :completion_deadline_ms, @completion_deadline_ms))
+            completion_deadline = deadline(completion_budget)
 
             case complete_fenced(store, claimed, envelope, result, completion_deadline) do
               :ok ->
@@ -489,7 +497,7 @@ defmodule AshA2A.Cluster.Handover do
   # `resume_fun` is NOT called. Otherwise the effect runs and its marker is
   # written through the store before returning.
   defp run_effect(store, claimed, envelope, resume_fun, budget_ms, resume_timeout) do
-    claim_map = Map.get(claimed.metadata, @claim_key, %{})
+    claim_map = Map.get(claimed.metadata || %{}, @claim_key) || %{}
 
     if Map.get(claim_map, "effect_done") == true do
       {:ok, Map.get(claim_map, "effect_result")}
@@ -515,18 +523,22 @@ defmodule AshA2A.Cluster.Handover do
     outcome =
       locked_until(claimed.id, deadline_ms, fn ->
         with {:ok, current} <- store_get(store_mod, store_ref, claimed.id),
-             true <- claim_ref(current) == claim_ref(claimed),
-             false <- Task.terminal?(current) do
+             true <- claim_ref_matches?(current, claimed),
+             false <- Task.terminal?(current),
+             {:ok, next_gen} <- next_epoch(current) do
+          metadata = current.metadata || %{}
+
           marked =
-            current.metadata
-            |> Map.get(@claim_key, %{})
+            (Map.get(metadata, @claim_key) || %{})
             |> Map.merge(%{"effect_done" => true, "effect_result" => result})
 
-          store_put(
-            store_mod,
-            store_ref,
-            %{current | metadata: Map.put(current.metadata, @claim_key, marked)}
-          )
+          updated = %{
+            current
+            | generation: next_gen,
+              metadata: Map.put(metadata, @claim_key, marked)
+          }
+
+          store_put_cas(store_mod, store_ref, current, updated)
         else
           false -> {:error, {:handover, :claim_lost}}
           true -> {:error, :terminal_immutable}
@@ -545,19 +557,23 @@ defmodule AshA2A.Cluster.Handover do
     locked(task_id, fn ->
       with {:ok, current} <- store_get(store_mod, store_ref, task_id),
            true <- Checkpoint.checkpointed?(current) and not Task.terminal?(current),
-           :ok <- claim_free(current) do
+           :ok <- valid_checkpoint_generation(current),
+           :ok <- claim_free(current),
+           {:ok, next_gen} <- next_epoch(current) do
         # An expired prior claim may carry the effect-done marker: keep it so
         # the new owner only completes, never re-runs the effect.
+        metadata = current.metadata || %{}
+
         carried =
-          current.metadata
-          |> Map.get(@claim_key, %{})
+          (Map.get(metadata, @claim_key) || %{})
           |> Map.take(["effect_done", "effect_result"])
 
         claimed = %{
           current
-          | metadata:
+          | generation: next_gen,
+            metadata:
               Map.put(
-                current.metadata,
+                metadata,
                 @claim_key,
                 Map.merge(carried, %{
                   "node" => node(),
@@ -567,19 +583,19 @@ defmodule AshA2A.Cluster.Handover do
               )
         }
 
-        case store_put(store_mod, store_ref, claimed) do
+        case store_put_cas(store_mod, store_ref, current, claimed) do
           :ok ->
             {:ok, claimed}
 
-          # The put may have landed after the bounded caller gave up: one
-          # fenced fetch (still under the lock) tells us whether our ref won.
-          {:error, {:store_timeout, :put}} = timeout ->
+          {:error, {:store_timeout, :put}} ->
             case store_get(store_mod, store_ref, task_id) do
-              {:ok, stored} ->
-                if claim_ref(stored) == claim_ref(claimed), do: {:ok, stored}, else: timeout
+              {:ok, fetched} ->
+                if claim_ref_matches?(fetched, claimed),
+                  do: {:ok, claimed},
+                  else: {:error, {:store_timeout, :put}}
 
-              {:error, _} ->
-                timeout
+              _other ->
+                {:error, {:store_timeout, :put}}
             end
 
           {:error, _} = error ->
@@ -593,6 +609,16 @@ defmodule AshA2A.Cluster.Handover do
     end)
   end
 
+  defp valid_checkpoint_generation(%Task{} = task) do
+    gen = Checkpoint.generation(task)
+
+    if is_integer(gen) and gen >= 1 do
+      :ok
+    else
+      {:error, {:handover, :invalid_generation}}
+    end
+  end
+
   defp start_lease_renewer(
          store,
          task_id,
@@ -604,24 +630,26 @@ defmodule AshA2A.Cluster.Handover do
     interval = max(div(ttl, 3), 50)
     parent = self()
 
-    spawn(fn ->
+    spawn_monitor(fn ->
       Process.put(@store_timeout_key, store_timeout)
       parent_mref = Process.monitor(parent)
 
-      lease_renew_loop(
-        %{
-          store: store,
-          task_id: task_id,
-          ref: ref,
-          ttl: ttl,
-          interval: interval,
-          parent_mref: parent_mref,
-          max_failures: max_failures,
-          max_lock_misses: max_lock_misses,
-          lock_retries: retries
-        },
-        {0, 0}
-      )
+      if Process.alive?(parent) do
+        lease_renew_loop(
+          %{
+            store: store,
+            task_id: task_id,
+            ref: ref,
+            ttl: ttl,
+            interval: interval,
+            parent_mref: parent_mref,
+            max_failures: max_failures,
+            max_lock_misses: max_lock_misses,
+            lock_retries: retries
+          },
+          {0, 0}
+        )
+      end
     end)
   end
 
@@ -629,21 +657,35 @@ defmodule AshA2A.Cluster.Handover do
 
   defp stop_lease_renewer(nil), do: :ok
 
+  defp stop_lease_renewer({pid, mref}) when is_pid(pid) and is_reference(mref) do
+    if Process.alive?(pid) do
+      await_renewer_stop(pid, mref)
+    end
+
+    Process.demonitor(mref, [:flush])
+    :ok
+  end
+
   defp stop_lease_renewer(pid) when is_pid(pid) do
     if Process.alive?(pid) do
       mref = Process.monitor(pid)
-      send(pid, :stop_renewer)
-
-      receive do
-        {:DOWN, ^mref, :process, ^pid, _reason} -> :ok
-      after
-        500 ->
-          Process.exit(pid, :kill)
-          Process.demonitor(mref, [:flush])
-      end
+      await_renewer_stop(pid, mref)
+      Process.demonitor(mref, [:flush])
     end
 
     :ok
+  end
+
+  defp await_renewer_stop(pid, mref) do
+    send(pid, :stop_renewer)
+
+    receive do
+      {:DOWN, ^mref, :process, ^pid, _reason} -> :ok
+    after
+      500 ->
+        Process.exit(pid, :kill)
+        :ok
+    end
   end
 
   # A lost claim ends the lease. A momentarily unavailable lock is contention,
@@ -672,12 +714,14 @@ defmodule AshA2A.Cluster.Handover do
             # Only exits from the lock/store layer count as store failures;
             # logic errors in this module are not caught (let it crash).
             :exit, value ->
+              tag = value_shape_tag(value)
+
               Logger.error(
                 "ash_a2a handover lease renewal for #{inspect(ctx.task_id)} " <>
-                  "exit: #{inspect(value)}"
+                  "exit: #{inspect(tag)}"
               )
 
-              {:error, {:renew_raised, {:exit, value}}}
+              {:error, {:renew_raised, {:exit, tag}}}
           end
 
         next_renew_step(ctx, counters, outcome)
@@ -724,17 +768,18 @@ defmodule AshA2A.Cluster.Handover do
 
   defp next_renew_step(ctx, {failures, _misses}, {:error, reason}) do
     consecutive = failures + 1
+    tag = reason_tag(reason)
 
     Logger.error(
       "ash_a2a handover lease renewal for #{inspect(ctx.task_id)} failed " <>
-        "(#{consecutive}/#{ctx.max_failures}): #{inspect(reason)}"
+        "(#{consecutive}/#{ctx.max_failures}): #{inspect(tag)}"
     )
 
     if consecutive >= ctx.max_failures do
       :telemetry.execute(
         [:ash_a2a, :cluster, :handover, :lease_abandoned],
         %{count: 1},
-        %{task_id: ctx.task_id, consecutive_failures: consecutive, reason: reason}
+        %{task_id: ctx.task_id, consecutive_failures: consecutive, reason: tag}
       )
 
       Logger.error(
@@ -758,15 +803,23 @@ defmodule AshA2A.Cluster.Handover do
   defp renew_fun(store_mod, store_ref, task_id, ref, ttl) do
     fn ->
       with {:ok, current} <- store_get(store_mod, store_ref, task_id),
-           true <- claim_ref(current) == ref,
-           false <- Task.terminal?(current) do
+           true <- claim_ref_matches?(current, ref),
+           true <- claim_unexpired?(current),
+           false <- Task.terminal?(current),
+           {:ok, next_gen} <- next_epoch(current) do
+        metadata = current.metadata || %{}
+
         updated_claim =
-          current.metadata
-          |> Map.get(@claim_key, %{})
+          (Map.get(metadata, @claim_key) || %{})
           |> Map.put("expires_at_ms", System.system_time(:millisecond) + ttl)
 
-        updated = %{current | metadata: Map.put(current.metadata, @claim_key, updated_claim)}
-        store_put(store_mod, store_ref, updated)
+        updated = %{
+          current
+          | generation: next_gen,
+            metadata: Map.put(metadata, @claim_key, updated_claim)
+        }
+
+        store_put_cas(store_mod, store_ref, current, updated)
       else
         false -> {:error, :claim_lost}
         true -> {:error, :terminal_immutable}
@@ -776,18 +829,53 @@ defmodule AshA2A.Cluster.Handover do
     end
   end
 
-  defp claim_free(%Task{metadata: metadata}) do
+  defp claim_unexpired?(%Task{metadata: metadata}) when is_map(metadata) do
     case Map.get(metadata, @claim_key) do
       %{"expires_at_ms" => exp} when is_integer(exp) ->
-        if exp > System.system_time(:millisecond), do: {:error, :already_claimed}, else: :ok
+        exp > System.system_time(:millisecond)
 
       _ ->
-        :ok
+        false
     end
   end
 
-  defp claim_ref(%Task{metadata: metadata}),
-    do: get_in(metadata || %{}, [@claim_key, "ref"])
+  defp claim_unexpired?(_task), do: false
+
+  defp claim_free(%Task{metadata: nil}), do: :ok
+
+  defp claim_free(%Task{metadata: metadata}) when is_map(metadata) do
+    case Map.fetch(metadata, @claim_key) do
+      :error ->
+        :ok
+
+      {:ok, %{"expires_at_ms" => exp}} when is_integer(exp) ->
+        if exp > System.system_time(:millisecond), do: {:error, :already_claimed}, else: :ok
+
+      {:ok, _malformed} ->
+        {:error, :malformed_claim}
+    end
+  end
+
+  defp claim_free(%Task{}), do: {:error, :malformed_claim}
+
+  defp claim_ref(%Task{metadata: metadata}) when is_map(metadata) do
+    case Map.get(metadata, @claim_key) do
+      %{"ref" => ref} when is_binary(ref) and byte_size(ref) > 0 -> ref
+      _ -> nil
+    end
+  end
+
+  defp claim_ref(%Task{}), do: nil
+
+  defp claim_ref_matches?(%Task{} = current, %Task{} = other),
+    do: claim_ref_matches?(current, claim_ref(other))
+
+  defp claim_ref_matches?(%Task{} = current, ref)
+       when is_binary(ref) and byte_size(ref) > 0 do
+    claim_ref(current) == ref
+  end
+
+  defp claim_ref_matches?(_current, _ref), do: false
 
   # Fencing token: the claim ref written at claim time must still be the one
   # in the store, so a slow first runner whose claim expired (and was taken by
@@ -799,13 +887,16 @@ defmodule AshA2A.Cluster.Handover do
     result =
       locked_until(task_id, deadline_ms, fn ->
         with {:ok, current} <- store_get(store_mod, store_ref, task_id),
-             true <- claim_ref(current) == ref,
-             false <- Task.terminal?(current) do
-          store_put(
-            store_mod,
-            store_ref,
-            %{current | metadata: Map.delete(current.metadata, @claim_key)}
-          )
+             true <- claim_ref_matches?(current, ref),
+             false <- Task.terminal?(current),
+             {:ok, next_gen} <- next_epoch(current) do
+          updated = %{
+            current
+            | generation: next_gen,
+              metadata: Map.delete(current.metadata || %{}, @claim_key)
+          }
+
+          store_put_cas(store_mod, store_ref, current, updated)
         else
           false -> :ok
           true -> :ok
@@ -834,8 +925,9 @@ defmodule AshA2A.Cluster.Handover do
     locked_until(claimed.id, deadline_ms, fn ->
       with {:ok, current} <- store_get(store_mod, store_ref, claimed.id),
            :ok <- fence(current, claimed),
-           completed = current |> build_completed(envelope) |> put_result(result),
-           :ok <- store_put(store_mod, store_ref, completed) do
+           {:ok, completed_base} <- build_completed(current, envelope),
+           completed = put_result(completed_base, result),
+           :ok <- store_put_cas(store_mod, store_ref, current, completed) do
         case store_get(store_mod, store_ref, claimed.id) do
           {:ok, %Task{status: %{state: :completed}}} -> :ok
           _ -> {:error, {:handover, :completion_not_stored}}
@@ -846,7 +938,7 @@ defmodule AshA2A.Cluster.Handover do
 
   defp fence(%Task{} = current, %Task{} = claimed) do
     cond do
-      claim_ref(current) != claim_ref(claimed) -> {:error, {:handover, :claim_lost}}
+      not claim_ref_matches?(current, claimed) -> {:error, {:handover, :claim_lost}}
       Task.terminal?(current) -> {:error, :terminal_immutable}
       generation_regressed?(current, claimed) -> {:error, {:handover, :generation_regressed}}
       true -> :ok
@@ -857,44 +949,74 @@ defmodule AshA2A.Cluster.Handover do
        when is_integer(now) and is_integer(claimed),
        do: now < claimed
 
-  defp generation_regressed?(%Task{generation: now}, %Task{generation: claimed})
-       when is_integer(claimed) and not is_integer(now),
-       do: true
-
-  defp generation_regressed?(_current, _claimed), do: false
+  defp generation_regressed?(_current, _claimed), do: true
 
   # Completed form of the CURRENT stored task: checkpoint envelope and claim
   # cleared, generation bumped once past what the store holds / the envelope
   # recorded so the stale-write guard admits it.
-  defp build_completed(%Task{} = current, envelope) do
-    gen = max(current.generation || 1, envelope["generation"] || 1) + 1
+  defp build_completed(%Task{generation: cur_gen} = current, %{"generation" => env_gen})
+       when is_integer(cur_gen) and is_integer(env_gen) and env_gen >= 1 do
+    gen = max(cur_gen, env_gen) + 1
 
-    current
-    |> Checkpoint.cleared()
-    |> then(&%{&1 | generation: gen})
-    |> then(&%{&1 | metadata: Map.delete(&1.metadata || %{}, @claim_key)})
-    |> then(&%{&1 | status: AshA2A.Protocol.Task.Status.new(:completed)})
+    completed =
+      current
+      |> Checkpoint.cleared()
+      |> then(&%{&1 | generation: gen})
+      |> then(&%{&1 | metadata: Map.delete(&1.metadata || %{}, @claim_key)})
+      |> then(&%{&1 | status: AshA2A.Protocol.Task.Status.new(:completed)})
+
+    {:ok, completed}
   end
+
+  defp build_completed(%Task{}, _envelope), do: {:error, {:handover, :invalid_generation}}
 
   # Store boundary. Only the store's own `get`/`put`/`list_all` call is
   # wrapped: a raise/throw/exit from the store (e.g. Ekv WriteError) becomes an
-  # `{:error, {:store_raised, _}}` value and is logged WITH its stacktrace at
-  # error level. Anything raised by this module's own logic is a programming
-  # error and is deliberately not caught (let it crash).
+  # `{:error, {:store_raised, _}}` value and is logged with a bounded
+  # error/shape tag at error level. Anything raised by this module's own logic
+  # is a programming error and is deliberately not caught (let it crash).
   defp store_call(op, fun) do
     timeout = Process.get(@store_timeout_key, @default_store_timeout_ms)
     bounded(fn -> guarded_store_call(op, fun) end, timeout, {:error, {:store_timeout, op}})
   end
 
-  # Runs `fun` in a linked Task; on timeout the task is killed and `on_timeout`
-  # returned, so a hung callee cannot hold the caller (or a cluster lock).
+  # Runs `fun` in an unlinked monitored process; on timeout the process is
+  # killed and `on_timeout` returned, so a hung callee cannot hold the caller
+  # (or a cluster lock).
   defp bounded(fun, timeout_ms, on_timeout) do
-    task = Elixir.Task.async(fun)
+    caller = self()
+    tag = make_ref()
 
-    case Elixir.Task.yield(task, timeout_ms) || Elixir.Task.shutdown(task, :brutal_kill) do
-      {:ok, value} -> value
-      nil -> on_timeout
-      {:exit, reason} -> exit(reason)
+    {pid, mref} =
+      spawn_monitor(fn ->
+        value = fun.()
+        send(caller, {tag, value})
+      end)
+
+    receive do
+      {^tag, value} ->
+        Process.demonitor(mref, [:flush])
+        value
+
+      {:DOWN, ^mref, :process, ^pid, reason} ->
+        receive do
+          {^tag, value} -> value
+        after
+          0 -> {:error, {:task_exit, reason}}
+        end
+    after
+      timeout_ms ->
+        Process.exit(pid, :kill)
+
+        receive do
+          {:DOWN, ^mref, :process, ^pid, _reason} -> :ok
+        end
+
+        receive do
+          {^tag, value} -> value
+        after
+          0 -> on_timeout
+        end
     end
   end
 
@@ -902,18 +1024,15 @@ defmodule AshA2A.Cluster.Handover do
     fun.()
   rescue
     error ->
-      Logger.error(
-        "ash_a2a handover store #{op} raised: " <> Exception.format(:error, error, __STACKTRACE__)
-      )
+      Logger.error("ash_a2a handover store #{op} raised: #{inspect(error.__struct__)}")
 
-      {:error, {:store_raised, Exception.message(error)}}
+      {:error, {:store_raised, error.__struct__}}
   catch
     kind, value ->
-      Logger.error(
-        "ash_a2a handover store #{op} #{kind}: " <> Exception.format(kind, value, __STACKTRACE__)
-      )
+      tag = value_shape_tag(value)
+      Logger.error("ash_a2a handover store #{op} #{kind}: #{inspect(tag)}")
 
-      {:error, {:store_raised, {kind, value}}}
+      {:error, {:store_raised, {kind, tag}}}
   end
 
   defp store_get(store_mod, store_ref, task_id) do
@@ -923,6 +1042,26 @@ defmodule AshA2A.Cluster.Handover do
       other -> {:error, {:unexpected_store_reply, other}}
     end
   end
+
+  defp next_epoch(%Task{generation: gen}) when is_integer(gen), do: {:ok, gen + 1}
+  defp next_epoch(_task), do: {:error, @stale_epoch_refusal}
+
+  defp store_put_cas(
+         store_mod,
+         store_ref,
+         %Task{id: task_id, generation: expected_epoch} = current,
+         %Task{id: task_id, generation: new_epoch} = updated
+       ) do
+    state = %{task_id => {expected_epoch, current}}
+
+    with {:ok, _updated_state} <-
+           put_if_match(state, task_id, {expected_epoch, new_epoch, updated}) do
+      store_put(store_mod, store_ref, updated)
+    end
+  end
+
+  defp store_put_cas(_store_mod, _store_ref, _current, _updated),
+    do: {:error, @stale_epoch_refusal}
 
   defp store_put(store_mod, store_ref, %Task{} = task) do
     case store_call(:put, fn -> store_mod.put(store_ref, task) end) do
@@ -1004,9 +1143,51 @@ defmodule AshA2A.Cluster.Handover do
 
   defp pubsub do
     case Application.get_env(:ash_a2a, :cluster_pubsub) do
-      {pubsub_name, topic} -> {pubsub_name, topic}
-      pubsub_name when is_atom(pubsub_name) -> {pubsub_name, @default_topic}
-      _other -> nil
+      nil ->
+        {:ok, nil}
+
+      {pubsub_name, topic}
+      when is_atom(pubsub_name) and pubsub_name not in [nil, true, false] and
+             is_binary(topic) and byte_size(topic) > 0 ->
+        {:ok, {pubsub_name, topic}}
+
+      pubsub_name when is_atom(pubsub_name) and pubsub_name not in [nil, true, false] ->
+        {:ok, {pubsub_name, @default_topic}}
+
+      other ->
+        tag = value_shape_tag(other)
+
+        Logger.warning(
+          "ash_a2a invalid :cluster_pubsub config (#{inspect(tag)}); expected atom or {atom, topic}"
+        )
+
+        {:error, {:invalid_cluster_pubsub, tag}}
     end
   end
+
+  defp reason_tag(reason) when is_atom(reason), do: reason
+
+  defp reason_tag({tag, sub}) when is_atom(tag) and is_atom(sub),
+    do: {tag, sub}
+
+  defp reason_tag({tag, {sub, detail}}) when is_atom(tag) and is_atom(sub),
+    do: {tag, {sub, value_shape_tag(detail)}}
+
+  defp reason_tag({tag, detail}) when is_atom(tag),
+    do: {tag, value_shape_tag(detail)}
+
+  defp reason_tag(other), do: value_shape_tag(other)
+
+  defp value_shape_tag(val) when is_atom(val), do: val
+  defp value_shape_tag(val) when is_binary(val), do: :binary
+  defp value_shape_tag(val) when is_integer(val), do: :integer
+  defp value_shape_tag(val) when is_float(val), do: :float
+  defp value_shape_tag(val) when is_struct(val), do: val.__struct__
+  defp value_shape_tag(val) when is_map(val), do: :map
+  defp value_shape_tag(val) when is_list(val), do: :list
+  defp value_shape_tag(val) when is_tuple(val), do: {:tuple, tuple_size(val)}
+  defp value_shape_tag(val) when is_pid(val), do: :pid
+  defp value_shape_tag(val) when is_reference(val), do: :reference
+  defp value_shape_tag(val) when is_function(val), do: :function
+  defp value_shape_tag(_val), do: :other
 end

@@ -60,7 +60,11 @@ defmodule AshA2A.Attention.Broker do
           {:executed, :silence_consent}
           | {:awaiting, :window_open}
           | {:awaiting, :supervisor}
-          | {:refused, :already_decided}
+          | {:refused,
+             :already_decided
+             | :signature_required
+             | :invalid_window
+             | {:invalid_level, term()}}
 
   @typedoc "Escalation outcome."
   @type escalation :: {:page, :founder} | :no_escalation
@@ -72,11 +76,13 @@ defmodule AshA2A.Attention.Broker do
   @doc """
   Opens a proposal for attention: `propose/3` with
   `{coordinator_id, decision_card, opts}`. Opts: `:level` (default
-  `:consent_by_silence`; any other value returns
-  `{:error, {:invalid_level, level}}`), `:now` (default 0). The returned
-  proposal has `at_least_one_signed: false` (a fresh proposal has no
-  signed decision; the ledger is the record of decisions). `propose/3` is
-  pure and writes no ledger; use `register/2` to make a proposal visible to
+  `:supervised`; any other value returns
+  `{:error, {:invalid_level, level}}`), `:now` (default
+  `System.system_time(:millisecond)`; non-integer values return
+  `{:error, :invalid_now}`). The returned proposal has
+  `at_least_one_signed: false` (a fresh proposal has no signed decision;
+  the ledger is the record of decisions). `propose/3` is pure and writes
+  no ledger; use `register/2` to make a proposal visible to
   `escalation_path/2`.
 
   Cards built by `build_card/3` carry the GPM-floor invariant; raw cards
@@ -85,23 +91,28 @@ defmodule AshA2A.Attention.Broker do
   option.
   """
   @spec propose(term(), decision_card(), keyword()) ::
-          {:ok, proposal()} | {:error, {:invalid_level, term()}}
+          {:ok, proposal()} | {:error, {:invalid_level, term()} | :invalid_now}
   def propose(coordinator_id, card, opts \\ []) when is_map(card) do
-    level = Keyword.get(opts, :level, :consent_by_silence)
-    now = Keyword.get(opts, :now, 0)
+    level = Keyword.get(opts, :level, :supervised)
+    now = Keyword.get_lazy(opts, :now, fn -> System.system_time(:millisecond) end)
 
-    if level in [:autonomous, :consent_by_silence, :supervised] do
-      {:ok,
-       %{
-         id: make_ref(),
-         coordinator_id: coordinator_id,
-         card: enforce_gpm_floor_invariant(card),
-         level: level,
-         at_least_one_signed: false,
-         proposed_at: now
-       }}
-    else
-      {:error, {:invalid_level, level}}
+    cond do
+      level not in [:autonomous, :consent_by_silence, :supervised] ->
+        {:error, {:invalid_level, level}}
+
+      not is_integer(now) ->
+        {:error, :invalid_now}
+
+      true ->
+        {:ok,
+         %{
+           id: make_ref(),
+           coordinator_id: coordinator_id,
+           card: enforce_gpm_floor_invariant(card),
+           level: level,
+           at_least_one_signed: false,
+           proposed_at: now
+         }}
     end
   end
 
@@ -113,21 +124,41 @@ defmodule AshA2A.Attention.Broker do
     * `{:refused, :already_decided}` — a human override exists in the
       ledger (checked first); silence never displaces a recorded human
       decision, at any level.
+    * `{:refused, :signature_required}` — proposal requires a signature or
+      carries a GPM-floor breach; silence can never substitute for a
+      signature.
+    * `{:refused, :invalid_window}` — `now`, `proposal.proposed_at`, or
+      `window_ms` is not an integer, or `window_ms < 0`.
     * `{:awaiting, :supervisor}` — level `:supervised` (never auto-executes).
+    * `{:refused, {:invalid_level, level}}` — unknown `proposal.level`.
     * `{:executed, :silence_consent}` — window expired and level allows.
     * `{:awaiting, :window_open}` — window not yet expired.
   """
   @spec consent_by_silence(proposal(), non_neg_integer(), integer(), ledger()) ::
           window_outcome()
   def consent_by_silence(proposal, window_ms, now, ledger \\ %{}) do
+    proposed_at = Map.get(proposal, :proposed_at)
+    level = Map.get(proposal, :level)
+    card = Map.get(proposal, :card)
+
     cond do
       decided?(ledger, proposal.id) ->
         {:refused, :already_decided}
 
-      proposal.level == :supervised ->
+      requires_signature?(proposal) or gpm_floor_card?(card) ->
+        {:refused, :signature_required}
+
+      not (is_integer(now) and is_integer(proposed_at) and is_integer(window_ms) and
+               window_ms >= 0) ->
+        {:refused, :invalid_window}
+
+      level == :supervised ->
         {:awaiting, :supervisor}
 
-      now - proposal.proposed_at >= window_ms and proposal.level in silence_eligible_levels() ->
+      level not in silence_eligible_levels() ->
+        {:refused, {:invalid_level, level}}
+
+      now - proposed_at >= window_ms ->
         {:executed, :silence_consent}
 
       true ->
@@ -185,27 +216,43 @@ defmodule AshA2A.Attention.Broker do
   def register(ledger, proposal), do: Map.put_new(ledger, proposal.id, [])
 
   defp decided?(ledger, id),
-    do: ledger |> Map.get(id, []) |> Enum.any?(&(&1.decision != nil))
+    do: ledger |> Map.get(id, []) |> Enum.any?(&(Map.get(&1, :decision) != nil))
 
-  defp requires_signature?(%{card: %{options: options}}) when is_list(options),
-    do: Enum.any?(options, &(Map.get(&1, :requires_signature) == true))
+  defp requires_signature?(%{card: card}) when is_map(card) do
+    options = Map.get(card, :options) || Map.get(card, "options") || []
+
+    gpm_floor_card?(card) or
+      (is_list(options) and
+         Enum.any?(options, fn opt ->
+           is_map(opt) and
+             (Map.get(opt, :requires_signature) == true or
+                Map.get(opt, "requires_signature") == true)
+         end))
+  end
 
   defp requires_signature?(_), do: false
 
-  defp signed?(sig), do: not is_nil(sig) and sig != ""
+  defp signed?(sig), do: is_binary(sig) and String.trim(sig) != ""
 
   @doc """
   Escalation path: when the ledger shows `N` or more proposals with no
-  human decision (`opts[:unresolved_threshold]`, default 3), pages the
-  founder. Typed, with a log line. `{ledger, opts}`.
+  human decision (`opts[:unresolved_threshold]`, default 3; non-integer or
+  `< 1` values fall back to 3), pages the founder. Typed, with a log
+  line. `{ledger, opts}`.
   """
   @spec escalation_path(ledger(), keyword()) :: escalation()
   def escalation_path(ledger, opts \\ []) do
-    threshold = Keyword.get(opts, :unresolved_threshold, 3)
+    threshold =
+      case Keyword.get(opts, :unresolved_threshold, 3) do
+        n when is_integer(n) and n >= 1 -> n
+        _ -> 3
+      end
 
     unresolved =
       ledger
-      |> Enum.reject(fn {_id, entries} -> Enum.any?(entries, &(&1.decision != nil)) end)
+      |> Enum.reject(fn {_id, entries} ->
+        Enum.any?(entries, &(Map.get(&1, :decision) != nil))
+      end)
       |> Map.new()
 
     if map_size(unresolved) >= threshold do
@@ -233,7 +280,7 @@ defmodule AshA2A.Attention.Broker do
   @spec build_card(term() | nil, term() | nil, keyword()) :: decision_card()
   def build_card(challenge, triage, opts \\ []) do
     gpm_breach? =
-      Keyword.get(opts, :gpm_floor_breach, false) or gpm_floor_challenge?(challenge) or
+      Keyword.get(opts, :gpm_floor_breach, false) == true or gpm_floor_challenge?(challenge) or
         triage_escalation?(triage)
 
     options =
@@ -260,16 +307,36 @@ defmodule AshA2A.Attention.Broker do
   Returns the corrected card. A court asserts the flag-then-force path.
   """
   @spec enforce_gpm_floor_invariant(decision_card()) :: decision_card()
-  def enforce_gpm_floor_invariant(%{gpm_floor_breach: true} = card) do
-    %{
+  def enforce_gpm_floor_invariant(card) when is_map(card) do
+    if gpm_floor_card?(card) do
+      options =
+        case Map.get(card, :options) || Map.get(card, "options") do
+          list when is_list(list) ->
+            Enum.map(list, fn
+              opt when is_map(opt) -> Map.put(opt, :requires_signature, true)
+              opt -> opt
+            end)
+
+          _ ->
+            []
+        end
+
       card
-      | options: Enum.map(card.options, fn opt -> Map.put(opt, :requires_signature, true) end)
-    }
+      |> Map.put(:gpm_floor_breach, true)
+      |> Map.put(:options, options)
+    else
+      card
+    end
   end
 
   def enforce_gpm_floor_invariant(card), do: card
 
   # -- Internals ------------------------------------------------------------
+
+  defp gpm_floor_card?(%{gpm_floor_breach: true}), do: true
+  defp gpm_floor_card?(%{"gpm_floor_breach" => true}), do: true
+  defp gpm_floor_card?(%{source: :gpm_floor}), do: true
+  defp gpm_floor_card?(_), do: false
 
   defp gpm_floor_challenge?(%{code: code}) when code in [:gpm_floor, :gpm_breach, :monkey_math],
     do: true

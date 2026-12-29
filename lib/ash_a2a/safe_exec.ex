@@ -43,11 +43,11 @@ defmodule AshA2A.SafeExec do
     "rev-parse" => ~w(--verify --quiet),
     "rev-list" => ~w(--first-parent)
   }
-  @ps_flags ~w(-o comm= -p)
+  @ps_flags ~w(-o comm= rss= -p)
 
-  @ref ~r/\A[A-Za-z0-9_][A-Za-z0-9_.\/@-]{0,254}([~^][0-9]{0,4})*\z/
+  @ref ~r/\A(?!.*\.\.)(?!.*@\{)[A-Za-z0-9_][A-Za-z0-9_.\/@-]{0,254}([~^][0-9]{0,4})*\z/
   @sha ~r/\A([0-9a-f]{40}|[0-9a-f]{64})\z/
-  @bad_path ~r/[;&|`$<>\\\x00\r\n]/
+  @bad_path ~r/[;&|`$<>\\\x00-\x1f]/
 
   @doc "The closed executable allowlist."
   @spec executables() :: [atom()]
@@ -70,9 +70,9 @@ defmodule AshA2A.SafeExec do
   def run(exe, args, opts \\ []) do
     with {:ok, name} <- fetch_exe(exe),
          {:ok, argv} <- validate(exe, args),
-         {:ok, cd} <- validate_cd(exe, Keyword.get(opts, :cd)),
+         {:ok, validated_opts} <- validate_opts(exe, opts),
          {:ok, path} <- find(exe, name) do
-      spawn_and_collect(path, argv, cd, opts)
+      spawn_and_collect(path, argv, validated_opts)
     end
   end
 
@@ -102,6 +102,35 @@ defmodule AshA2A.SafeExec do
     arg |> inspect(limit: 20, printable_limit: 80)
   end
 
+  defp validate_opts(exe, opts) when is_list(opts) do
+    if Keyword.keyword?(opts) do
+      with {:ok, cd} <- validate_cd(exe, Keyword.get(opts, :cd)),
+           {:ok, timeout} <-
+             validate_pos_int(exe, :bad_timeout, Keyword.get(opts, :timeout, @default_timeout)),
+           {:ok, cap} <-
+             validate_pos_int(
+               exe,
+               :bad_output_cap,
+               Keyword.get(opts, :output_cap, @default_output_cap)
+             ) do
+        {:ok,
+         %{
+           cd: cd,
+           timeout: timeout,
+           cap: cap,
+           stderr_to_stdout: Keyword.get(opts, :stderr_to_stdout, false)
+         }}
+      end
+    else
+      refuse(exe, :bad_opts, opts)
+    end
+  end
+
+  defp validate_opts(exe, opts), do: refuse(exe, :bad_opts, opts)
+
+  defp validate_pos_int(_exe, _reason, val) when is_integer(val) and val > 0, do: {:ok, val}
+  defp validate_pos_int(exe, reason, val), do: refuse(exe, reason, val)
+
   defp validate_cd(_exe, nil), do: {:ok, nil}
 
   defp validate_cd(exe, cd) do
@@ -122,18 +151,18 @@ defmodule AshA2A.SafeExec do
 
   defp validate_args(:git, [sub | rest]) when is_binary(sub) do
     case Map.fetch(@git_subcommands, sub) do
-      {:ok, flags} -> render_all(:git, rest, flags, [sub])
+      {:ok, flags} -> render_all(:git, rest, flags, [sub], sub == "rev-list")
       :error -> refuse(:git, :subcommand_not_allowed, sub)
     end
   end
 
   defp validate_args(:git, other), do: refuse(:git, :subcommand_required, other)
-  defp validate_args(:ps, args), do: render_all(:ps, args, @ps_flags, [])
-  defp validate_args(:node, args), do: render_all(:node, args, [], [])
+  defp validate_args(:ps, args), do: render_all(:ps, args, @ps_flags, [], false)
+  defp validate_args(:node, args), do: render_all(:node, args, [], [], false)
 
-  defp render_all(exe, args, flags, acc) do
+  defp render_all(exe, args, flags, acc, allow_max_count) do
     Enum.reduce_while(args, {:ok, Enum.reverse(acc)}, fn arg, {:ok, rendered} ->
-      case render(arg, flags) do
+      case render(arg, flags, allow_max_count) do
         {:ok, s} -> {:cont, {:ok, [s | rendered]}}
         {:error, reason} -> {:halt, refuse(exe, reason, arg)}
       end
@@ -144,37 +173,37 @@ defmodule AshA2A.SafeExec do
     end
   end
 
-  defp render(flag, flags) when is_binary(flag) do
+  defp render(flag, flags, allow_max_count) when is_binary(flag) do
     cond do
       flag in flags -> {:ok, flag}
-      String.starts_with?(flag, "--max-count=") -> max_count(flag)
+      allow_max_count and String.starts_with?(flag, "--max-count=") -> max_count(flag)
       String.starts_with?(flag, "-") -> {:error, :option_injection}
       true -> {:error, :untyped_argument}
     end
   end
 
-  defp render({:sha, s}, _), do: if(sha?(s), do: {:ok, s}, else: {:error, :bad_sha})
-  defp render({:ref, s}, _), do: if(ref?(s), do: {:ok, s}, else: ref_reason(s))
+  defp render({:sha, s}, _, _), do: if(sha?(s), do: {:ok, s}, else: {:error, :bad_sha})
+  defp render({:ref, s}, _, _), do: if(ref?(s), do: {:ok, s}, else: ref_reason(s))
 
-  defp render({:commit_ref, s}, _),
+  defp render({:commit_ref, s}, _, _),
     do: if(ref?(s), do: {:ok, s <> "^{commit}"}, else: ref_reason(s))
 
-  defp render({:object, rev, path}, _) do
+  defp render({:object, rev, path}, _, _) do
     cond do
       not (sha?(rev) or ref?(rev)) -> ref_reason(rev)
       true -> with :ok <- check_path(path), do: {:ok, rev <> ":" <> path}
     end
   end
 
-  defp render({:path, s}, _), do: with(:ok <- check_path(s), do: {:ok, s})
-  defp render({:int, n}, _) when is_integer(n) and n >= 0, do: {:ok, Integer.to_string(n)}
-  defp render({:int, _}, _), do: {:error, :bad_int}
-  defp render({:pid, n}, _) when is_integer(n) and n > 0, do: {:ok, Integer.to_string(n)}
+  defp render({:path, s}, _, _), do: with(:ok <- check_path(s), do: {:ok, s})
+  defp render({:int, n}, _, _) when is_integer(n) and n >= 0, do: {:ok, Integer.to_string(n)}
+  defp render({:int, _}, _, _), do: {:error, :bad_int}
+  defp render({:pid, n}, _, _) when is_integer(n) and n > 0, do: {:ok, Integer.to_string(n)}
 
-  defp render({:pid, s}, _) when is_binary(s),
+  defp render({:pid, s}, _, _) when is_binary(s),
     do: if(Regex.match?(~r/\A[0-9]{1,10}\z/, s), do: {:ok, s}, else: {:error, :bad_pid})
 
-  defp render(_, _), do: {:error, :untyped_argument}
+  defp render(_, _, _), do: {:error, :untyped_argument}
 
   defp max_count("--max-count=" <> n),
     do:
@@ -200,6 +229,7 @@ defmodule AshA2A.SafeExec do
       String.starts_with?(s, "-") -> {:error, :option_injection}
       not String.valid?(s) -> {:error, :bad_path}
       Regex.match?(@bad_path, s) -> {:error, :forbidden_character}
+      ".." in String.split(s, "/") -> {:error, :path_traversal}
       true -> :ok
     end
   end
@@ -208,14 +238,16 @@ defmodule AshA2A.SafeExec do
 
   # --- execution -------------------------------------------------------------
 
-  defp spawn_and_collect(path, argv, cd, opts) do
-    timeout = Keyword.get(opts, :timeout, @default_timeout)
-    cap = Keyword.get(opts, :output_cap, @default_output_cap)
-
+  defp spawn_and_collect(path, argv, %{
+         cd: cd,
+         timeout: timeout,
+         cap: cap,
+         stderr_to_stdout: stderr_to_stdout
+       }) do
     port_opts =
       [:binary, :exit_status, :use_stdio, :hide, args: argv, env: env()] ++
         if(cd, do: [cd: cd], else: []) ++
-        if(Keyword.get(opts, :stderr_to_stdout, false), do: [:stderr_to_stdout], else: [])
+        if(stderr_to_stdout, do: [:stderr_to_stdout], else: [])
 
     port = Port.open({:spawn_executable, path}, port_opts)
     deadline = System.monotonic_time(:millisecond) + timeout
@@ -254,14 +286,19 @@ defmodule AshA2A.SafeExec do
         _ -> nil
       end
 
-    try do
-      Port.close(port)
-    catch
-      _, _ -> :ok
-    end
+    close_port(port)
 
     if os_pid, do: kill_os(os_pid)
     flush(port)
+  end
+
+  defp close_port(port) do
+    try do
+      Port.close(port)
+    catch
+      :error, :badarg -> :ok
+      :exit, :noproc -> :ok
+    end
   end
 
   defp kill_os(pid) do
@@ -283,7 +320,9 @@ defmodule AshA2A.SafeExec do
     receive do
       {^p, {:exit_status, _}} -> flush(p)
     after
-      2_000 -> :ok
+      2_000 ->
+        close_port(p)
+        flush(p)
     end
   end
 

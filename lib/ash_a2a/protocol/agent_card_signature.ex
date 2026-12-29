@@ -208,11 +208,16 @@ defmodule AshA2A.Protocol.AgentCardSignature do
   end
 
   defp decode_protected(p) do
-    with {:ok, json} <- decode_b64(p, :bad_protected_header),
-         {:ok, %{} = header} <- Jason.decode(json) do
-      {:ok, header}
-    else
-      _ -> {:error, :bad_protected_header}
+    case decode_b64(p, :bad_protected_header) do
+      {:ok, json} ->
+        case Jason.decode(json) do
+          {:ok, %{} = header} -> {:ok, header}
+          {:ok, _non_map} -> {:error, :bad_protected_header}
+          {:error, %Jason.DecodeError{}} -> {:error, :bad_protected_header}
+        end
+
+      {:error, :bad_protected_header} ->
+        {:error, :bad_protected_header}
     end
   end
 
@@ -270,14 +275,25 @@ defmodule AshA2A.Protocol.AgentCardSignature do
          input,
          <<r::unsigned-big-size(256), s::unsigned-big-size(256)>>
        ) do
-    with {:ok, xb} <- decode_b64(x, :bad_key),
-         {:ok, yb} <- decode_b64(y, :bad_key),
-         32 <- byte_size(xb),
-         32 <- byte_size(yb) do
-      der = :public_key.der_encode(:"ECDSA-Sig-Value", {:"ECDSA-Sig-Value", r, s})
-      :crypto.verify(:ecdsa, :sha256, input, der, [<<4, xb::binary, yb::binary>>, :secp256r1])
-    else
-      _ -> false
+    case decode_b64(x, :bad_key) do
+      {:ok, xb} when byte_size(xb) == 32 ->
+        case decode_b64(y, :bad_key) do
+          {:ok, yb} when byte_size(yb) == 32 ->
+            der = :public_key.der_encode(:"ECDSA-Sig-Value", {:"ECDSA-Sig-Value", r, s})
+            :crypto.verify(:ecdsa, :sha256, input, der, [<<4, xb::binary, yb::binary>>, :secp256r1])
+
+          {:ok, _yb} ->
+            false
+
+          {:error, :bad_key} ->
+            false
+        end
+
+      {:ok, _xb} ->
+        false
+
+      {:error, :bad_key} ->
+        false
     end
   rescue
     _ -> false

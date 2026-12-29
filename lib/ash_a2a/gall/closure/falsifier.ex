@@ -9,11 +9,21 @@ defmodule AshA2A.Gall.Closure.Falsifier do
     mismatches =
       expected
       |> Enum.reduce([], fn {key, value}, acc ->
-        actual = Map.get(observed, key, Map.get(observed, to_string(key)))
+        fetched =
+          case Map.fetch(observed, key) do
+            {:ok, _} = ok -> ok
+            :error -> Map.fetch(observed, to_string(key))
+          end
 
-        if actual == value,
-          do: acc,
-          else: [%{field: key, expected: value, observed: actual} | acc]
+        case fetched do
+          {:ok, actual} ->
+            if actual == value,
+              do: acc,
+              else: [%{field: key, expected: value, observed: actual} | acc]
+
+          :error ->
+            [%{field: key, expected: value, observed: :missing} | acc]
+        end
       end)
       |> Enum.reverse()
 

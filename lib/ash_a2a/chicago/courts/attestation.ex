@@ -415,7 +415,7 @@ defmodule AshA2A.Chicago.Courts.Attestation do
       %Merge{
         evidence_digest: Class.digest(%{pr: "forged"}),
         observed_at: DateTime.utc_now(),
-        chain_digest: "sha256:made-up"
+        chain_digest: "sha512:made-up"
       }
     ]
 

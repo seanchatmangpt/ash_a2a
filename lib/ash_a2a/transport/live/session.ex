@@ -157,7 +157,7 @@ defmodule AshA2A.Transport.Live.Session do
           st,
           mode,
           "UNIMPLEMENTED",
-          "unknown payload kind: " <> Enum.map_join(keys, ",", &inspect/1),
+          "unknown payload kind: " <> Enum.map_join(keys, ",", &to_string/1),
           nil
         )
 
@@ -196,14 +196,16 @@ defmodule AshA2A.Transport.Live.Session do
       match?({:ack, _}, mode) ->
         reject(st, mode, "FAILED_PRECONDITION", "an uplink call cannot open a stream", nil)
 
+      tenant_mismatch?(r.tenant, st.tenant) ->
+        reject(st, mode, "INVALID_ARGUMENT", "request tenant does not match session tenant", nil)
+
       true ->
         %{task_id: id, last_seen_generation: seen} = r.payload
-        tenant = r.tenant || st.tenant
 
-        case Ownership.fetch_strict(st.agent, id, owner_subject(st.principal, tenant)) do
+        case Ownership.fetch_strict(st.agent, id, owner_subject(st.principal, st.tenant)) do
           {:ok, task} ->
             reply_ok(st, mode)
-            {st, task} = bind(%{st | tenant: tenant}, task)
+            {st, task} = bind(st, task)
             deliver_initial(st, task, seen)
 
           {:error, reason} ->
@@ -255,7 +257,6 @@ defmodule AshA2A.Transport.Live.Session do
 
   defp send_message(st, r, mode) do
     p = r.payload
-    tenant = r.tenant || st.tenant
     ref = p.message && p.message.message_id
     task_id = st.task_id || p.task_id
 
@@ -264,10 +265,11 @@ defmodule AshA2A.Transport.Live.Session do
              do: :ok,
              else: {:reject, "UNAVAILABLE", "a previous request is still being processed"}
            ),
+         :ok <- validate_tenant(r.tenant, st.tenant),
          :ok <- validate_send(st.card, st.task_id, p),
          {:ok, gen_match} <- parse_gen_match(p.configuration),
-         :ok <- check_owned(st, task_id, tenant) do
-      start_call(%{st | tenant: tenant}, p, task_id, gen_match, ref, mode)
+         :ok <- check_owned(st, task_id, st.tenant) do
+      start_call(st, p, task_id, gen_match, ref, mode)
     else
       {:reject, code, message} ->
         reject(st, mode, code, message, ref)
@@ -439,7 +441,8 @@ defmodule AshA2A.Transport.Live.Session do
         agent_call(agent, {:apply_artifact_updates, task_id, decoded}, opts)
 
       {:error, reason} ->
-        {:error, {:invalid_params, inspect(AshA2A.Transport.SafeError.redact(reason))}}
+        %{ref: ref} = AshA2A.Transport.SafeError.internal(:invalid_params, reason)
+        {:error, {:invalid_params, "invalid artifactUpdates (ref=#{ref})"}}
     end
   end
 
@@ -493,10 +496,11 @@ defmodule AshA2A.Transport.Live.Session do
   defp drain_stream(%T{metadata: %{stream: stream}}) do
     callers = [self() | Process.get(:"$callers", [])]
 
-    spawn(fn ->
-      Process.put(:"$callers", callers)
-      Stream.run(stream)
-    end)
+    {_pid, _mref} =
+      spawn_monitor(fn ->
+        Process.put(:"$callers", callers)
+        Stream.run(stream)
+      end)
 
     :ok
   end
@@ -767,7 +771,7 @@ defmodule AshA2A.Transport.Live.Session do
         {:error,
          Live.stream_error(
            "UNIMPLEMENTED",
-           "unknown payload kind: " <> Enum.map_join(keys, ",", &inspect/1),
+           "unknown payload kind: " <> Enum.map_join(keys, ",", &to_string/1),
            nil,
            nil
          )}
@@ -782,10 +786,11 @@ defmodule AshA2A.Transport.Live.Session do
 
   defp direct_send(agent, ctx, principal, r) do
     p = r.payload
-    tenant = r.tenant || Principal.tenant(Map.get(ctx, :metadata, %{}))
+    tenant = Principal.tenant(Map.get(ctx, :metadata, %{}))
     ref = p.message && p.message.message_id
 
-    with :ok <- validate_send(ctx.card, nil, p),
+    with :ok <- validate_tenant(r.tenant, tenant),
+         :ok <- validate_send(ctx.card, nil, p),
          {:ok, gen_match} <- parse_gen_match(p.configuration),
          :ok <- owned(agent, p.task_id, principal, tenant) do
       message = p.message && if(p.task_id, do: %{p.message | task_id: p.task_id}, else: p.message)
@@ -824,6 +829,17 @@ defmodule AshA2A.Transport.Live.Session do
 
       {:error, _unavailable} ->
         {:error, :unavailable}
+    end
+  end
+
+  defp tenant_mismatch?(req_tenant, session_tenant),
+    do: is_binary(req_tenant) and req_tenant != "" and req_tenant != session_tenant
+
+  defp validate_tenant(req_tenant, session_tenant) do
+    if tenant_mismatch?(req_tenant, session_tenant) do
+      {:reject, "INVALID_ARGUMENT", "request tenant does not match session tenant"}
+    else
+      :ok
     end
   end
 

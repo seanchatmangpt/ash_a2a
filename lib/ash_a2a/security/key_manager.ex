@@ -116,7 +116,7 @@ defmodule AshA2A.Security.KeyManager do
   def decrypt(envelope, opts \\ []) do
     with {:ok, kms, kek_id} <- resolve_kms(opts),
          :ok <- CMEK.validate_envelope(envelope),
-         {:ok, dek} <- unwrap_dek(kms, kek_id, envelope) do
+         {:ok, dek} <- unwrap_dek(kms, envelope_kek_id(envelope, opts, kek_id), envelope) do
       CMEK.decrypt_payload(envelope, dek)
     end
   end
@@ -133,17 +133,16 @@ defmodule AshA2A.Security.KeyManager do
   def rotate(envelope, opts \\ []) do
     with {:ok, kms, kek_id} <- resolve_kms(opts),
          :ok <- CMEK.validate_envelope(envelope),
-         {:ok, dek} <- unwrap_dek(kms, envelope_kek_id(envelope, kek_id), envelope),
+         {:ok, dek} <- unwrap_dek(kms, envelope_kek_id(envelope, opts, kek_id), envelope),
          {:ok, _new_version} <- rotate_version(kms, kek_id),
          {:ok, wrapped_dek, kek_version_id} <- wrap_dek(kms, kek_id, dek) do
       {:ok,
-       %{
-         envelope
-         | wrapped_dek: wrapped_dek,
-           kek_version_id: kek_version_id,
-           algorithm: CMEK.algorithm(),
-           kek_id: kek_id
-       }}
+       Map.merge(envelope, %{
+         wrapped_dek: wrapped_dek,
+         kek_version_id: kek_version_id,
+         algorithm: CMEK.algorithm(),
+         kek_id: kek_id
+       })}
     end
   end
 
@@ -191,11 +190,8 @@ defmodule AshA2A.Security.KeyManager do
 
     {:ok,
      %{
-       kms_client:
-         Keyword.get(opts, :kms_client) || Application.get_env(:ash_a2a, :cmek_kms_client),
-       kek_id:
-         Keyword.get(opts, :kek_id) || Application.get_env(:ash_a2a, :cmek_kek_id) ||
-           @default_kek_id
+       kms_client: resolve_kms_client(opts),
+       kek_id: resolve_kek_id(opts)
      }}
   end
 
@@ -207,32 +203,38 @@ defmodule AshA2A.Security.KeyManager do
   # `:cmek_kms_client`, project it. Explicit host config always wins and
   # the fail-closed resolution order is untouched.
   defp project_kms_binding do
-    case Application.get_env(:ash_a2a, :kms) do
-      binding when is_list(binding) ->
-        client = Keyword.get(binding, :client)
+    binding = Application.get_env(:ash_a2a, :kms)
 
-        if is_atom(client) and client != nil and
-             Application.get_env(:ash_a2a, :cmek_kms_client) in [nil, false] do
-          Application.put_env(:ash_a2a, :cmek_kms_client, client)
-        end
+    if is_list(binding) and Keyword.keyword?(binding) do
+      client = Keyword.get(binding, :client)
 
-        :ok
+      if is_atom(client) and not is_nil(client) and not is_boolean(client) and
+           Code.ensure_loaded?(client) and
+           is_nil(Application.get_env(:ash_a2a, :cmek_kms_client)) do
+        Application.put_env(:ash_a2a, :cmek_kms_client, client)
+      end
 
-      _other ->
-        :ok
+      kek_id = Keyword.get(binding, :kek_id)
+
+      if is_binary(kek_id) and kek_id != "" and
+           Application.get_env(:ash_a2a, :cmek_kek_id) in [nil, false, ""] do
+        Application.put_env(:ash_a2a, :cmek_kek_id, kek_id)
+      end
     end
+
+    :ok
   end
 
   # --- internals ---
 
   defp resolve_kms(opts) do
-    case opts[:kms_client] || Application.get_env(:ash_a2a, :cmek_kms_client) do
+    case resolve_kms_client(opts) do
       nil ->
         {:error, :refused_cmek_kms_unavailable,
          "no KMS client configured (opts :kms_client or config :ash_a2a, :cmek_kms_client); refusing fail-closed — no plaintext fallback"}
 
-      kms when is_atom(kms) ->
-        {:ok, kms, Keyword.get(opts, :kek_id) || kek_id_env() || @default_kek_id}
+      kms when is_atom(kms) and not is_boolean(kms) ->
+        {:ok, kms, resolve_kek_id(opts)}
 
       other ->
         {:error, :refused_cmek_kms_unavailable,
@@ -240,7 +242,28 @@ defmodule AshA2A.Security.KeyManager do
     end
   end
 
-  defp kek_id_env, do: Application.get_env(:ash_a2a, :cmek_kek_id)
+  defp resolve_kms_client(opts) do
+    case Keyword.fetch(opts, :kms_client) do
+      {:ok, nil} -> normalize_kms_client(Application.get_env(:ash_a2a, :cmek_kms_client))
+      {:ok, client} -> normalize_kms_client(client)
+      :error -> normalize_kms_client(Application.get_env(:ash_a2a, :cmek_kms_client))
+    end
+  end
+
+  defp normalize_kms_client(false), do: nil
+  defp normalize_kms_client(client), do: client
+
+  defp resolve_kek_id(opts) do
+    normalize_kek_id(Keyword.get(opts, :kek_id)) ||
+      normalize_kek_id(Application.get_env(:ash_a2a, :cmek_kek_id)) ||
+      @default_kek_id
+  end
+
+  defp normalize_kek_id(kek_id) when is_binary(kek_id) do
+    if String.trim(kek_id) == "", do: nil, else: kek_id
+  end
+
+  defp normalize_kek_id(_), do: nil
 
   defp rotate_version(kms, kek_id) do
     case kms.rotate_version(kek_id) do
@@ -251,71 +274,98 @@ defmodule AshA2A.Security.KeyManager do
         {:error, :refused_cmek_kms_unavailable,
          "KMS reports unavailability during KEK version rotation; refusing fail-closed"}
 
-      {:error, reason} ->
+      {:error, _reason} ->
         {:error, :refused_cmek_kms_unavailable,
-         "KEK version rotation failed (#{inspect(reason)}); refusing fail-closed"}
+         "KEK version rotation failed (:kms_error); refusing fail-closed"}
     end
   catch
     :error, reason ->
       {:error, :refused_cmek_kms_unavailable,
-       "KEK version rotation raised #{inspect(reason)}; refusing fail-closed"}
+       "KEK version rotation raised #{exception_tag(reason)}; refusing fail-closed"}
 
-    :exit, reason ->
+    :exit, _reason ->
       {:error, :refused_cmek_kms_unavailable,
-       "KEK version rotation exited #{inspect(reason)}; refusing fail-closed"}
+       "KEK version rotation exited (:kms_exit); refusing fail-closed"}
   end
 
   defp wrap_dek(kms, kek_id, dek) do
     case kms.wrap(kek_id, dek) do
-      {:ok, wrapped_dek, kek_version_id} ->
+      {:ok, wrapped_dek, kek_version_id}
+      when is_binary(wrapped_dek) and wrapped_dek != "" and
+             is_integer(kek_version_id) and kek_version_id > 0 ->
         {:ok, wrapped_dek, kek_version_id}
+
+      {:ok, _wrapped_dek, _kek_version_id} ->
+        {:error, :refused_cmek_kms_unavailable,
+         "KMS returned invalid wrapped DEK or KEK version; refusing fail-closed"}
 
       {:error, :kms_unavailable} ->
         {:error, :refused_cmek_kms_unavailable,
          "KMS reports unavailability during DEK wrap; refusing fail-closed"}
 
-      {:error, reason} ->
+      {:error, _reason} ->
         {:error, :refused_cmek_kms_unavailable,
-         "KEK wrap failed (#{inspect(reason)}); refusing fail-closed"}
+         "KEK wrap failed (:kms_error); refusing fail-closed"}
+
+      _other ->
+        {:error, :refused_cmek_kms_unavailable,
+         "KEK wrap returned unexpected response (:unexpected_response); refusing fail-closed"}
     end
   catch
     :error, reason ->
       {:error, :refused_cmek_kms_unavailable,
-       "KEK wrap raised #{inspect(reason)}; refusing fail-closed"}
+       "KEK wrap raised #{exception_tag(reason)}; refusing fail-closed"}
 
-    :exit, reason ->
+    :exit, _reason ->
       {:error, :refused_cmek_kms_unavailable,
-       "KEK wrap exited #{inspect(reason)}; refusing fail-closed"}
+       "KEK wrap exited (:kms_exit); refusing fail-closed"}
   end
 
   defp unwrap_dek(kms, kek_id, envelope) do
     case kms.unwrap(kek_id, envelope.wrapped_dek, envelope.kek_version_id) do
-      {:ok, dek} ->
+      {:ok, dek} when is_binary(dek) and byte_size(dek) == 32 ->
         {:ok, dek}
+
+      {:ok, _bad_dek} ->
+        {:error, :refused_cmek_unwrap_failed,
+         "KMS returned invalid DEK (expected 256-bit binary); refusing fail-closed"}
 
       {:error, :kms_unavailable} ->
         {:error, :refused_cmek_kms_unavailable,
          "KMS reports unavailability during DEK unwrap; refusing fail-closed"}
 
-      {:error, reason} ->
+      {:error, _reason} ->
         {:error, :refused_cmek_unwrap_failed,
-         "KEK unwrap failed (#{inspect(reason)}); wrapped_dek malformed, KEK version unknown, or KMS degraded"}
+         "KEK unwrap failed (:kms_error); wrapped_dek malformed, KEK version unknown, or KMS degraded"}
+
+      _other ->
+        {:error, :refused_cmek_unwrap_failed,
+         "KEK unwrap returned unexpected response (:unexpected_response); refusing fail-closed"}
     end
   catch
     # A misbehaving KMS binding that raises must also fail closed.
     :error, reason ->
       {:error, :refused_cmek_unwrap_failed,
-       "KEK unwrap raised #{inspect(reason)}; refusing fail-closed"}
+       "KEK unwrap raised #{exception_tag(reason)}; refusing fail-closed"}
 
-    :exit, reason ->
+    :exit, _reason ->
       {:error, :refused_cmek_unwrap_failed,
-       "KEK unwrap exited #{inspect(reason)}; refusing fail-closed"}
+       "KEK unwrap exited (:kms_exit); refusing fail-closed"}
   end
 
-  defp envelope_kek_id(envelope, default) do
-    case envelope do
-      %{kek_id: kek_id} when is_binary(kek_id) -> kek_id
-      _ -> default
+  defp exception_tag(reason) when is_exception(reason), do: inspect(reason.__struct__)
+  defp exception_tag(_reason), do: ":erlang_error"
+
+  defp envelope_kek_id(envelope, opts, default) do
+    case Keyword.get(opts, :kek_id) do
+      kek_id when is_binary(kek_id) and kek_id != "" ->
+        kek_id
+
+      _ ->
+        case envelope do
+          %{kek_id: kek_id} when is_binary(kek_id) and kek_id != "" -> kek_id
+          _ -> default
+        end
     end
   end
 end

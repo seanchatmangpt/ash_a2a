@@ -15,7 +15,7 @@ defmodule AshA2A.AuthZEN.Monotonic do
   permission set(s) with what it requests; an expansion attempt -- requesting
   a capability the parent does not itself hold -- is an immediate typed
   refusal `:refused_non_monotonic_grant` (`REFUSED_NON_MONOTONIC_GRANT`),
-  with a real refusal receipt (canonical `sha256:` digest, offending excess
+  with a real refusal receipt (canonical `sha512:` digest, offending excess
   set, chain depth, and the instant of refusal), emitted telemetry, and zero
   downstream dispatch: nothing was ever granted, so nothing can actuate.
 
@@ -62,7 +62,7 @@ defmodule AshA2A.AuthZEN.Monotonic do
 
     A value, not a process: it records code, parent effective set, requested
     set, the exact excess (the expansion), the chain depth at which the
-    attempt happened, a canonical `sha256:` digest of the refusal body, and
+    attempt happened, a canonical `sha512:` digest of the refusal body, and
     the instant of refusal. Emitted telemetry
     `[:ash_a2a, :authzen, :monotonic, :refused]` carries the same fields.
     """
@@ -105,8 +105,10 @@ defmodule AshA2A.AuthZEN.Monotonic do
 
   def set(id), do: set([id])
 
-  # Total and fail-closed: a non-String.Chars term becomes its inspect form, which
-  # never equals a granted capability id, so it surfaces as excess -- never a raise.
+  # Total and fail-closed: `nil` and non-String.Chars terms become their inspect form,
+  # which never equals a granted capability id (and `nil` never aliases `""`), so
+  # they surface as excess -- never a raise.
+  defp stringify(nil), do: inspect(nil)
   defp stringify(id) when is_binary(id) or is_atom(id) or is_number(id), do: to_string(id)
   defp stringify(other), do: inspect(other)
 
@@ -161,29 +163,38 @@ defmodule AshA2A.AuthZEN.Monotonic do
       intersection of the parent effective sets, narrowed by the request.
       Never refuses (see moduledoc).
   """
-  @spec delegate(t() | [t(), ...], set()) :: {:ok, t()} | {:error, Refusal.t()}
-  def delegate(%__MODULE__{} = parent, requested) do
+  @spec delegate(t() | [t(), ...], set()) ::
+          {:ok, t()} | {:error, Refusal.t() | :invalid_delegation_chain}
+  def delegate(%__MODULE__{effective: parent_set, depth: depth} = parent, requested)
+      when is_list(parent_set) and is_integer(depth) and depth >= 0 do
     requested_set = set(requested)
-    parent_set = parent.effective
     excess = requested_set -- parent_set
 
     if excess == [] do
-      {:ok, %__MODULE__{effective: requested_set, depth: parent.depth + 1, parents: [parent]}}
+      {:ok, %__MODULE__{effective: requested_set, depth: depth + 1, parents: [parent]}}
     else
-      {:error, refusal_receipt(parent_set, requested_set, parent.depth + 1)}
+      {:error, refusal_receipt(parent_set, requested_set, depth + 1)}
     end
   end
 
   def delegate([%__MODULE__{} | _] = parents, requested) do
-    covered = parents |> Enum.map(& &1.effective) |> intersection()
+    if Enum.all?(parents, &valid_chain?/1) do
+      covered = parents |> Enum.map(& &1.effective) |> intersection()
+      requested_set = set(requested)
+      depth = Enum.max(Enum.map(parents, & &1.depth)) + 1
+      excess = requested_set -- covered
 
-    {:ok,
-     %__MODULE__{
-       effective: narrow(covered, requested),
-       depth: Enum.max(Enum.map(parents, & &1.depth)) + 1,
-       parents: parents
-     }}
+      if excess == [] do
+        {:ok, %__MODULE__{effective: requested_set, depth: depth, parents: parents}}
+      else
+        {:error, refusal_receipt(covered, requested_set, depth)}
+      end
+    else
+      {:error, :invalid_delegation_chain}
+    end
   end
+
+  def delegate(_invalid_parents, _requested), do: {:error, :invalid_delegation_chain}
 
   @doc """
   Chain admission check: `:ok` iff `capability` lies in the chain's effective
@@ -191,23 +202,44 @@ defmodule AshA2A.AuthZEN.Monotonic do
   receipt `delegate/2` emits, so a capability that was never delegated is
   refused identically when it is *used*.
   """
-  @spec authorize(t(), term()) :: :ok | {:error, Refusal.t()}
-  def authorize(%__MODULE__{effective: effective} = chain, capability) do
+  @spec authorize(t(), term()) :: :ok | {:error, Refusal.t() | :invalid_delegation_chain}
+  def authorize(%__MODULE__{effective: effective, depth: depth}, capability)
+      when is_list(effective) and is_integer(depth) and depth >= 0 do
     requested = set(capability)
 
-    if requested -- effective == [] do
+    if valid_requested_capability?(capability) and requested -- effective == [] do
       :ok
     else
-      {:error, refusal_receipt(effective, requested, chain.depth + 1)}
+      {:error, refusal_receipt(effective, requested, depth + 1)}
     end
   end
 
+  def authorize(_invalid_chain, _capability), do: {:error, :invalid_delegation_chain}
+
+  defp valid_requested_capability?([]), do: false
+
+  defp valid_requested_capability?(capabilities) when is_list(capabilities) do
+    not Enum.any?(capabilities, &blank_or_nil?/1)
+  end
+
+  defp valid_requested_capability?(capability), do: not blank_or_nil?(capability)
+
+  defp blank_or_nil?(nil), do: true
+  defp blank_or_nil?(value) when is_binary(value), do: String.trim(value) == ""
+  defp blank_or_nil?(value) when is_atom(value), do: String.trim(Atom.to_string(value)) == ""
+  defp blank_or_nil?(_value), do: false
+
+  defp valid_chain?(%__MODULE__{effective: effective, depth: depth}),
+    do: is_list(effective) and is_integer(depth) and depth >= 0
+
+  defp valid_chain?(_), do: false
+
   ## Receipt + evidence
 
-  # One canonical refusal receipt. `Canonical.digest/1` is total here: the
+  # One canonical refusal receipt. `Canonical.encode/1` is total here: the
   # refusal body is pure JSON-domain values (strings, sorted string lists,
   # an integer).
-  defp refusal_receipt(parent_effective, requested, depth) do
+  defp refusal_receipt(parent_effective, requested, depth, opts \\ []) do
     excess = requested -- parent_effective
 
     body = %{
@@ -219,11 +251,12 @@ defmodule AshA2A.AuthZEN.Monotonic do
       "depth" => depth
     }
 
-    {:ok, digest} = Canonical.digest(body)
+    {:ok, bytes} = Canonical.encode(body)
+    digest = "sha512:" <> Base.encode16(:crypto.hash(:sha512, bytes), case: :lower)
 
     :telemetry.execute(
       [:ash_a2a, :authzen, :monotonic, :refused],
-      %{system_time: System.system_time()},
+      %{system_time: default_system_time(opts)},
       %{
         code: @refusal_code,
         digest: digest,
@@ -241,7 +274,21 @@ defmodule AshA2A.AuthZEN.Monotonic do
       excess: excess,
       depth: depth,
       digest: digest,
-      refused_at: DateTime.utc_now()
+      refused_at: default_utc_now(opts)
     }
+  end
+
+  defp default_system_time(opts) do
+    case Keyword.fetch(opts, :system_time) do
+      {:ok, value} -> value
+      :error -> System.system_time()
+    end
+  end
+
+  defp default_utc_now(opts) do
+    case Keyword.fetch(opts, :refused_at) do
+      {:ok, value} -> value
+      :error -> DateTime.utc_now()
+    end
   end
 end

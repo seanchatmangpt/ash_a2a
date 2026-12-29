@@ -50,7 +50,8 @@ defmodule AshA2A.SA2A.ResultProjection do
   """
   @spec hook_result_turtle(String.t(), map()) :: String.t()
   def hook_result_turtle(vector_id, %{} = hooks) when is_binary(vector_id) do
-    subject = "<#{@ns}hookrun:#{vector_id}>"
+    encoded_id = encode_vector_id!(vector_id)
+    subject = "<#{@ns}hookrun:#{encoded_id}>"
     verdicts = List.wrap(Map.get(hooks, "verdicts", []))
     receipts = List.wrap(Map.get(hooks, "receipts", []))
     schedule = List.wrap(Map.get(hooks, "schedule", []))
@@ -60,8 +61,14 @@ defmodule AshA2A.SA2A.ResultProjection do
     @prefix xsd: <#{@xsd}> .
     """
 
+    status =
+      case Map.get(hooks, "status") do
+        nil -> "ABSENT"
+        value -> entry_to_string(value)
+      end
+
     core = [
-      triple(subject, "sa2a:status", literal(to_string(Map.get(hooks, "status", "ABSENT")))),
+      triple(subject, "sa2a:status", literal(status)),
       triple(subject, "sa2a:verdictCount", integer(length(verdicts))),
       triple(subject, "sa2a:receiptCount", integer(length(receipts))),
       triple(subject, "sa2a:scheduleLength", integer(length(schedule)))
@@ -71,12 +78,12 @@ defmodule AshA2A.SA2A.ResultProjection do
       schedule
       |> Enum.with_index()
       |> Enum.map(fn {entry, index} ->
-        node = "<#{@ns}hookrun:#{vector_id}:schedule:#{index}>"
+        node = "<#{@ns}hookrun:#{encoded_id}:schedule:#{index}>"
 
         [
           triple(subject, "sa2a:hasScheduleEntry", node),
           triple(node, "sa2a:index", integer(index)),
-          triple(node, "sa2a:entry", literal(to_string(entry)))
+          triple(node, "sa2a:entry", literal(entry_to_string(entry)))
         ]
       end)
       |> List.flatten()
@@ -87,7 +94,7 @@ defmodule AshA2A.SA2A.ResultProjection do
         items
         |> Enum.with_index()
         |> Enum.flat_map(fn {item, index} ->
-          node = "<#{@ns}hookrun:#{vector_id}:#{kind}:#{index}>"
+          node = "<#{@ns}hookrun:#{encoded_id}:#{kind}:#{index}>"
 
           [
             triple(subject, "sa2a:#{predicate}", node),
@@ -120,12 +127,19 @@ defmodule AshA2A.SA2A.ResultProjection do
           "#{Map.get(dialect, "detail")}\n"
       end)
 
-    replay = Map.get(result, "replay", %{})
-    hooks = Map.get(result, "hooks", %{})
+    replay = result |> Map.get("replay") |> coerce_map()
+    hooks = result |> Map.get("hooks") |> coerce_map()
+
+    schedule =
+      case Map.get(hooks, "schedule") do
+        entries when is_list(entries) -> Enum.map(entries, &entry_to_string/1)
+        _ -> []
+      end
 
     algorithms =
       result
-      |> Map.get("hash_algorithms", %{})
+      |> Map.get("hash_algorithms")
+      |> coerce_map()
       |> Enum.sort_by(fn {k, _} -> k end)
       |> Enum.map_join(",", fn {k, v} -> "#{k}=#{v}" end)
 
@@ -133,7 +147,7 @@ defmodule AshA2A.SA2A.ResultProjection do
     graph_hash=#{Map.get(result, "graph_hash")}
     profile_hash=#{Map.get(result, "profile_hash")}
     #{dialects}replay=#{Map.get(replay, "status")}|#{Map.get(replay, "first_hash")}|#{Map.get(replay, "second_hash")}
-    hooks=#{Map.get(hooks, "status")}|#{length(List.wrap(Map.get(hooks, "verdicts", [])))}|#{length(List.wrap(Map.get(hooks, "receipts", [])))}|#{Enum.join(List.wrap(Map.get(hooks, "schedule", [])), ",")}
+    hooks=#{Map.get(hooks, "status")}|#{length(List.wrap(Map.get(hooks, "verdicts", [])))}|#{length(List.wrap(Map.get(hooks, "receipts", [])))}|#{Enum.join(schedule, ",")}
     hash_algorithms=#{algorithms}
     """
   end
@@ -180,6 +194,23 @@ defmodule AshA2A.SA2A.ResultProjection do
     |> String.replace("\r", "\\r")
     |> String.replace("\t", "\\t")
   end
+
+  defp encode_vector_id!(vector_id) do
+    if vector_id == "" or not String.valid?(vector_id) do
+      raise ArgumentError, "vector_id must be a non-empty valid UTF-8 string"
+    end
+
+    URI.encode(vector_id, &URI.char_unreserved?/1)
+  end
+
+  defp coerce_map(value) when is_map(value) and not is_struct(value), do: value
+  defp coerce_map(_value), do: %{}
+
+  defp entry_to_string(entry) when is_binary(entry), do: entry
+  defp entry_to_string(entry) when is_map(entry) or is_list(entry), do: canonical_json(entry)
+  defp entry_to_string(nil), do: "null"
+  defp entry_to_string(entry) when is_atom(entry) or is_number(entry), do: to_string(entry)
+  defp entry_to_string(entry), do: inspect(entry)
 
   defp triple(subject, predicate, object), do: "#{subject} #{predicate} #{object} ."
   defp literal(value), do: "\"" <> escape_literal(value) <> "\""

@@ -12,12 +12,20 @@ defmodule AshA2A.Authority.Source.AllowAll do
   @env Mix.env()
 
   @impl true
-  def check(actor_id, action, context, opts),
-    do: __check__(env(), actor_id, action, context, opts)
+  def check(actor_id, action, context, opts) do
+    case env() do
+      :prod -> __check__(:prod, actor_id, action, context, opts)
+      current_env -> __check__(current_env, actor_id, action, context, opts)
+    end
+  end
 
-  # Compile-time env OR a runtime release marker (RELEASE_NAME is set by mix releases).
+  # Compile-time env, runtime release marker (RELEASE_NAME is set by mix releases),
+  # or strict security preflight mode.
   defp env do
-    if @env == :prod or System.get_env("RELEASE_NAME") != nil, do: :prod, else: @env
+    if @env == :prod or System.get_env("RELEASE_NAME") != nil or
+         AshA2A.Authority.SecurityPreflight.strict?(),
+       do: :prod,
+       else: @env
   end
 
   @doc false

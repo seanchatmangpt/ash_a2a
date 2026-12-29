@@ -140,16 +140,21 @@ defmodule AshA2A.Security.KMS.Local do
   end
 
   @impl true
+  def handle_call({:wrap, kek_id, _dek}, _from, state)
+      when not is_binary(kek_id) or kek_id == "" do
+    {:reply, {:error, :invalid_kek_id}, state}
+  end
+
   def handle_call({:wrap, kek_id, dek}, _from, state)
       when is_binary(dek) and byte_size(dek) == 32 do
     case get_kek(state, kek_id).current do
       nil ->
         {version, key, state2} = mint_version(state, kek_id)
-        {:reply, {:ok, wrap_under(key, dek), version}, state2}
+        {:reply, {:ok, wrap_under(key, dek, kek_id, version), version}, state2}
 
       version ->
         kek = get_kek(state, kek_id)
-        {:reply, {:ok, wrap_under(kek.versions[version], dek), version}, state}
+        {:reply, {:ok, wrap_under(kek.versions[version], dek, kek_id, version), version}, state}
     end
   end
 
@@ -162,11 +167,16 @@ defmodule AshA2A.Security.KMS.Local do
 
     case kek.versions do
       %{^version => key} ->
-        {:reply, unwrap_under(key, wrapped), state}
+        {:reply, unwrap_under(key, wrapped, kek_id, version), state}
 
       _ ->
         {:reply, {:error, {:unknown_kek_version, version}}, state}
     end
+  end
+
+  def handle_call({:current_version, kek_id}, _from, state)
+      when not is_binary(kek_id) or kek_id == "" do
+    {:reply, {:error, :invalid_kek_id}, state}
   end
 
   def handle_call({:current_version, kek_id}, _from, state) do
@@ -178,6 +188,11 @@ defmodule AshA2A.Security.KMS.Local do
       version ->
         {:reply, {:ok, version}, state}
     end
+  end
+
+  def handle_call({:rotate, kek_id}, _from, state)
+      when not is_binary(kek_id) or kek_id == "" do
+    {:reply, {:error, :invalid_kek_id}, state}
   end
 
   def handle_call({:rotate, kek_id}, _from, state) do
@@ -213,16 +228,29 @@ defmodule AshA2A.Security.KMS.Local do
     {version, key, %{state | keks: Map.put(state.keks, kek_id, kek2)}}
   end
 
-  defp wrap_under(kek, dek) do
+  defp wrap_aad(kek_id, version) when is_binary(kek_id) and is_integer(version) do
+    <<byte_size(kek_id)::unsigned-big-32, kek_id::binary, version::unsigned-big-64>>
+  end
+
+  defp wrap_under(kek, dek, kek_id, version) do
     iv = :crypto.strong_rand_bytes(12)
-    {ct, tag} = :crypto.crypto_one_time_aead(:aes_256_gcm, kek, iv, dek, <<>>, true)
+    aad = wrap_aad(kek_id, version)
+    {ct, tag} = :crypto.crypto_one_time_aead(:aes_256_gcm, kek, iv, dek, aad, true)
     <<iv::binary-size(12), tag::binary-size(16), ct::binary>>
   end
 
-  defp unwrap_under(kek, <<iv::binary-size(12), tag::binary-size(16), ct::binary>>) do
+  defp unwrap_under(
+         kek,
+         <<iv::binary-size(12), tag::binary-size(16), ct::binary>>,
+         kek_id,
+         version
+       )
+       when byte_size(ct) == 32 do
+    aad = wrap_aad(kek_id, version)
+
     try do
-      case :crypto.crypto_one_time_aead(:aes_256_gcm, kek, iv, ct, <<>>, tag, false) do
-        plaintext when is_binary(plaintext) -> {:ok, plaintext}
+      case :crypto.crypto_one_time_aead(:aes_256_gcm, kek, iv, ct, aad, tag, false) do
+        plaintext when is_binary(plaintext) and byte_size(plaintext) == 32 -> {:ok, plaintext}
         _ -> {:error, :unwrap_auth_failed}
       end
     rescue
@@ -230,7 +258,7 @@ defmodule AshA2A.Security.KMS.Local do
     end
   end
 
-  defp unwrap_under(_kek, _malformed) do
+  defp unwrap_under(_kek, _malformed, _kek_id, _version) do
     {:error, :malformed_wrapped_dek}
   end
 end

@@ -6,7 +6,7 @@ defmodule AshA2A.Courts.GraphLawCourtTest do
   @moduledoc """
   Court 14: AshA2A.GraphLaw admission, SHACL and law-package refusals.
 
-  Real collaborators only: the vendored `praxis_graphlaw.wasm`, a real `node`
+  Real collaborators only: the vendored `graphlaw.wasm`, a real `node`
   subprocess, the in-BEAM Wasmex host, real files in a per-test tmp dir. If
   the engine, node, or the vendored artifact is absent this court FAILS
   loudly (setup assertions); it never skips.
@@ -184,7 +184,7 @@ defmodule AshA2A.Courts.GraphLawCourtTest do
 
     assert Fx.sha256_hex(File.read!(GraphLaw.wasm_path())) == before_sha
     assert before_sha == EngineLoad.pinned_sha256()
-    refute File.exists?(Path.join(ctx.tmp, "dest/praxis_graphlaw.wasm"))
+    refute File.exists?(Path.join(ctx.tmp, "dest/graphlaw.wasm"))
   end
 
   test "RED WITNESS: a one-byte-tampered engine is refused while the real one is admitted", ctx do
@@ -219,9 +219,11 @@ defmodule AshA2A.Courts.GraphLawCourtTest do
 
     assert flipped_code in [:graphlaw_wasm_invalid, :graphlaw_wasm_digest_mismatch]
 
-    # and the real artifact still opens, pinned, and answers the BLAKE3 vector
+    # and the real artifact still opens, pinned, and answers canonical SHA-512
     assert ctx.shared_digest == EngineLoad.pinned_sha256()
-    assert {:ok, Fx.blake3_abc()} == WasmexSession.call(ctx.shared_session, :blake3_hex, ["abc"])
+    assert {:ok, Fx.base_sha512()} == WasmexSession.call(ctx.shared_session, :graph_hash, [Fx.base_ttl()])
+    assert {:error, %{code: :graphlaw_unknown_function}} =
+             WasmexSession.call(ctx.shared_session, :legacy_unknown_hash, ["abc"])
   end
 
   test "manifest: committed manifest is readable and its digests match the artifact" do
@@ -250,12 +252,12 @@ defmodule AshA2A.Courts.GraphLawCourtTest do
     assert Manifest.content_digest(written) == written["content_digest"]
   end
 
-  test "wasm engine (real): version, BLAKE3 vector, canonical hash, SHACL verdicts" do
+  test "wasm engine (real): version, SHA-512 canonical hash, SHACL verdicts" do
     assert {:ok, version} = Wasm.version()
-    assert version =~ "praxis-graphlaw"
-    assert {:ok, Fx.blake3_abc()} == Wasm.blake3_hex("abc")
+    assert version == "26.12.29"
 
     assert {:ok, base} = Wasm.graph_hash(Fx.base_ttl())
+    assert base == Fx.base_sha512()
     assert {:ok, same} = Wasm.graph_hash(Fx.relabelled_reordered_ttl())
     assert {:ok, other} = Wasm.graph_hash(Fx.different_ttl())
     assert base == same
@@ -281,8 +283,9 @@ defmodule AshA2A.Courts.GraphLawCourtTest do
     assert {:ok, real} = Wasm.validate_all(Fx.base_ttl() <> witness, "", "", "", "")
     assert {:ok, %{"status" => "REFUSED"}} = Wasm.dialect(real, "N3_DENIAL")
 
-    assert {:ok, junk} = Wasm.validate_all("this is not turtle <<<" <> witness, "", "", "", "")
-    assert {:ok, %{"status" => "ADMITTED"}} = Wasm.dialect(junk, "N3_DENIAL")
+    # Canonical WASI graphlaw.wasm fails closed on malformed Turtle syntax.
+    assert {:error, %{code: :graphlaw_engine_error}} =
+             Wasm.validate_all("this is not turtle <<<" <> witness, "", "", "", "")
 
     assert {:ok, %{"status" => "ADMITTED"} = hooks} = Wasm.run_hooks(Fx.base_ttl(), Fx.event_ttl())
     assert Map.has_key?(hooks, "verdicts")
@@ -291,12 +294,13 @@ defmodule AshA2A.Courts.GraphLawCourtTest do
   test "wasm node transport agrees with in-BEAM host and leaves no request files", %{tmp: tmp} do
     run_dir = Path.join(tmp, "node_requests")
     File.mkdir_p!(run_dir)
-    calls = [{:graphlaw_version, []}, {:graph_hash, [Fx.base_ttl()]}, {:blake3_hex, ["abc"]}]
+    calls = [{:graphlaw_version, []}, {:graph_hash, [Fx.base_ttl()]}]
 
     assert {:ok, via_node} = Wasm.batch(calls, transport: :node, tmp_dir: run_dir)
     assert {:ok, via_default} = Wasm.batch(calls)
-    assert [_, _, blake3] = via_node
-    assert blake3 == Fx.blake3_abc()
+    assert [ver, hash] = via_node
+    assert ver == "26.12.29"
+    assert hash == Fx.base_sha512()
     assert via_node == via_default
     assert File.ls!(run_dir) == []
   end
@@ -305,19 +309,27 @@ defmodule AshA2A.Courts.GraphLawCourtTest do
     assert {:ok, probe} = WasmHost.probe()
     assert WasmHost.probe_acceptable?(probe)
     assert WasmHost.probe_failures(probe) == []
-    assert probe.blake3_abc == Fx.blake3_abc()
+    assert probe.graph_hash_base == Fx.base_sha512()
 
-    broken = %{probe | canonical_order_invariant: false, blake3_abc_matches_published_vector: false}
+    broken = %{probe | canonical_order_invariant: false, distinct_graph_distinct_hash: false}
     refute WasmHost.probe_acceptable?(broken)
     assert length(WasmHost.probe_failures(broken)) == 2
   end
 
-  test "runtime B: real out-of-BEAM host session answers the BLAKE3 vector and closes" do
+  test "runtime B: real out-of-BEAM host session answers canonical SHA-512 and closes" do
     assert :ok = RuntimeB.available?()
     assert {:ok, %{session: session, wasm_digest: digest}} = RuntimeB.open()
     assert is_binary(digest) and digest != ""
-    assert {:ok, Fx.blake3_abc()} == RuntimeB.call(session, :blake3_hex, ["abc"])
+    assert {:ok, Fx.base_sha512()} == RuntimeB.call(session, :graph_hash, [Fx.base_ttl()])
     assert :ok = RuntimeB.close(session)
+  end
+
+  test "RW-M6b: DigestCanon rejects non-SHA-512 digest encodings fail-closed" do
+    alias AshA2A.Genesis.DigestCanon
+
+    assert {:error, {:malformed_digest, _}} = DigestCanon.decode("sha256:" <> String.duplicate("a", 64))
+    assert {:error, {:malformed_digest, _}} = DigestCanon.decode(String.duplicate("a", 64))
+    assert {:error, {:malformed_digest, _}} = DigestCanon.decode("md5:d41d8cd98f00b204e9800998ecf8427e")
   end
 
   test "vendor: crate_version reads a real Cargo.toml and is nil when absent", %{tmp: tmp} do

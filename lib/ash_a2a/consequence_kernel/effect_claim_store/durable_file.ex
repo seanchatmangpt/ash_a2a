@@ -24,7 +24,7 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
       only over-fence, never under-fence.
     * `complete/2` records the result once (`{:error, {:already_complete, r}}`
       thereafter) and refuses an unclaimed digest (`{:error, :not_claimed}`).
-    * Every record and the head carry an HMAC-SHA256 under a mandatory key
+    * Every record and the head carry an HMAC-SHA512 under a mandatory key
       (`:claim_store_key`, else `:receipt_outbox_key`, else
       `:receipt_binding_key`; >= 32 bytes; absent is `:claim_key_missing`,
       short is `:claim_key_unavailable`). The record MAC binds the record's
@@ -107,7 +107,13 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
   @spec open(Path.t() | nil, keyword()) :: {:ok, handle()} | {:error, atom()}
   def open(dir, opts \\ []) do
     if ReceiptStore.durable_path?(dir) do
-      with {:ok, key} <- validate_key(Keyword.get(opts, :key) || env_key()) do
+      raw_key =
+        case Keyword.fetch(opts, :key) do
+          {:ok, k} -> k
+          :error -> env_key()
+        end
+
+      with {:ok, key} <- validate_key(raw_key) do
         {:ok, %{dir: Path.expand(dir), key: key}}
       end
     else
@@ -176,7 +182,7 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
   # Result is stored as a typed binary wrapper so the outer record always
   # decodes; a result that cannot be decoded fails only its own digest.
   defp encode_result(result) do
-    bin = :erlang.term_to_binary(result)
+    bin = :erlang.term_to_binary(result, [:deterministic])
 
     # Must round-trip the same [:safe] decode the read path uses.
     # sobelow_skip ["Misc.BinToTerm"]
@@ -196,11 +202,11 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
   # Legacy records stored the raw term.
   defp decode_result(raw), do: {:ok, raw}
 
-  defp digest_name(digest) do
+  defp digest_name(digest) when is_binary(digest) and byte_size(digest) > 0 do
     {:ok, name(digest)}
-  rescue
-    _ -> {:error, :invalid_digest}
   end
+
+  defp digest_name(_), do: {:error, :invalid_digest}
 
   @doc "Reads the record for `digest`: `{:ok, %{state, generation, result}}`, `:not_found` or an error."
   @spec fetch(binary(), Path.t() | handle() | nil) :: {:ok, map()} | :not_found | {:error, term()}
@@ -222,7 +228,7 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
 
   # -- internals --
 
-  @zero <<0::256>>
+  @zero <<0::512>>
   @rec_ctx "SA2A-CLAIM-REC-v1\0"
   @head_ctx "SA2A-CLAIM-HEAD-v1\0"
 
@@ -327,6 +333,8 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
 
   defp stale_ms, do: Application.get_env(:ash_a2a, :claim_store_lock_stale_ms, @lock_stale_ms)
 
+  defp stale_s, do: max(div(stale_ms(), 1000), 1)
+
   defp lock_age_s(path) do
     case File.stat(path, time: :posix) do
       {:ok, %{mtime: m}} -> System.os_time(:second) - m
@@ -337,7 +345,7 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
   defp stale?(lock) do
     case lock_age_s(lock) do
       nil -> false
-      age -> age > div(stale_ms(), 1000)
+      age -> age > stale_s()
     end
   end
 
@@ -345,7 +353,7 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
   defp fresh?(path) do
     case lock_age_s(path) do
       nil -> false
-      age -> age <= div(stale_ms(), 1000)
+      age -> age <= stale_s()
     end
   end
 
@@ -421,14 +429,27 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
   @doc false
   # Normalized `ps -o lstart=` for the pid, or nil when unobtainable.
   def process_start(pid) do
-    with {:ok, n} <- parse_pid(pid),
-         ps when is_binary(ps) <- System.find_executable("ps"),
-         {out, 0} <-
-           System.cmd(ps, ["-o", "lstart=", "-p", Integer.to_string(n)], stderr_to_stdout: true),
-         s when s != "" <- out |> String.split() |> Enum.join(" ") do
-      s
-    else
-      _ -> nil
+    case parse_pid(pid) do
+      {:ok, n} ->
+        case System.find_executable("ps") do
+          ps when is_binary(ps) ->
+            case System.cmd(ps, ["-o", "lstart=", "-p", Integer.to_string(n)],
+                   stderr_to_stdout: true
+                 ) do
+              {out, 0} ->
+                s = out |> String.split() |> Enum.join(" ")
+                if s != "", do: s, else: nil
+
+              {_, _} ->
+                nil
+            end
+
+          nil ->
+            nil
+        end
+
+      :error ->
+        nil
     end
   end
 
@@ -466,7 +487,7 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
           :unverified ->
             age = lock_age_s(lock)
 
-            if is_integer(age) and age > 10 * div(stale_ms(), 1000) do
+            if is_integer(age) and age > 10 * stale_s() do
               reap(lock, holder)
             else
               {:wait, holder}
@@ -483,31 +504,36 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
   # a foreign pid namespace, so it is never judged dead here. It is reaped only
   # by the age ceiling (10x stale) applied in `steal/1`.
   def holder_status(%{host: h, pid: pid} = holder) when is_binary(h) do
-    with true <- h == host(),
-         {:ok, n} <- parse_pid(pid) do
-      case pid_state(n) do
-        :dead ->
-          :dead
+    if h == host() do
+      case parse_pid(pid) do
+        {:ok, n} ->
+          case pid_state(n) do
+            :dead ->
+              :dead
 
-        :alive ->
-          case Map.get(holder, :start) do
-            s when s in [nil, "unknown"] ->
-              :unverified
+            :alive ->
+              case Map.get(holder, :start) do
+                s when s in [nil, "unknown"] ->
+                  :unverified
 
-            recorded ->
-              case process_start(n) do
-                nil -> :unverified
-                ^recorded -> :alive_verified
-                # same pid, different start time: the pid was recycled
-                _ -> :dead
+                recorded ->
+                  case process_start(n) do
+                    nil -> :unverified
+                    ^recorded -> :alive_verified
+                    # same pid, different start time: the pid was recycled
+                    _ -> :dead
+                  end
               end
+
+            {:error, _} ->
+              :unverified
           end
 
-        {:error, _} ->
+        :error ->
           :unverified
       end
     else
-      _ -> :unverified
+      :unverified
     end
   end
 
@@ -524,7 +550,7 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
     case File.mkdir(guard) do
       :ok ->
         try do
-          if same_holder?(judged, read_holder(lock)) do
+          if same_holder?(judged, read_holder(lock)) and stale?(lock) do
             do_reap(lock, judged)
           else
             {:wait, :changed_during_steal}
@@ -534,7 +560,7 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
         end
 
       {:error, :eexist} ->
-        guard_stale_s = div(stale_ms(), 1000)
+        guard_stale_s = stale_s()
 
         case lock_age_s(guard) do
           age when is_integer(age) and age > guard_stale_s -> File.rmdir(guard)
@@ -596,7 +622,7 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
       # exists? guard narrows (does not close) that window.
       # When the lock path is re-occupied the grave is KEPT: it may hold a live
       # holder's lock (pinned by ash_a2a_l10_durable_lock_test).
-      _restored? = not File.exists?(lock) and File.rename(grave, lock) == :ok
+      _restored? = not match?({:ok, _}, File.lstat(lock)) and File.rename(grave, lock) == :ok
 
       {:error, {:claim_store_lock_held, :changed_during_steal}}
     end
@@ -622,11 +648,12 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
     end
   end
 
-  defp name(digest), do: Base.encode16(:crypto.hash(:sha256, digest), case: :lower)
+  defp name(digest) when is_binary(digest) and byte_size(digest) > 0,
+    do: Base.encode16(:crypto.hash(:sha512, digest), case: :lower)
   defp claim_path(dir, name), do: Path.join([dir, "claims", name])
   defp fence_path(dir), do: Path.join(dir, "fence")
 
-  defp mac(key, ctx, bin), do: :crypto.mac(:hmac, :sha256, key, [ctx, bin])
+  defp mac(key, ctx, bin), do: :crypto.mac(:hmac, :sha512, key, [ctx, bin])
   defp rec_mac(key, name, body), do: mac(key, @rec_ctx, [name, 0, body])
 
   # Authenticated audit of head + every record. Fail closed on any mismatch.
@@ -656,7 +683,7 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
     case File.ls(Path.join(dir, "claims")) do
       {:ok, names} ->
         names
-        |> Enum.reject(&String.contains?(&1, ".tmp."))
+        |> Enum.reject(&Regex.match?(~r/\A[0-9a-f]{128}\.tmp\.\d+\z/, &1))
         |> Enum.reduce_while({:ok, %{}}, fn n, {:ok, acc} ->
           case read_authenticated(claim_path(dir, n), fn body -> rec_mac(key, n, body) end) do
             {:ok, tag, rec} -> {:cont, {:ok, Map.put(acc, n, {tag, rec})}}
@@ -724,14 +751,14 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
 
   defp encode(term), do: :erlang.term_to_binary(term, [:deterministic])
 
-  # Trust boundary: bodies are HMAC-SHA256 authenticated against this store's
+  # Trust boundary: bodies are HMAC-SHA512 authenticated against this store's
   # own key before decode (:crypto.hash_equals), and the decode is `[:safe]`,
   # so tampered bytes fail the MAC before `binary_to_term` ever runs and a
   # corrupted authenticated body cannot mint atoms or deserialize funs.
   # sobelow_skip ["Misc.BinToTerm"]
   defp read_authenticated(path, mac_fun) do
     case File.read(path) do
-      {:ok, <<sum::binary-size(32), body::binary>>} ->
+      {:ok, <<sum::binary-size(64), body::binary>>} ->
         expected = mac_fun.(body)
 
         if :crypto.hash_equals(sum, expected) do
@@ -788,7 +815,7 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.DurableFile do
     end
   end
 
-  defp stale_tmp_name?(name, nil), do: Regex.match?(~r/\.tmp\.\d+$/, name)
+  defp stale_tmp_name?(name, nil), do: Regex.match?(~r/\.tmp\.\d+\z/, name)
 
   defp stale_tmp_name?(name, prefix),
     do: String.starts_with?(name, prefix <> ".tmp.") and stale_tmp_name?(name, nil)

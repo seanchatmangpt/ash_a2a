@@ -67,7 +67,7 @@ defmodule AshA2A.DfCM.FleetIntake do
   def digest(id) do
     with {:ok, donor} <- fetch(id),
          :ok <- validate_donor(donor) do
-      Canonical.digest(donor)
+      Canonical.digest_sha512(donor)
     end
   end
 
@@ -75,8 +75,8 @@ defmodule AshA2A.DfCM.FleetIntake do
   def project(id, payload \\ %{}) when is_map(payload) do
     with {:ok, donor} <- fetch(id),
          :ok <- validate_donor(donor),
-         {:ok, payload_digest} <- Canonical.digest(payload),
-         {:ok, donor_digest} <- Canonical.digest(donor) do
+         {:ok, payload_digest} <- Canonical.digest_sha512(payload),
+         {:ok, donor_digest} <- Canonical.digest_sha512(donor) do
       {:ok,
        %{
          "schema" => "ash-a2a.dfcm-fleet-projection.v1",
@@ -98,7 +98,7 @@ defmodule AshA2A.DfCM.FleetIntake do
   def admit_projection(id, projection) when is_map(projection) do
     with {:ok, donor} <- fetch(id),
          :ok <- validate_donor(donor),
-         {:ok, donor_digest} <- Canonical.digest(donor),
+         {:ok, donor_digest} <- Canonical.digest_sha512(donor),
          :ok <-
            require_projection(projection["schema"] == "ash-a2a.dfcm-fleet-projection.v1", :schema),
          :ok <- require_projection(projection["donor"] == id, :donor),
@@ -165,6 +165,16 @@ defmodule AshA2A.DfCM.FleetIntake do
       donor["subject"] != donor["repository"] <> "@" <> donor["sha"] ->
         invalid_field(:subject, donor["subject"])
 
+      not is_binary(donor["capability"]) or donor["capability"] == "" ->
+        invalid_field(:capability, donor["capability"])
+
+      not is_binary(donor["owner"]) or donor["owner"] == "" ->
+        invalid_field(:owner, donor["owner"])
+
+      standing_closed?(donor) and
+          (not is_binary(donor["standing_source"]) or donor["standing_source"] == "") ->
+        invalid_field(:standing_source, donor["standing_source"])
+
       standing_closed?(donor) and donor["technical_standing"] != "QUALIFIED" ->
         invalid_field(:technical_standing, donor["technical_standing"])
 
@@ -206,7 +216,12 @@ defmodule AshA2A.DfCM.FleetIntake do
     end
   end
 
-  defp standing_closed?(donor), do: is_binary(donor["standing_source"])
+  defp standing_closed?(donor) do
+    not is_nil(donor["standing_source"]) or
+      not is_nil(donor["technical_standing"]) or
+      not is_nil(donor["external_standing"]) or
+      not is_nil(donor["runtime_authority"])
+  end
 
   defp standing_binding(donor) do
     %{
@@ -221,8 +236,18 @@ defmodule AshA2A.DfCM.FleetIntake do
     }
   end
 
-  defp digest?(value),
-    do: is_binary(value) and Regex.match?(~r/\Asha256:[0-9a-f]{64}\z/, value)
+  defp digest?("sha512:" <> hex), do: non_zero_hex?(hex, 128)
+  defp digest?(_), do: false
+
+  defp non_zero_hex?(hex, len) when byte_size(hex) == len do
+    hex != String.duplicate("0", len) and lower_hex?(hex)
+  end
+
+  defp non_zero_hex?(_, _), do: false
+
+  defp lower_hex?(<<c, rest::binary>>) when c in ?0..?9 or c in ?a..?f, do: lower_hex?(rest)
+  defp lower_hex?(<<>>), do: true
+  defp lower_hex?(_), do: false
 
   defp require_projection(true, _field), do: :ok
 

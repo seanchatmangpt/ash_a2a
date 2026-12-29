@@ -3,5 +3,6 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.C2.ConfusedDeputy do
-  def refuse?(requested, authenticated), do: requested != authenticated
+  def refuse?(requested, authenticated),
+    do: not (is_binary(requested) and byte_size(requested) > 0 and requested === authenticated)
 end

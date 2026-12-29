@@ -28,6 +28,7 @@ defmodule AshA2A.Courts.SA2AOntologyCourtTest do
   # -- helpers ---------------------------------------------------------------
 
   defp sha(bin), do: :crypto.hash(:sha256, bin) |> Base.encode16(case: :lower)
+  defp sha512_hex(bin), do: :crypto.hash(:sha512, bin) |> Base.encode16(case: :lower)
 
   defp scratch(prefix) do
     dir = Path.join(System.tmp_dir!(), "c16_#{prefix}_#{System.unique_integer([:positive])}")
@@ -584,6 +585,8 @@ defmodule AshA2A.Courts.SA2AOntologyCourtTest do
     test "claim_store_dir_not_durable and claim_key_unavailable at open" do
       assert {:error, :claim_store_dir_not_durable} = DurableFile.open(System.tmp_dir!(), key: @key)
       assert {:error, :claim_key_unavailable} = DurableFile.open(durable_scratch(), key: "short")
+      assert {:error, :claim_key_unavailable} = DurableFile.open(durable_scratch(), key: String.duplicate("k", 16))
+      assert {:error, :claim_key_unavailable} = DurableFile.open(durable_scratch(), key: String.duplicate("k", 31))
       assert {:ok, %{key: @key}} = DurableFile.open(durable_scratch(), key: @key)
     end
 
@@ -616,7 +619,7 @@ defmodule AshA2A.Courts.SA2AOntologyCourtTest do
       {:ok, h} = DurableFile.open(dir, key: @key)
       assert :ok = DurableFile.claim("d1", 1, h)
 
-      record = Path.join([dir, "claims", sha("d1")])
+      record = Path.join([dir, "claims", sha512_hex("d1")])
       assert File.regular?(record)
       File.rm!(record)
 
@@ -918,6 +921,8 @@ defmodule AshA2A.SA2ADiataxisClosureTest do
   describe "COURT-02: RFC-BCR-0001 Core + Amendment A2 EHT Capacity Membrane (W-C2)" do
     alias AshA2A.Sovereign.{BcrEhtMembrane, ReceiptSeal}
 
+    @bcr_hmac_key "c16-bcr-phase0-test-key-32-bytes!"
+
     defp pinned_bcr_ctx do
       %{
         pinned_vocab_ni: ReceiptSeal.ni_sha512("bcr-public-tbox-pin-v1"),
@@ -935,6 +940,10 @@ defmodule AshA2A.SA2ADiataxisClosureTest do
           digest_alg: "SHA-512",
           sig_alg: "ML-DSA-87",
           earl_outcome: :passed,
+          earl_admission: %{
+            earl_outcome: :passed,
+            proof_digest: "sha512:" <> (:crypto.hash(:sha512, "bcr-earl-admission-v1") |> Base.encode16(case: :lower))
+          },
           sovereign_delta_source: "urn:oid:2.999.1.1",
           live_r2rml_verified: true,
           legacy_attachment_indicator: false,
@@ -985,7 +994,8 @@ defmodule AshA2A.SA2ADiataxisClosureTest do
           b_total_min_per_week: 3000,
           u_gap_min_per_week: 120,
           delta_e_cutover_min_per_week: 360,
-          base_entity_mass_min_per_week: 900
+          base_entity_mass_min_per_week: 900,
+          epoch_seq: 1
         },
         overrides
       )
@@ -993,16 +1003,18 @@ defmodule AshA2A.SA2ADiataxisClosureTest do
 
     test "admits valid core BCR transition and seals non-sovereign 4-station EHT escape-velocity assay" do
       ctx = pinned_bcr_ctx()
-      assert {:ok, bcr_receipt} = BcrEhtMembrane.admit_bcr_transition(valid_bcr_tx(ctx), ctx)
+      assert {:ok, bcr_receipt} = BcrEhtMembrane.admit_bcr_transition(valid_bcr_tx(ctx), ctx, key: @bcr_hmac_key)
       assert bcr_receipt["domain_separator"] == "RFC-BCR-0001|RECEIPT|v1|"
       assert bcr_receipt["receipt_profile"] == "SHA-512-CHAIN-PHASE0"
-      assert :ok = ReceiptSeal.verify_receipt(bcr_receipt, sovereign_only: true)
+      assert bcr_receipt["sovereign_authority"] == true
+      assert :ok = ReceiptSeal.verify_receipt(bcr_receipt, sovereign_only: true, key: @bcr_hmac_key)
 
-      assert {:ok, assay_res} = BcrEhtMembrane.evaluate_eht_capacity(valid_eht_assay())
+      assert {:ok, assay_res} = BcrEhtMembrane.evaluate_eht_capacity(valid_eht_assay(), key: @bcr_hmac_key)
       assert assay_res.classification == :escape_velocity_eligible
       assert assay_res.sovereign_authority == false
       assert assay_res.receipt["domain_separator"] == "RFC-BCR-0001-A2|SHADOW-CAPACITY|v1|"
-      assert :ok = ReceiptSeal.verify_receipt(assay_res.receipt)
+      assert assay_res.receipt["sovereign_authority"] == false
+      assert :ok = ReceiptSeal.verify_receipt(assay_res.receipt, sovereign_only: false, key: @bcr_hmac_key)
 
       # Verify zero B-9 / A1 V-TAS codes registered in W-C2
       for sym <- ["BCR-E006", "BCR-E007", "BCR-E008", "BCR-E010", "BCR-E012", "BCR-E022", "BCR-E023", "BCR-E024", "BCR-E025"] do
@@ -1016,7 +1028,7 @@ defmodule AshA2A.SA2ADiataxisClosureTest do
 
     test "EHT closure invariants are strictly 0-delta under 10x station amplitude gain and +1777 phase shift" do
       base = valid_eht_assay()
-      {:ok, res_base} = BcrEhtMembrane.evaluate_eht_capacity(base)
+      {:ok, res_base} = BcrEhtMembrane.evaluate_eht_capacity(base, key: @bcr_hmac_key)
 
       # Perturb station :s2 amplitude by 10x and phase by +1777 ticks on every incident baseline
       perturbed_baselines =
@@ -1033,7 +1045,7 @@ defmodule AshA2A.SA2ADiataxisClosureTest do
           {{a, b}, %{phi: phi2, v: v2}}
         end)
 
-      {:ok, res_pert} = BcrEhtMembrane.evaluate_eht_capacity(%{base | baselines: perturbed_baselines})
+      {:ok, res_pert} = BcrEhtMembrane.evaluate_eht_capacity(%{base | baselines: perturbed_baselines}, key: @bcr_hmac_key)
 
       assert res_pert.closure_phases == res_base.closure_phases
       assert res_pert.closure_amplitudes == res_base.closure_amplitudes
@@ -1072,7 +1084,9 @@ defmodule AshA2A.SA2ADiataxisClosureTest do
     test "RED WITNESS RW-BCR-22/23/24/25: EHT rejects HORIZON_TRAPPED, <4/shared authority, gap dishonesty/B_total>3600, and shadow promotion" do
       # RW-BCR-22: HORIZON_TRAPPED when free bandwidth < delta_e without independent turnaround
       assert {:error, :bcr_e022, %{classification: :horizon_trapped}} =
-               BcrEhtMembrane.evaluate_eht_capacity(valid_eht_assay(%{override_l_obs_min: 2800, b_total_min_per_week: 3000}))
+               BcrEhtMembrane.evaluate_eht_capacity(
+                 valid_eht_assay(%{base_entity_mass_min_per_week: 2800, b_total_min_per_week: 3000})
+               )
 
       # RW-BCR-23: duplicate authority_root across stations (insufficient independent authorities)
       dup_stations = [
@@ -1092,15 +1106,21 @@ defmodule AshA2A.SA2ADiataxisClosureTest do
                BcrEhtMembrane.evaluate_eht_capacity(valid_eht_assay(%{baselines: missing_bl, u_gap_min_per_week: 0}))
 
       # RW-BCR-25: SHADOW-CAPACITY receipt refused from sovereign admission & sovereign_only verify
-      {:ok, %{receipt: shadow_receipt}} = BcrEhtMembrane.evaluate_eht_capacity(valid_eht_assay())
+      {:ok, %{receipt: shadow_receipt}} = BcrEhtMembrane.evaluate_eht_capacity(valid_eht_assay(), key: @bcr_hmac_key)
       assert {:error, :bcr_e025} =
                BcrEhtMembrane.admit_sovereign_from_shadow(shadow_receipt, %{
                  equal_business_stature_points: 4,
                  pull_or_warm_intro_verified: true
                })
 
+      assert {:error, :bcr_e025} =
+               BcrEhtMembrane.admit_sovereign_from_shadow(%{}, %{
+                 equal_business_stature_points: 4,
+                 pull_or_warm_intro_verified: true
+               })
+
       assert {:error, :non_sovereign_domain_separator} =
-               ReceiptSeal.verify_receipt(shadow_receipt, sovereign_only: true)
+               ReceiptSeal.verify_receipt(shadow_receipt, sovereign_only: true, key: @bcr_hmac_key)
     end
   end
 end

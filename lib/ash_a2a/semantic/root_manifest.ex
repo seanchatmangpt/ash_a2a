@@ -39,7 +39,7 @@ defmodule AshA2A.Semantic.RootManifest do
   ## The self-check must not depend on the artifact it pins
 
   The manifest's own content address uses SHA-256 via OTP's `:crypto`, NOT
-  the BLAKE3 inside the `praxis-graphlaw` wasm module this manifest pins.
+  the hash function inside the `graphlaw` wasm module this manifest pins.
   Verifying the engine artifact with a hash function computed BY that same
   engine artifact would be circular: a substituted engine could report
   whatever digest made itself look admitted. Digesting it with an
@@ -48,8 +48,8 @@ defmodule AshA2A.Semantic.RootManifest do
   `canonicalization` pins the RFC S12 graph identity actually executed --
   `AshA2A.Semantic.CanonicalGraph.identity/0` (RDFC-1.0 over RDF.ex, SHA-256
   over sorted N-Quads) -- and `load/2` refuses a pin that names anything else.
-  `hash_algorithms` records BLAKE3 as the ENGINE's graph digest
-  (`engine_graph_digest`), which is not RDFC-1.0. Both are claims about the
+  `hash_algorithms` records SHA-512 as the ENGINE's graph digest
+  (`engine_graph_digest`). Both are claims about the
   pinned machinery's semantics, separate from how this document checks
   itself.
 
@@ -132,14 +132,13 @@ defmodule AshA2A.Semantic.RootManifest do
   # `hash_algorithms` claims are checked against these at use time (§53).
   # `"graph_identity"` names the RDFC-1.0/RDF.ex (in-BEAM) canonicalization
   # hash (SHA-256, ConformanceCorpus.spec/1's `hash_algorithms."graph_identity"`
-  # via `CanonicalGraph.hash_function/0`) -- never the pinned praxis-graphlaw
-  # wasm engine's own graph_hash, which is the separate `"engine_graph_digest"`
-  # (BLAKE3, an engine digest: not blank-node invariant and not RDFC-1.0).
+  # via `CanonicalGraph.hash_function/0`); `"engine_graph_digest"` records the
+  # engine's SHA-512 canonical digest.
   @running_hash_algorithms %{
     "manifest_content" => "sha256",
     "artifact_pin" => "sha256",
     "graph_identity" => "SHA-256",
-    "engine_graph_digest" => "BLAKE3"
+    "engine_graph_digest" => "SHA-512"
   }
 
   @host_manufacturer "ash_a2a"
@@ -169,6 +168,8 @@ defmodule AshA2A.Semantic.RootManifest do
   ]
 
   @engine_unaddressed_keys ["path_hint"]
+
+  @pin_list_fields [:ontology_roots, :semantic_profiles, :validators]
 
   defstruct manifest_version: @manifest_version,
             canonicalization: %{},
@@ -234,9 +235,21 @@ defmodule AshA2A.Semantic.RootManifest do
   """
   @spec artifact_digest(Path.t()) :: {:ok, String.t()} | {:error, refusal()}
   def artifact_digest(path) do
-    case File.read(path) do
-      {:ok, bytes} ->
-        {:ok, digest_bytes(bytes)}
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular}} ->
+        case File.read(path) do
+          {:ok, bytes} ->
+            {:ok, digest_bytes(bytes)}
+
+          {:error, reason} ->
+            refuse(:REFUSED_MANIFEST_ARTIFACT_MISSING, %{path: path, reason: reason})
+        end
+
+      {:ok, %File.Stat{type: type}} ->
+        refuse(:REFUSED_MANIFEST_ARTIFACT_MISSING, %{
+          path: path,
+          reason: {:not_regular_file, type}
+        })
 
       {:error, reason} ->
         refuse(:REFUSED_MANIFEST_ARTIFACT_MISSING, %{path: path, reason: reason})
@@ -372,10 +385,10 @@ defmodule AshA2A.Semantic.RootManifest do
     with {:ok, digest} <- artifact_digest(path) do
       {:ok,
        %{
-         "id" => Keyword.get(spec, :id, "praxis-graphlaw-wasm"),
+         "id" => Keyword.get(spec, :id, "graphlaw-wasm"),
          "artifact_digest" => digest,
          "expected_version" => Keyword.fetch!(spec, :expected_version),
-         "abi" => Keyword.get(spec, :abi, "wasm-bindgen"),
+         "abi" => Keyword.get(spec, :abi, "wasi_snapshot_preview1"),
          "path_hint" => path
        }}
     end
@@ -476,8 +489,10 @@ defmodule AshA2A.Semantic.RootManifest do
      (`:REFUSED_MANIFEST_ENGINE_DRIFT`).
 
   Options: `:root` (default `Path.dirname(path)`), `:require_engine`
-  (default `true`), plus any `AshA2A.Semantic.RootManifest.EngineProbe`
-  path overrides, which are forwarded.
+  (default `true`), `:now` (default `nil`, optional caller-supplied
+  timestamp recorded in `:verified_at`), plus any
+  `AshA2A.Semantic.RootManifest.EngineProbe` path overrides, which are
+  forwarded.
   """
   # 1st arg is honestly `Path.t() | nil`: the `nil \\` default resolves to
   # `default_path()` in the body. The old `(Path.t(), keyword())` contract
@@ -496,7 +511,7 @@ defmodule AshA2A.Semantic.RootManifest do
            :ok <- verify_canonicalization(manifest),
            :ok <- verify_pins(manifest),
            {:ok, manifest} <- verify_engine(manifest, opts) do
-        {:ok, %{manifest | verified_at: DateTime.utc_now()}}
+        {:ok, %{manifest | verified_at: Keyword.get(opts, :now)}}
       end
 
     emit_verify(:load, recorded_digest(path), result, %{path: path, root: root})
@@ -505,10 +520,16 @@ defmodule AshA2A.Semantic.RootManifest do
     # `root_manifest.verify{operation: :load}` above: exact_identity.ex
     # observes that one, canonical_graph_identity.ex/generated_projection.ex
     # observe this one. Both are real projections of this same `result`.
+    {outcome, code, digest} =
+      case result do
+        {:ok, %__MODULE__{digest: digest}} -> {:loaded, nil, digest}
+        {:error, %{code: code}} -> {:refused, code, nil}
+      end
+
     :telemetry.execute([:ash_a2a, :semantic, :root_manifest, :load], %{}, %{
-      outcome: if(match?({:ok, _}, result), do: :loaded, else: :refused),
-      code: with({:error, %{code: code}} <- result, do: code, else: (_ -> nil)),
-      digest: with({:ok, %__MODULE__{digest: digest}} <- result, do: digest, else: (_ -> nil))
+      outcome: outcome,
+      code: code,
+      digest: digest
     })
 
     result
@@ -563,7 +584,7 @@ defmodule AshA2A.Semantic.RootManifest do
   The engine's self-reported version is verified by `load/2`
   (`require_engine: true`), not here -- that requires executing the engine.
 
-  Emits `verify_event/0` with `phase: :use`.
+  Emits `verification_event/0` with `phase: :use`.
   """
   @spec verify_use(t(), keyword()) :: {:ok, t()} | {:error, refusal()}
   def verify_use(manifest, opts \\ [])
@@ -603,8 +624,8 @@ defmodule AshA2A.Semantic.RootManifest do
     result
   end
 
-  def verify_use(other, _opts) do
-    result = refuse(:REFUSED_MANIFEST_MALFORMED, %{component: :document, got: inspect(other)})
+  def verify_use(_other, _opts) do
+    result = refuse(:REFUSED_MANIFEST_MALFORMED, %{component: :document, got: "non_root_manifest"})
     emit_verify(:use, nil, result)
     result
   end
@@ -622,7 +643,7 @@ defmodule AshA2A.Semantic.RootManifest do
   defp verify_receipt(_manifest, nil), do: :ok
 
   defp verify_receipt(%__MODULE__{digest: digest}, expected) do
-    if digest == expected do
+    if hash_equals?(digest, expected) do
       :ok
     else
       refuse(:REFUSED_MANIFEST_RECEIPT_MISMATCH, %{expected: expected, recorded: digest})
@@ -855,11 +876,19 @@ defmodule AshA2A.Semantic.RootManifest do
   end
 
   defp parse_function(spec) when is_binary(spec) do
-    with [name, arity] <- String.split(spec, "/"),
-         {arity, ""} <- Integer.parse(arity) do
-      {:ok, String.to_existing_atom(name), arity}
-    else
-      _ -> :error
+    case String.split(spec, "/") do
+      [name, arity_str] ->
+        case Integer.parse(arity_str) do
+          {arity, ""} -> {:ok, String.to_existing_atom(name), arity}
+          {_arity, _trailing} -> :error
+          :error -> :error
+        end
+
+      [_no_slash] ->
+        :error
+
+      [_head, _second, _third | _rest] ->
+        :error
     end
   rescue
     ArgumentError -> :error
@@ -868,11 +897,16 @@ defmodule AshA2A.Semantic.RootManifest do
   defp parse_function(_), do: :error
 
   defp recorded_digest(path) do
-    with {:ok, raw} <- File.read(path),
-         {:ok, %{"digest" => digest}} when is_binary(digest) <- JSON.decode(raw) do
-      digest
-    else
-      _ -> nil
+    case File.read(path) do
+      {:ok, raw} ->
+        case JSON.decode(raw) do
+          {:ok, %{"digest" => digest}} when is_binary(digest) -> digest
+          {:ok, _non_digest_json} -> nil
+          {:error, _reason} -> nil
+        end
+
+      {:error, _reason} ->
+        nil
     end
   end
 
@@ -891,8 +925,8 @@ defmodule AshA2A.Semantic.RootManifest do
   a refusal naming one pin, `:pin_id`, `:pin_kind` and `:pin_path`. `load/2`
   additionally emits `:path` and `:root`.
   """
-  @spec verify_event() :: [atom()]
-  def verify_event, do: @verify_event
+  @spec verification_event() :: [atom()]
+  def verification_event, do: @verify_event
 
   defp emit_verify(phase, digest, result, extra \\ %{}) do
     {outcome, code, component, engine_verified, detail} =
@@ -945,7 +979,8 @@ defmodule AshA2A.Semantic.RootManifest do
   @spec verify(t(), keyword()) :: {:ok, t()} | {:error, refusal()}
   def verify(%__MODULE__{} = manifest, opts \\ []) do
     result =
-      with :ok <- verify_canonicalization(manifest),
+      with :ok <- verify_self_address(manifest, nil),
+           :ok <- verify_canonicalization(manifest),
            :ok <- verify_pins(manifest),
            {:ok, manifest} <- verify_engine(manifest, opts) do
         {:ok, %{manifest | verified_at: DateTime.utc_now()}}
@@ -969,14 +1004,23 @@ defmodule AshA2A.Semantic.RootManifest do
   end
 
   defp from_map(decoded, root) do
+    expected_keys = ["digest" | Enum.map(@addressed_fields, &Atom.to_string/1)]
     missing = Enum.reject(@addressed_fields, &Map.has_key?(decoded, Atom.to_string(&1)))
+    unexpected = decoded |> Map.keys() |> Enum.reject(&(&1 in expected_keys))
+    malformed_pins = malformed_pin_fields(decoded, :string_keys)
 
     cond do
       missing != [] ->
         refuse(:REFUSED_MANIFEST_MALFORMED, %{missing_fields: missing})
 
+      unexpected != [] ->
+        refuse(:REFUSED_MANIFEST_MALFORMED, %{unexpected_fields: Enum.sort(unexpected)})
+
       not is_binary(Map.get(decoded, "digest")) ->
         refuse(:REFUSED_MANIFEST_MALFORMED, %{missing_fields: [:digest]})
+
+      malformed_pins != [] ->
+        refuse(:REFUSED_MANIFEST_MALFORMED, %{malformed_pin_fields: malformed_pins})
 
       true ->
         manifest =
@@ -988,10 +1032,36 @@ defmodule AshA2A.Semantic.RootManifest do
     end
   end
 
+  defp malformed_pin_fields(source, :string_keys) do
+    Enum.reject(@pin_list_fields, fn field ->
+      source |> Map.get(Atom.to_string(field)) |> proper_pin_list?()
+    end)
+  end
+
+  defp malformed_pin_fields(source, :atom_keys) do
+    Enum.reject(@pin_list_fields, fn field ->
+      source |> Map.fetch!(field) |> proper_pin_list?()
+    end)
+  end
+
+  defp proper_pin_list?(pins) do
+    proper_list?(pins) and Enum.all?(pins, &valid_pin_map?/1)
+  end
+
+  defp valid_pin_map?(pin) when is_map(pin) do
+    is_binary(Map.get(pin, "path")) and is_binary(Map.get(pin, "digest"))
+  end
+
+  defp valid_pin_map?(_pin), do: false
+
+  defp proper_list?([]), do: true
+  defp proper_list?([_ | rest]), do: proper_list?(rest)
+  defp proper_list?(_), do: false
+
   defp verify_self_address(%__MODULE__{} = manifest, _decoded) do
     recomputed = content_digest(manifest)
 
-    if recomputed == manifest.digest do
+    if hash_equals?(recomputed, manifest.digest) do
       :ok
     else
       refuse(:REFUSED_MANIFEST_DIGEST_MISMATCH, %{
@@ -1013,34 +1083,44 @@ defmodule AshA2A.Semantic.RootManifest do
   end
 
   defp verify_pins(%__MODULE__{} = manifest) do
-    manifest
-    |> all_pins()
-    |> Enum.reduce_while(:ok, fn pin, :ok ->
-      absolute = resolve(manifest, Map.fetch!(pin, "path"))
-
-      case artifact_digest(absolute) do
-        {:ok, actual} ->
-          if actual == Map.fetch!(pin, "digest") do
-            {:cont, :ok}
-          else
-            {:halt,
-             refuse(:REFUSED_MANIFEST_DRIFT, %{
-               id: Map.get(pin, "id"),
-               kind: Map.get(pin, "kind"),
-               path: Map.get(pin, "path"),
-               pinned: Map.fetch!(pin, "digest"),
-               actual: actual
-             })}
+    case malformed_pin_fields(manifest, :atom_keys) do
+      [] ->
+        manifest
+        |> all_pins()
+        |> Enum.reduce_while(:ok, fn pin, :ok ->
+          case verify_one_pin(manifest, pin) do
+            :ok -> {:cont, :ok}
+            {:error, _} = error -> {:halt, error}
           end
+        end)
 
-        {:error, _} = error ->
-          {:halt, error}
+      malformed ->
+        refuse(:REFUSED_MANIFEST_MALFORMED, %{malformed_pin_fields: malformed})
+    end
+  end
+
+  defp verify_one_pin(manifest, pin) do
+    path = Map.fetch!(pin, "path")
+    expected_digest = Map.fetch!(pin, "digest")
+
+    with {:ok, absolute} <- safe_resolve(manifest, path),
+         {:ok, actual} <- artifact_digest(absolute) do
+      if hash_equals?(actual, expected_digest) do
+        :ok
+      else
+        refuse(:REFUSED_MANIFEST_DRIFT, %{
+          id: Map.get(pin, "id"),
+          kind: Map.get(pin, "kind"),
+          path: path,
+          pinned: expected_digest,
+          actual: actual
+        })
       end
-    end)
+    end
   end
 
   defp verify_engine(%__MODULE__{} = manifest, opts) do
-    if Keyword.get(opts, :require_engine, true) do
+    if Keyword.get(opts, :require_engine, true) !== false do
       do_verify_engine(manifest, opts)
     else
       {:ok, %{manifest | engine_verified?: false, engine_verified_digest: nil}}
@@ -1071,7 +1151,7 @@ defmodule AshA2A.Semantic.RootManifest do
   end
 
   defp match_engine_digest(pinned, actual, path) do
-    if pinned == actual do
+    if is_binary(pinned) and byte_size(pinned) > 0 and hash_equals?(actual, pinned) do
       :ok
     else
       refuse(:REFUSED_MANIFEST_ENGINE_DRIFT, %{
@@ -1094,7 +1174,7 @@ defmodule AshA2A.Semantic.RootManifest do
   end
 
   defp match_engine_version(expected, actual) do
-    if expected == actual do
+    if is_binary(expected) and byte_size(expected) > 0 and expected == actual do
       :ok
     else
       refuse(:REFUSED_MANIFEST_ENGINE_DRIFT, %{
@@ -1111,8 +1191,14 @@ defmodule AshA2A.Semantic.RootManifest do
 
   @doc "Every pin in the manifest, across ontology roots, profiles, and validators."
   @spec all_pins(t()) :: [pin()]
-  def all_pins(%__MODULE__{} = manifest) do
-    manifest.ontology_roots ++ manifest.semantic_profiles ++ manifest.validators
+  def all_pins(%__MODULE__{
+        ontology_roots: roots,
+        semantic_profiles: profiles,
+        validators: validators
+      }) do
+    Enum.flat_map([roots, profiles, validators], fn list ->
+      if proper_list?(list), do: Enum.filter(list, &is_map/1), else: []
+    end)
   end
 
   @doc """
@@ -1153,7 +1239,34 @@ defmodule AshA2A.Semantic.RootManifest do
 
   @doc "Resolves a manifest-relative path against this manifest's `:root`."
   @spec resolve(t(), String.t()) :: String.t()
-  def resolve(%__MODULE__{root: root}, relative_path), do: Path.join(root, relative_path)
+  def resolve(%__MODULE__{root: root}, relative_path) do
+    unless valid_relative_path?(relative_path) do
+      raise ArgumentError, "unsafe manifest relative path"
+    end
+
+    Path.join(root, relative_path)
+  end
+
+  defp safe_resolve(%__MODULE__{root: root}, relative_path) do
+    if is_binary(root) and valid_relative_path?(relative_path) do
+      {:ok, Path.join(root, relative_path)}
+    else
+      refuse(:REFUSED_MANIFEST_MALFORMED, %{
+        reason: :unsafe_relative_path,
+        path: relative_path
+      })
+    end
+  end
+
+  defp valid_relative_path?(relative_path) when is_binary(relative_path) do
+    relative_path != "" and
+      not String.contains?(relative_path, <<0>>) and
+      Path.type(relative_path) == :relative and
+      not String.starts_with?(relative_path, ["/", "\\"]) and
+      ".." not in String.split(relative_path, ["/", "\\"])
+  end
+
+  defp valid_relative_path?(_), do: false
 
   # ---------------------------------------------------------------------------
   # Mutation -- high-consequence, real-authority gated
@@ -1275,6 +1388,12 @@ defmodule AshA2A.Semantic.RootManifest do
   defp safe_atom(key) do
     Enum.find(@addressed_fields, :"$unknown", &(Atom.to_string(&1) == key))
   end
+
+  defp hash_equals?(a, b) when is_binary(a) and is_binary(b) and byte_size(a) == byte_size(b) do
+    :crypto.hash_equals(a, b)
+  end
+
+  defp hash_equals?(_a, _b), do: false
 
   defp refuse(code, detail), do: {:error, %{code: code, detail: detail}}
 end

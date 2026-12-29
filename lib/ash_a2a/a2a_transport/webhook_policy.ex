@@ -72,11 +72,17 @@ defmodule AshA2A.A2ATransport.WebhookPolicy do
     {{0, 0, 0, 0, 0, 0, 0, 1}, 128},
     # IPv4-compatible (deprecated) ::a.b.c.d -- embeds an IPv4 target.
     {{0, 0, 0, 0, 0, 0, 0, 0}, 96},
+    # IPv4-translated (RFC 2765) ::ffff:0:a.b.c.d -- embeds an IPv4 target.
+    {{0, 0, 0, 0, 0xFFFF, 0, 0, 0}, 96},
     {{0x64, 0xFF9B, 0, 0, 0, 0, 0, 0}, 96},
     # NAT64 local-use prefix (RFC 8215).
     {{0x64, 0xFF9B, 1, 0, 0, 0, 0, 0}, 48},
     # Teredo (2001::/32) and 6to4 (2002::/16) tunnel an embedded IPv4 target.
     {{0x2001, 0, 0, 0, 0, 0, 0, 0}, 32},
+    # Benchmarking (RFC 5180), ORCHID (RFC 4843), and ORCHIDv2 (RFC 7343).
+    {{0x2001, 2, 0, 0, 0, 0, 0, 0}, 48},
+    {{0x2001, 0x10, 0, 0, 0, 0, 0, 0}, 28},
+    {{0x2001, 0x20, 0, 0, 0, 0, 0, 0}, 28},
     {{0x2002, 0, 0, 0, 0, 0, 0, 0}, 16},
     {{0x100, 0, 0, 0, 0, 0, 0, 0}, 64},
     {{0x2001, 0xDB8, 0, 0, 0, 0, 0, 0}, 32},
@@ -145,9 +151,9 @@ defmodule AshA2A.A2ATransport.WebhookPolicy do
   defp check_scheme(%URI{scheme: scheme}, _),
     do: {:error, :refused_webhook_scheme, "webhook scheme #{inspect(scheme)} is not admitted"}
 
-  # Optional `:allow_ports` (list of integers). Absent/nil = unrestricted (the
-  # documented default); a list refuses any destination port outside it.
-  defp check_port(_uri, nil), do: :ok
+  # Optional `:allow_ports` (list of integers). Absent/nil defaults to `[443]`;
+  # a list refuses any destination port outside it.
+  defp check_port(uri, nil), do: check_port(uri, [443])
 
   defp check_port(%URI{port: port}, ports) when is_list(ports) do
     if port in ports,
@@ -155,7 +161,8 @@ defmodule AshA2A.A2ATransport.WebhookPolicy do
       else: {:error, :refused_webhook_port, "webhook port #{inspect(port)} is not admitted"}
   end
 
-  defp check_port(_uri, _other), do: :ok
+  defp check_port(_uri, _other),
+    do: {:error, :refused_webhook_malformed, "allow_ports must be a list"}
 
   defp resolve(host, resolver) do
     host = host |> String.trim_leading("[") |> String.trim_trailing("]")
@@ -193,9 +200,9 @@ defmodule AshA2A.A2ATransport.WebhookPolicy do
       nil ->
         :ok
 
-      ip ->
+      _ip ->
         {:error, :refused_webhook_private_address,
-         "webhook host resolves to non-public address #{:inet.ntoa(ip)}"}
+         "webhook host resolves to a non-public address"}
     end
   end
 
@@ -206,13 +213,13 @@ defmodule AshA2A.A2ATransport.WebhookPolicy do
           {:cont, {:ok, [c | acc]}}
 
         :error ->
-          {:halt, {:error, :refused_webhook_malformed, "bad allow_cidrs entry #{inspect(cidr)}"}}
+          {:halt, {:error, :refused_webhook_malformed, "bad allow_cidrs entry"}}
       end
     end)
   end
 
-  defp parse_cidrs(other),
-    do: {:error, :refused_webhook_malformed, "allow_cidrs must be a list, got #{inspect(other)}"}
+  defp parse_cidrs(_other),
+    do: {:error, :refused_webhook_malformed, "allow_cidrs must be a list"}
 
   defp parse_cidr(cidr) when is_binary(cidr) do
     {addr, bits} =
@@ -230,7 +237,7 @@ defmodule AshA2A.A2ATransport.WebhookPolicy do
         _ -> :error
       end
     else
-      _ -> :error
+      {:error, :einval} -> :error
     end
   end
 

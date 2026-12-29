@@ -9,5 +9,5 @@ defmodule AshA2A.ConsequenceKernel.Closure.GraphEdge do
   @type t :: %__MODULE__{caller: term(), callee: term(), kind: atom(), source: term()}
 
   @spec consequential?(t()) :: boolean()
-  def consequential?(%__MODULE__{kind: k}), do: k in [:effect, :dynamic_effect, :dispatcher]
+  def consequential?(%__MODULE__{kind: k}), do: k != :observe
 end

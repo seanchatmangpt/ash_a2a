@@ -130,6 +130,11 @@ defmodule AshA2A.BrceAnchor do
   end
 
   defp decide(_skill, :observe, _anchor), do: :not_required
+
+  defp decide(_skill, consequence, _anchor)
+       when consequence not in [:change, :external_do],
+       do: {:refused, :consequence_unclassified}
+
   defp decide(_skill, _consequence, nil), do: {:refused, :no_prepared_receipt}
 
   defp decide(skill, consequence, %Receipt{status: :pending} = anchor) do
@@ -143,8 +148,12 @@ defmodule AshA2A.BrceAnchor do
 
   defp decide(_skill, _consequence, _other), do: {:refused, :anchor_not_pending}
 
-  defp capability_bound?(skill, capability_id) when is_binary(capability_id) do
-    capability_id == Map.get(skill, :id) or capability_id == to_string(Map.get(skill, :name))
+  defp capability_bound?(skill, capability_id)
+       when is_binary(capability_id) and capability_id != "" do
+    name = Map.get(skill, :name)
+
+    capability_id == Map.get(skill, :id) or
+      (not is_nil(name) and capability_id == to_string(name))
   end
 
   defp capability_bound?(_skill, _capability_id), do: false

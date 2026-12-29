@@ -12,7 +12,7 @@ defmodule SwarmNode.JsonLogFormatter do
   """
 
   @spec check_config(map()) :: :ok
-  def check_config(_config), do: :ok
+  def check_config(config) when is_map(config), do: :ok
 
   @spec format(:logger.log_event(), map()) :: iodata()
   def format(%{level: level, msg: msg, meta: meta}, config) do

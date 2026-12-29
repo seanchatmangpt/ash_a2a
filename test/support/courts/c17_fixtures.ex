@@ -67,7 +67,7 @@ defmodule AshA2A.Courts.Fixtures.C17 do
       audience: audience(),
       threshold: 1,
       signatures: [
-        %{signer: "k1", kid: "k1", alg: "ed25519", nonce: @nonce, signature: <<1, 2, 3, 4>>}
+        %{signer: "k1", kid: "k1", alg: "ML-DSA-87", nonce: @nonce, signature: <<1, 2, 3, 4>>}
       ]
     }
 

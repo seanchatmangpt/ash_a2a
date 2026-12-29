@@ -157,9 +157,9 @@ defmodule AshA2A.Semantic.Serialize do
   # Characters the N-Triples IRIREF production forbids between < and >.
   @iri_forbidden [?<, ?>, ?", ?{, ?}, ?|, ?^, ?`, ?\\]
 
-  @scheme_re ~r/^[A-Za-z][A-Za-z0-9+.\-]*:/
-  @langtag_re ~r/^[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*$/
-  @safe_pn_local_re ~r/^[A-Za-z_][A-Za-z0-9_\-]*$/
+  @scheme_re ~r/\A[A-Za-z][A-Za-z0-9+.\-]*:/
+  @langtag_re ~r/\A[a-zA-Z]{1,8}(-[a-zA-Z0-9]{1,8})*\z/
+  @safe_pn_local_re ~r/\A[A-Za-z_][A-Za-z0-9_\-]*\z/
 
   @type iri :: binary()
   @type rdf_term ::

@@ -41,7 +41,7 @@ defmodule AshA2A.C2.Certificate do
   ]
   defstruct @enforce_keys ++ [:alg, :kid]
 
-  @max_seconds 9_007_199_254_740_991
+  @max_seconds div(9_007_199_254_740_991, 1000)
 
   @doc """
   Decode a certificate from wire JSON bytes (or an already-decoded wire map). Duplicate JSON
@@ -54,7 +54,12 @@ defmodule AshA2A.C2.Certificate do
 
   def decode(_), do: {:error, :invalid_certificate_wire}
 
-  def bound?(c, e), do: c.effect_digest == e.digest and c.principal == e.principal
+  def bound?(c, e),
+    do:
+      is_binary(c.effect_digest) and byte_size(c.effect_digest) > 0 and
+        c.effect_digest === e.digest and
+        is_binary(c.principal) and byte_size(c.principal) > 0 and
+        c.principal === e.principal
 
   @doc "Milliseconds to the whole unix seconds the signed message binds; refuses sub-second values."
   @spec to_seconds(term()) :: {:ok, non_neg_integer()} | {:error, :sub_second_time | :bad_time}
@@ -72,7 +77,13 @@ defmodule AshA2A.C2.Certificate do
   @spec window_seconds(%__MODULE__{}) ::
           {:ok, {non_neg_integer(), non_neg_integer()}} | {:error, atom()}
   def window_seconds(%__MODULE__{not_before_ms: nb, expires_at_ms: ex}) do
-    with {:ok, a} <- to_seconds(nb), {:ok, b} <- to_seconds(ex), do: {:ok, {a, b}}
+    with {:ok, a} <- to_seconds(nb),
+         {:ok, b} <- to_seconds(ex) do
+      case {a, b} do
+        {a, b} when a < b and b > 0 -> {:ok, {a, b}}
+        _ -> {:error, :invalid_validity_window}
+      end
+    end
   end
 
   @type t :: %__MODULE__{

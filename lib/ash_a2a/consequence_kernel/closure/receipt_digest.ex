@@ -3,9 +3,16 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ConsequenceKernel.Closure.ReceiptDigest do
+  @domain_tag "sa2a.closure-receipt.v1"
+
   @spec digest(term()) :: String.t()
-  def digest(edges),
-    do:
-      :crypto.hash(:sha256, :erlang.term_to_binary(edges, [:deterministic]))
+  def digest(edges) do
+    payload = :erlang.term_to_binary(edges, [:deterministic])
+
+    hash =
+      :crypto.hash(:sha512, [@domain_tag, <<0>>, payload])
       |> Base.encode16(case: :lower)
+
+    "sha512:" <> hash
+  end
 end

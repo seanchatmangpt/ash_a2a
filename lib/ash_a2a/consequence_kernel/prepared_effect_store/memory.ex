@@ -61,12 +61,21 @@ defmodule AshA2A.ConsequenceKernel.PreparedEffectStore.Memory do
   @spec transition(GenServer.server(), binary(), atom(), atom()) :: :ok | {:error, term()}
   def transition(pid, digest, from, to) do
     Agent.get_and_update(pid, fn state ->
-      with {:ok, record} <- Map.fetch(state.records, digest),
-           true <- record.state == from,
-           :ok <- Transition.admit(from, to) do
-        {:ok, put_in(state, [:records, digest, :state], to)}
-      else
-        _ -> {{:error, :prepared_transition_refused}, state}
+      case Map.fetch(state.records, digest) do
+        {:ok, %{state: ^from}} ->
+          case Transition.admit(from, to) do
+            :ok ->
+              {:ok, put_in(state, [:records, digest, :state], to)}
+
+            {:error, :prepared_transition_refused} ->
+              {{:error, :prepared_transition_refused}, state}
+          end
+
+        {:ok, _record} ->
+          {{:error, :prepared_transition_refused}, state}
+
+        :error ->
+          {{:error, :prepared_transition_refused}, state}
       end
     end)
   end

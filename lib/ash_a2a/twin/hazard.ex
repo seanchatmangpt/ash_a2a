@@ -163,7 +163,9 @@ defmodule AshA2A.Twin.Hazard do
     if rem(n, 2) == 1 do
       Enum.at(sorted, div(n, 2)) * 1.0
     else
-      (Enum.at(sorted, div(n, 2) - 1) + Enum.at(sorted, div(n, 2))) / 2
+      mid = div(n, 2)
+      prev = mid - 1
+      (Enum.at(sorted, prev) + Enum.at(sorted, mid)) / 2
     end
   end
 

@@ -6,7 +6,7 @@ defmodule AshA2A.Semantic.AdmissionHash do
   @moduledoc """
   The RFC-SA2A-001 admission hash (S12, S31, S33, S52, S60).
 
-      h = BLAKE3( Canonicalize(O*) || Validators || Rules || Profile )
+      h = SHA-512( Canonicalize(O*) || Validators || Rules || Profile )
 
   ## Why it exists
 
@@ -27,10 +27,11 @@ defmodule AshA2A.Semantic.AdmissionHash do
 
   ## Where the primitives come from
 
-  Nothing here canonicalizes RDF or computes BLAKE3 in Elixir. Both come
-  from `AshA2A.GraphLaw.WasmDriver`, i.e. from the real `praxis-graphlaw` wasm
-  module -- the same bytes both sides of the court execute. Elixir owns only
-  the *encoding* of the four components into an unambiguous preimage.
+  Nothing here canonicalizes RDF in Elixir. `graph_digest` comes from
+  `AshA2A.GraphLaw.WasmDriver`, i.e. from the real `praxis-graphlaw` wasm
+  module -- the same bytes both sides of the court execute. Elixir owns the
+  *encoding* of the four components into an unambiguous preimage and computes
+  the component and composite `sha512:` digests in-BEAM via `:crypto.hash/2`.
 
   ## The encoding, stated exactly
 
@@ -62,9 +63,9 @@ defmodule AshA2A.Semantic.AdmissionHash do
   Component digests:
 
       graph_digest      = GraphLaw.WasmDriver.graph_hash(graph_ttl)     # engine digest, see below
-      validators_digest = GraphLaw.WasmDriver.blake3_hex(validators_preimage)
-      rules_digest      = GraphLaw.WasmDriver.blake3_hex(rules_preimage)
-      profile_digest    = GraphLaw.WasmDriver.blake3_hex(profile_preimage)
+      validators_digest = sha512_digest(validators_preimage)
+      rules_digest      = sha512_digest(rules_preimage)
+      profile_digest    = sha512_digest(profile_preimage)
 
   Composite preimage and the hash itself:
 
@@ -74,7 +75,7 @@ defmodule AshA2A.Semantic.AdmissionHash do
                   <> netstring("rules")      <> netstring(rules_digest)
                   <> netstring("profile")    <> netstring(profile_digest)
 
-      admission_hash = GraphLaw.WasmDriver.blake3_hex(composite)
+      admission_hash = sha512_digest(composite)
 
   Hashing the *component digests* rather than the raw components means the
   composite preimage is fixed-width by construction, and it is what makes
@@ -92,7 +93,7 @@ defmodule AshA2A.Semantic.AdmissionHash do
   The in-BEAM RFC S12 RDFC-1.0 identity `AshA2A.Semantic.AdmissionPipeline`
   uses (`AshA2A.Semantic.CanonicalGraph.canonical_digest/1`, algorithm id
   `"RDFC-1.0/SHA-256/n-quads-sorted"`) is deliberately not substituted here:
-  this hash's contract is that every digest in it comes from the same wasm
+  this hash's contract is that the graph digest in it comes from the same wasm
   bytes a non-BEAM peer can execute, and its malformed-input and N-Triples
   agreement tests pin the engine's behaviour specifically. The
   `:canonicalization` field (`"praxis-graphlaw/graph_hash"`) records which
@@ -114,7 +115,7 @@ defmodule AshA2A.Semantic.AdmissionHash do
   alias AshA2A.GraphLaw.WasmDriver
 
   @encoding "sa2a-admission-hash/v1"
-  @algorithm "blake3"
+  @algorithm "sha512"
   @canonicalization "praxis-graphlaw/graph_hash"
 
   @components [:graph, :validators, :rules, :profile]
@@ -186,9 +187,9 @@ defmodule AshA2A.Semantic.AdmissionHash do
       instead of the default sort-and-dedup set normalisation.
     * `:wasm_path`, `:tmp_dir` -- forwarded to `AshA2A.GraphLaw.WasmDriver`.
 
-  The whole computation costs exactly two real engine round-trips: one
-  batched call for the four component digests plus the engine version, and
-  one for the composite.
+  The whole computation costs one real engine round-trip (for `graph_hash` and
+  `graphlaw_version`); the component and composite `sha512:` digests are
+  computed in-BEAM via `:crypto.hash(:sha512, ...)`.
   """
   @spec admission_hash(String.t(), [term()], [term()], term(), keyword()) ::
           {:ok, t()} | {:error, error()}
@@ -198,16 +199,17 @@ defmodule AshA2A.Semantic.AdmissionHash do
 
     calls = [
       {"graph_hash", [graph_ttl]},
-      {"blake3_hex", [validators_preimage(validators, normalization)]},
-      {"blake3_hex", [rules_preimage(rules, normalization)]},
-      {"blake3_hex", [profile_preimage(profile)]},
       {"graphlaw_version", []}
     ]
 
     with {:ok, results} <- WasmDriver.call_many(calls, opts),
-         {:ok, [graph, validators_d, rules_d, profile_d, engine]} <- unwrap(results),
-         composite = composite_preimage(graph, validators_d, rules_d, profile_d),
-         {:ok, hash} <- WasmDriver.blake3_hex(composite, opts) do
+         {:ok, [graph, engine]} <- unwrap(results) do
+      validators_d = sha512_digest(validators_preimage(validators, normalization))
+      rules_d = sha512_digest(rules_preimage(rules, normalization))
+      profile_d = sha512_digest(profile_preimage(profile))
+      composite = composite_preimage(graph, validators_d, rules_d, profile_d)
+      hash = sha512_digest(composite)
+
       {:ok,
        %__MODULE__{
          admission_hash: hash,
@@ -219,6 +221,11 @@ defmodule AshA2A.Semantic.AdmissionHash do
          normalization: normalization
        }}
     end
+  end
+
+  defp sha512_digest(data) when is_binary(data) do
+    hex = :crypto.hash(:sha512, data) |> Base.encode16(case: :lower)
+    "sha512:" <> hex
   end
 
   defp unwrap(results) do
@@ -277,7 +284,7 @@ defmodule AshA2A.Semantic.AdmissionHash do
   defp digest_key(:profile), do: :profile_digest
 
   @doc """
-  The exact composite preimage that gets BLAKE3'd, given four component
+  The exact composite preimage that gets SHA-512 hashed, given four component
   digests. Exposed so a conformance suite can assert on the preimage bytes
   themselves, not only on the resulting hash.
   """

@@ -40,8 +40,7 @@ defmodule AshA2A.Courts.LangsecWireQuarantineCourtTest do
   alias AshA2A.Transport.HTTPJSON
 
   setup do
-    agent = :"c03_wire_quarantine_#{System.unique_integer([:positive])}"
-    start_supervised!({CourtAgent, name: agent})
+    agent = start_supervised!({CourtAgent, name: nil})
 
     plug =
       ProtocolPlug.init(
@@ -657,7 +656,7 @@ defmodule AshA2A.Courts.LangsecWireQuarantineCourtTest do
   @card_b %{name: "b", provider: %{organization: "Globex"}, skills: [%{"id" => "s2", "tags" => ["risk"]}]}
 
   test "registry: lookups, criteria and per-principal disclosure answer typed results" do
-    name = :"c03_registry_#{System.unique_integer([:positive])}"
+    name = AshA2A.Courts.LangsecWireQuarantineCourtTest.RegistryDisclosure
 
     start_supervised!(
       {Registry,
@@ -701,7 +700,7 @@ defmodule AshA2A.Courts.LangsecWireQuarantineCourtTest do
   end
 
   test "red witness: a card lacking every criterion field never matches and never crashes" do
-    name = :"c03_registry_#{System.unique_integer([:positive])}"
+    name = AshA2A.Courts.LangsecWireQuarantineCourtTest.RegistryBare
     start_supervised!({Registry, name: name})
     mod = AshA2A.Courts.Fixtures.C03.RegistryBare
     :ok = Registry.register(name, mod, %{name: "bare"})
@@ -874,7 +873,8 @@ defmodule AshA2A.Courts.LangsecWireQuarantineCourtTest do
     end
 
     test "red witness: an expired warm-intro token refuses BCR-E008 (injected clock)" do
-      token = %{target: "did:example:counterparty1", expires_at: 2_000}
+      {:ok, token_ni} = DigestCanon.encode_canon(:crypto.hash(:sha512, "warm-intro-voucher-exp"))
+      token = %{target: "did:example:counterparty1", expires_at: 2_000, token_ni: token_ni}
 
       # before expiry it admits; at and past the expiry instant it refuses
       delivery = %{target: "did:example:counterparty1", warm_intro: token}

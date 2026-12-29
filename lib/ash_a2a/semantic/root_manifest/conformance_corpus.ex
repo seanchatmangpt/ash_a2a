@@ -47,7 +47,7 @@ defmodule AshA2A.Semantic.RootManifest.ConformanceCorpus do
   alias AshA2A.Semantic.{CanonicalGraph, RootManifest}
   alias AshA2A.Semantic.RootManifest.EngineProbe
 
-  @expected_engine_version "praxis-graphlaw v26.7.5"
+  @expected_engine_version "26.12.29"
 
   @doc """
   Absolute path of the corpus root -- the directory the manifest's relative
@@ -96,24 +96,20 @@ defmodule AshA2A.Semantic.RootManifest.ConformanceCorpus do
           "graph_identity_manufacturer" => "ash_a2a",
           "note" =>
             "RFC S12 canonical graph identity is executed in-BEAM by RDF.ex's RDFC-1.0. " <>
-              "praxis-graphlaw's wasm graph_hash (BLAKE3) is an engine digest: not " <>
-              "blank-node invariant and not RDFC-1.0, so it is not pinned as the engine's " <>
-              "own canonicalization. `graph_identity` restates `algorithm_id` for " <>
-              "RootManifest.verify_use/2's use-time canonicalization check."
+              "graphlaw.wasm canonical id is an engine SHA-512 digest. `graph_identity` " <>
+              "restates `algorithm_id` for RootManifest.verify_use/2's use-time check."
         }),
       hash_algorithms: %{
         "manifest_content" => "sha256",
         "artifact_pin" => "sha256",
         "graph_identity" => CanonicalGraph.hash_function(),
-        "engine_graph_digest" => "BLAKE3",
+        "engine_graph_digest" => "SHA-512",
         "note" =>
-          "The manifest self-checks with sha256 via OTP :crypto, deliberately " <>
-            "not with the BLAKE3 inside the engine artifact it pins -- that " <>
-            "would be circular."
+          "The manifest self-checks with sha256 via OTP :crypto; the engine computes RDFC-1.0 SHA-512."
       },
       engine: [
-        id: "praxis-graphlaw-wasm",
-        abi: "wasm-bindgen",
+        id: "graphlaw-wasm",
+        abi: "wasi_snapshot_preview1",
         expected_version: Keyword.get(opts, :expected_version, @expected_engine_version),
         path: Keyword.get(opts, :engine_path) || EngineProbe.wasm_path(opts)
       ],
@@ -165,9 +161,9 @@ defmodule AshA2A.Semantic.RootManifest.ConformanceCorpus do
       ],
       manufacturers: [
         %{
-          "id" => "praxis-graphlaw",
+          "id" => "graphlaw",
           "role" => "semantic_engine",
-          "owns" => ["engine_graph_digest", "shacl", "shex", "datalog", "n3", "sparql", "blake3"]
+          "owns" => ["engine_graph_digest", "shacl", "shex", "datalog", "n3", "sparql", "sha512"]
         },
         %{
           "id" => "ash_a2a",

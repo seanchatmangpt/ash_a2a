@@ -237,7 +237,7 @@ defmodule AshA2A.Passport.Revocation do
           expected = :crypto.mac(:hmac, :sha256, key, signing_input(protected_b64, jcs_bytes))
 
           cond do
-            protected[@digest_member] != digest ->
+            not secure_equal?(protected[@digest_member], digest) ->
               {:error,
                {:digest_mismatch,
                 %{index: index, expected: protected[@digest_member], actual: digest}}}
@@ -319,7 +319,8 @@ defmodule AshA2A.Passport.Revocation do
 
   defp sha256_hex(bytes), do: Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
 
-  defp secure_equal?(a, b) when byte_size(a) == byte_size(b), do: :crypto.hash_equals(a, b)
+  defp secure_equal?(a, b) when is_binary(a) and is_binary(b) and byte_size(a) == byte_size(b),
+    do: :crypto.hash_equals(a, b)
   defp secure_equal?(_, _), do: false
 
   defp jason_round_trip(map), do: map |> Jason.encode!() |> Jason.decode!()

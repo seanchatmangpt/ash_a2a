@@ -240,10 +240,16 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.File do
 
   def handle_call({:fetch_effect, id}, _, s) do
     r =
-      with {:ok, cid} <- Map.fetch(s.effects, id),
-           {:ok, c} <- Map.fetch(s.claims, cid),
-           do: {:ok, c},
-           else: (_ -> :not_found)
+      case Map.fetch(s.effects, id) do
+        {:ok, cid} ->
+          case Map.fetch(s.claims, cid) do
+            {:ok, c} -> {:ok, c}
+            :error -> :not_found
+          end
+
+        :error ->
+          :not_found
+      end
 
     {:reply, r, s}
   end
@@ -381,7 +387,7 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.File do
       {:durable_uncertain, reason} ->
         Logger.warning(
           "effect claim store: directory fsync failed after rename (durable-uncertain): " <>
-            inspect(reason)
+            (if is_atom(reason), do: Atom.to_string(reason), else: "io_error")
         )
 
         {:reply, :ok, n}

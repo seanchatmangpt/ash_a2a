@@ -8,11 +8,7 @@ defmodule AshA2A.ConsequenceKernel.Dispatch.DispatcherFence do
 
   The token lives in the calling process's dictionary: it is NOT inherited by spawned
   processes or `Task`s. `enter/1` restores the prior state in `after`, so a raising function
-  never leaves the token set. To carry admission into a Task, capture it explicitly and
-  re-enter with `with_fence/2`:
-
-      admitted = DispatcherFence.admitted?()
-      Task.async(fn -> DispatcherFence.with_fence(admitted, fn -> work() end) end)
+  never leaves the token set.
   """
   @token_key {__MODULE__, :token}
 
@@ -28,14 +24,6 @@ defmodule AshA2A.ConsequenceKernel.Dispatch.DispatcherFence do
       if prior, do: Process.put(@token_key, prior), else: Process.delete(@token_key)
     end
   end
-
-  @doc """
-  Runs `fun` inside the fence when `admitted` is `true` (an explicitly propagated value from
-  `admitted?/0` in the parent process); otherwise runs it unfenced.
-  """
-  @spec with_fence(boolean(), (-> result)) :: result when result: var
-  def with_fence(true, fun) when is_function(fun, 0), do: enter(fun)
-  def with_fence(false, fun) when is_function(fun, 0), do: fun.()
 
   @doc "True when the calling process is inside `enter/1`."
   @spec admitted?() :: boolean()

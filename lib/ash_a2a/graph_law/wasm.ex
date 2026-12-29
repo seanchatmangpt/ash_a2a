@@ -90,7 +90,7 @@ defmodule AshA2A.GraphLaw.Wasm do
   """
   @spec available?(keyword()) :: boolean()
   def available?(opts \\ []) do
-    File.exists?(wasm_path(opts)) and File.exists?(host_script(opts)) and
+    regular_file?(wasm_path(opts)) and regular_file?(host_script(opts)) and
       node_executable(opts) != nil
   end
 
@@ -107,10 +107,10 @@ defmodule AshA2A.GraphLaw.Wasm do
     script = host_script(opts)
 
     cond do
-      not File.exists?(path) ->
+      not regular_file?(path) ->
         {:error, %{code: :graphlaw_wasm_not_found, path: path}}
 
-      not File.exists?(script) ->
+      not regular_file?(script) ->
         {:error, %{code: :graphlaw_host_script_not_found, path: script}}
 
       node_executable(opts) == nil ->
@@ -189,40 +189,12 @@ defmodule AshA2A.GraphLaw.Wasm do
   def version(opts \\ []), do: single({:graphlaw_version, []}, opts)
 
   @doc """
-  Real `graph_hash(ttl)` from the engine: a BLAKE3 digest over the engine's own
-  normalized reading of `ttl`.
-
-  **This is not full RDFC-1.0 and must not be described as such.** Measured
-  behaviour of this export:
-
-    * Invariant under prefix relabeling and under triple reordering -- a graph
-      rewritten with different prefixes and a shuffled statement order hashes
-      identically.
-    * **Not** invariant under blank-node relabeling. The same graph written
-      with `_:b1` and with `_:zzz9` produces two different digests
-      (`0b779749...` and `402f61fc...`), where a real RDFC-1.0 canonicalization
-      produces one (`7a72254e...`, measured via `RDF.Graph.canonical_hash/1`).
-    * Unparseable input does not error: `graph_hash("@@@ not turtle")` equals
-      `graph_hash("")` equals `blake3("")` equals
-      `af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262`.
-
-  So a caller must never read "a hash came back" as "the document parsed", and
-  must never read "the hashes match" as "these are the same RDF graph under
-  RDFC-1.0". RFC S12 canonical graph identity in this codebase is
-  `AshA2A.Semantic.CanonicalGraph.canonical_digest/1` (RDFC-1.0 over RDF.ex,
-  in-BEAM; used by `AshA2A.Semantic.AdmissionPipeline`'s Identity stage), which is
-  blank-node-relabel invariant and whose Turtle reader fails closed. This
-  export is retained as the engine's own digest of what the engine judged --
-  which is exactly what the admission receipt needs to record.
+  Real `graph_hash(ttl)` from the engine: `"sha512:<128 lowercase hex>"` over
+  RDFC-1.0 canonical N-Quads. Fails closed on syntax errors.
   """
   @spec graph_hash(String.t(), keyword()) :: {:ok, String.t()} | {:error, map()}
   def graph_hash(ttl, opts \\ []) when is_binary(ttl),
     do: single({:graph_hash, [ttl]}, opts)
-
-  @doc "Real BLAKE3 hex digest of `input` computed inside the wasm."
-  @spec blake3_hex(String.t(), keyword()) :: {:ok, String.t()} | {:error, map()}
-  def blake3_hex(input, opts \\ []) when is_binary(input),
-    do: single({:blake3_hex, [input]}, opts)
 
   @doc """
   Real `validate_all/5`: runs the OWL_RL, DATALOG, SHACL, SHEX and N3_DENIAL
@@ -381,5 +353,9 @@ defmodule AshA2A.GraphLaw.Wasm do
   defp node_executable(opts) do
     Keyword.get(opts, :node) || Application.get_env(:ash_a2a, :node_executable) ||
       System.find_executable("node")
+  end
+
+  defp regular_file?(path) do
+    match?({:ok, %File.Stat{type: :regular}}, File.lstat(path))
   end
 end

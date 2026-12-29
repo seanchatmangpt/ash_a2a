@@ -252,7 +252,7 @@ defmodule AshA2A.Chicago.Courts.GraphlawEngine do
         invariant:
           "The pinned vendored engine loads through the same boundary and answers with its manifest version",
         stimulus:
-          "WasmexHost.start_link over priv/graphlaw/praxis_graphlaw.wasm, then graphlaw_version",
+          "WasmexHost.start_link over priv/graphlaw/graphlaw.wasm, then graphlaw_version",
         attempt_evidence: "graphlaw.engine.load.start host=BEAM/WasmexHost",
         survival_evidence:
           "graphlaw.engine.load.stop outcome=loaded wasm_sha256=<pin>; graphlaw_version returned on the pin",

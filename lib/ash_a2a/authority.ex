@@ -132,15 +132,16 @@ defmodule AshA2A.Authority do
   def grant_token_id(%Identity{} = subject, capability_id) when is_binary(capability_id) do
     {subject.value, capability_id}
     |> :erlang.term_to_binary([:deterministic])
-    |> then(&:crypto.hash(:sha256, &1))
+    |> then(&:crypto.hash(:sha512, &1))
     |> Base.encode16(case: :lower)
   end
 
   @spec admits?(t() | nil, map()) :: boolean()
   def admits?(
-        %__MODULE__{} = authority,
+        %__MODULE__{subject: %Identity{kind: :principal, value: s}} = authority,
         %{principal_id: principal, capability_id: capability} = command
-      ) do
+      )
+      when is_binary(s) and s != "" and is_binary(capability) and capability != "" do
     authority.subject == principal and
       authority.capability_id == capability and
       not expired?(authority) and
@@ -170,7 +171,7 @@ defmodule AshA2A.Authority do
     end)
   end
 
-  def constraints_satisfied?(_authority, _command), do: true
+  def constraints_satisfied?(_authority, _command), do: false
 
   defp normalize_key(key) when is_binary(key) do
     case key do
@@ -200,7 +201,7 @@ defmodule AshA2A.Authority do
   end
 
   defp constraint_ok?(:effect_digest, expected, %AshA2A.Command{} = command) do
-    AshA2A.Actuation.identity(command).effect_digest == expected
+    hash_equals?(AshA2A.Actuation.identity(command).effect_digest, expected)
   end
 
   defp constraint_ok?(:effect_digest, _expected, _command), do: false
@@ -235,7 +236,15 @@ defmodule AshA2A.Authority do
   @spec expired?(t()) :: boolean()
   def expired?(%__MODULE__{expires_at: nil}), do: false
 
-  def expired?(%__MODULE__{expires_at: expires_at}) do
+  def expired?(%__MODULE__{expires_at: %DateTime{} = expires_at}) do
     DateTime.compare(DateTime.utc_now(), expires_at) == :gt
   end
+
+  def expired?(_), do: true
+
+  defp hash_equals?(a, b) when is_binary(a) and is_binary(b) and byte_size(a) == byte_size(b) do
+    :crypto.hash_equals(a, b)
+  end
+
+  defp hash_equals?(_a, _b), do: false
 end

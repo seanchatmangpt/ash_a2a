@@ -93,28 +93,11 @@ defmodule AshA2A.Gall.CommandReceipt do
     end
   end
 
-  @spec semantic_digest(term()) :: String.t()
-  def semantic_digest(term) do
-    term
-    |> canonical()
-    |> :erlang.term_to_binary([:deterministic])
-    |> then(&("sha256:" <> (:crypto.hash(:sha256, &1) |> Base.encode16(case: :lower))))
-  end
-
   @spec digest(term()) :: String.t()
-  def digest(term) do
-    encoded = :erlang.term_to_binary(term, [:deterministic])
-    "sha256:" <> (:crypto.hash(:sha256, encoded) |> Base.encode16(case: :lower))
-  end
+  defdelegate digest(value), to: AshA2A.Gall.Closure.Determinism
 
-  defp canonical(value) when is_map(value) do
-    value
-    |> Enum.map(fn {key, item} -> {to_string(key), canonical(item)} end)
-    |> Enum.sort_by(&elem(&1, 0))
-  end
-
-  defp canonical(value) when is_list(value), do: Enum.map(value, &canonical/1)
-  defp canonical(value), do: value
+  @spec semantic_digest(term()) :: String.t()
+  defdelegate semantic_digest(value), to: AshA2A.Gall.Closure.Determinism, as: :digest
 
   defp consequence(value) when value in [:change, :external_do], do: :ok
   defp consequence(_), do: {:error, :non_consequence_receipt}
@@ -122,7 +105,13 @@ defmodule AshA2A.Gall.CommandReceipt do
   # A durable finalized consequence and a durable/persisted pending crash-window
   # anchor are both valid GALL-003 evidence classes; neither is independent
   # postcondition proof.
-  defp terminal(%Receipt{status: :pending}), do: :ok
+  defp terminal(%Receipt{status: :postcondition_contradicted}),
+    do: {:error, :postcondition_contradicted}
+
+  defp terminal(%Receipt{status: :pending, terminal_status: nil}), do: :ok
+
+  defp terminal(%Receipt{status: :pending}),
+    do: {:error, :consequence_terminal_state_unbound}
 
   defp terminal(%Receipt{terminal_status: status})
        when status in [:executed, :reconciled, :failed, :unknown_outcome],

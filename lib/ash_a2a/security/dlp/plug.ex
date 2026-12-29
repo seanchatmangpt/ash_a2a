@@ -168,27 +168,64 @@ defmodule AshA2A.Security.DLPFilter.Plug do
   defp rewrite_query(%{query_string: ""} = conn, _dlp_opts), do: conn
 
   defp rewrite_query(%{query_string: qs} = conn, dlp_opts) do
-    {redacted, _findings} = DLPFilter.redact_string(qs, dlp_opts)
-    %{conn | query_string: redacted}
+    redacted_qs =
+      try do
+        qs
+        |> URI.query_decoder()
+        |> Enum.map(fn {k, v} ->
+          {rk, _} = DLPFilter.redact(k, dlp_opts)
+          {rv, _} = DLPFilter.redact(v, dlp_opts)
+          {rk, rv}
+        end)
+        |> URI.encode_query()
+      rescue
+        ArgumentError ->
+          {redacted, _} = DLPFilter.redact_string(qs, dlp_opts)
+          redacted
+      end
+
+    %{
+      conn
+      | query_string: redacted_qs,
+        query_params: %Plug.Conn.Unfetched{aspect: :query_params},
+        params: %Plug.Conn.Unfetched{aspect: :params}
+    }
   end
 
   defp rewrite_body(conn, dlp_opts) do
     case collect_body(conn) do
       {:ok, [], conn} ->
-        {:ok, wrap(conn, "")}
+        if match?(%Plug.Conn.Unfetched{}, conn.body_params) do
+          {:ok, wrap(conn, "")}
+        else
+          case encode_body(redact_rpc(conn.body_params, dlp_opts)) do
+            {:ok, encoded} -> {:ok, wrap(conn, encoded)}
+            {:error, reason} -> {:error, reason}
+          end
+        end
 
       {:ok, iodata, conn} ->
         body = IO.iodata_to_binary(iodata)
 
         with :ok <- prescan_depth(body),
              {:ok, json} <- decode(body),
-             :ok <- check_complexity(json) do
-          {:ok, wrap(conn, Jason.encode_to_iodata!(redact_rpc(json, dlp_opts)))}
+             :ok <- check_complexity(json),
+             {:ok, encoded} <- encode_body(redact_rpc(json, dlp_opts)) do
+          {:ok, wrap(conn, encoded)}
         end
 
       {:error, reason} ->
         {:error, reason}
     end
+  end
+
+  # Fail closed: an unencodable body cannot be safely rewritten.
+  defp encode_body(term) do
+    {:ok, Jason.encode_to_iodata!(term)}
+  rescue
+    Jason.EncodeError -> {:error, :dlp_body_not_json}
+    Protocol.UndefinedError -> {:error, :dlp_body_not_json}
+    ArgumentError -> {:error, :dlp_body_not_json}
   end
 
   # Fail closed: an undecodable body cannot be inspected.
@@ -298,8 +335,11 @@ defmodule AshA2A.Security.DLPFilter.Plug do
 
   # Single-pass bound on the decoded term: node count and nesting depth.
   defp check_complexity(term) do
-    _ = measure(term, 0, 0)
-    :ok
+    if measure(term, 0, 0) > @max_nodes do
+      {:error, :dlp_body_too_complex}
+    else
+      :ok
+    end
   catch
     :throw, :dlp_body_too_complex -> {:error, :dlp_body_too_complex}
   end
@@ -318,7 +358,12 @@ defmodule AshA2A.Security.DLPFilter.Plug do
   end
 
   defp wrap(conn, body) do
-    %{conn | adapter: Adapter.init(conn.adapter, body)}
+    %{
+      conn
+      | adapter: Adapter.init(conn.adapter, body),
+        body_params: %Plug.Conn.Unfetched{aspect: :body_params},
+        params: %Plug.Conn.Unfetched{aspect: :params}
+    }
   end
 
   # -- outbound --------------------------------------------------------------
@@ -338,6 +383,7 @@ defmodule AshA2A.Security.DLPFilter.Plug do
         conn
         |> get_resp_header("content-type")
         |> List.first("")
+        |> String.downcase()
         |> String.contains?("json")
 
       new_body =

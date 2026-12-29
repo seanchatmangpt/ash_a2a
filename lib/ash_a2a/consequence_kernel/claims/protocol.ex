@@ -37,8 +37,8 @@ defmodule AshA2A.ConsequenceKernel.Claims.Protocol do
              prepared_digest: p.prepared_digest,
              claimed_prepared_digest: c.prepared_digest
            }),
-         :ok <- m.put(s, c),
          :ok <- ClaimAuthenticator.verify(c, k),
+         :ok <- m.put(s, c),
          :ok <- append(m, s, c, :claimed),
          do: {:ok, %{claim_id: c.claim_id, store: m, server: s, key: k}}
   end
@@ -46,7 +46,7 @@ defmodule AshA2A.ConsequenceKernel.Claims.Protocol do
   def begin_do(ctx) do
     with {:ok, c} <- fetch_verified(ctx),
          :ok <- ctx.store.transition(ctx.server, c.claim_id, :claimed, :doing),
-         {:ok, n} <- ctx.store.fetch(ctx.server, c.claim_id),
+         {:ok, n} <- fetch_claim(ctx.store, ctx.server, c.claim_id),
          do: append(ctx.store, ctx.server, n, :doing)
   end
 
@@ -54,7 +54,7 @@ defmodule AshA2A.ConsequenceKernel.Claims.Protocol do
     with {:ok, c} <- fetch_verified(ctx),
          {:ok, t} <- target(o),
          :ok <- ctx.store.transition(ctx.server, c.claim_id, :doing, t),
-         {:ok, n} <- ctx.store.fetch(ctx.server, c.claim_id),
+         {:ok, n} <- fetch_claim(ctx.store, ctx.server, c.claim_id),
          do: append(ctx.store, ctx.server, n, t)
   end
 
@@ -74,27 +74,32 @@ defmodule AshA2A.ConsequenceKernel.Claims.Protocol do
   end
 
   def fetch_verified(%{store: m, server: s, key: k, claim_id: id}) do
-    with {:ok, c} <- m.fetch(s, id),
-         :ok <- ClaimAuthenticator.verify(c, k) do
+    with {:ok, c} <- fetch_claim(m, s, id),
+         :ok <- ClaimAuthenticator.verify(c, k),
+         {:ok, rs} <- fetch_receipts(m, s, id),
+         :ok <- verify_receipt_tip(c, rs) do
       {:ok, c}
-    else
-      :not_found -> {:error, :effect_claim_not_found}
-      {:error, _} = e -> e
     end
   end
 
   def receipts(%{store: m, server: s, claim_id: id}), do: m.receipts(s, id)
 
   defp config(opts) do
-    with {:ok, m} <- Keyword.fetch(opts, :claim_store),
+    with true <- Keyword.keyword?(opts),
+         {:ok, m} <- Keyword.fetch(opts, :claim_store),
          {:ok, s} <- Keyword.fetch(opts, :claim_store_handle),
          {:ok, k} <- Keyword.fetch(opts, :claim_key),
-         true <- Code.ensure_loaded?(m) and function_exported?(m, :put, 2),
-         true <- function_exported?(m, :transition, 4),
-         true <- is_binary(k) and byte_size(k) >= 16 do
+         true <- is_atom(m) and Code.ensure_loaded?(m),
+         true <-
+           Enum.all?(
+             [put: 2, transition: 4, fetch: 2, append_receipt: 3, receipts: 2],
+             fn {fun, arity} -> function_exported?(m, fun, arity) end
+           ),
+         true <- is_binary(k) and byte_size(k) >= 32 do
       {:ok, m, s, k}
     else
-      _ -> {:error, :independent_effect_claim_store_required}
+      :error -> {:error, :independent_effect_claim_store_required}
+      false -> {:error, :independent_effect_claim_store_required}
     end
   end
 
@@ -106,14 +111,73 @@ defmodule AshA2A.ConsequenceKernel.Claims.Protocol do
   defp rt({:unknown_outcome, _}), do: :reconciled_unknown
 
   defp append(m, s, c, event) do
-    prev =
-      case m.receipts(s, c.claim_id) do
-        {:ok, []} -> "sha256:root"
-        {:ok, rs} -> List.last(rs)["chain_digest"]
-        _ -> "sha256:root"
-      end
-
-    with {:ok, r} <- ClaimReceipt.build(c, event, prev),
+    with {:ok, prev} <- prev_chain_digest(m, s, c.claim_id),
+         {:ok, r} <- ClaimReceipt.build(c, event, prev),
          do: m.append_receipt(s, c.claim_id, r)
+  end
+
+  defp prev_chain_digest(m, s, claim_id) do
+    case fetch_receipts(m, s, claim_id) do
+      {:ok, []} ->
+        {:ok, "sha512:root"}
+
+      {:ok, [_ | _] = rs} ->
+        case ClaimReceipt.verify_chain(rs) do
+          :ok ->
+            case List.last(rs) do
+              %{"chain_digest" => prev} when is_binary(prev) -> {:ok, prev}
+              _ -> {:error, :receipt_chain_invalid}
+            end
+
+          {:error, _} = err ->
+            err
+        end
+
+      {:error, _} = err ->
+        err
+    end
+  end
+
+  defp fetch_claim(m, s, id) do
+    case m.fetch(s, id) do
+      {:ok, _} = ok -> ok
+      :not_found -> {:error, :effect_claim_not_found}
+      {:error, _} = err -> err
+      other -> {:error, {:claim_unavailable, other}}
+    end
+  end
+
+  defp fetch_receipts(m, s, id) do
+    case m.receipts(s, id) do
+      {:ok, _} = ok -> ok
+      :not_found -> {:error, :effect_claim_not_found}
+      {:error, _} = err -> err
+      other -> {:error, {:receipts_unavailable, other}}
+    end
+  end
+
+  defp verify_receipt_tip(c, rs) do
+    case ClaimReceipt.verify_chain(rs) do
+      :ok ->
+        case List.last(rs) do
+          %{"event" => event, "claim_id" => cid, "effect_id" => eid, "prepared_digest" => pd} ->
+            cond do
+              cid !== c.claim_id or eid !== c.effect_id or pd !== c.prepared_digest ->
+                {:error, :receipt_chain_invalid}
+
+              event !== Atom.to_string(c.state) ->
+                {:error, :effect_claim_state_mismatch}
+
+              true ->
+                :ok
+            end
+
+          _ ->
+            {:error, :receipt_chain_invalid}
+        end
+
+      {:error, _} = e ->
+        e
+    end
   end
 end

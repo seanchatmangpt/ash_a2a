@@ -181,14 +181,15 @@ defmodule AshA2A.Semantic.CanonicalGraph do
         {_, {:error, reason}} -> {:error, {:right, reason}}
       end
 
+    {outcome, code} =
+      case result do
+        {:ok, verdict} -> {verdict, nil}
+        {:error, {_side, reason}} -> {:refused, error_code({:error, reason})}
+      end
+
     :telemetry.execute([:ash_a2a, :semantic, :canonical_graph, :compare], %{}, %{
-      outcome: with({:ok, verdict} <- result, do: verdict, else: (_ -> :refused)),
-      code:
-        with(
-          {:error, {_side, reason}} <- result,
-          do: error_code({:error, reason}),
-          else: (_ -> nil)
-        ),
+      outcome: outcome,
+      code: code,
       algorithm_id: algorithm_id()
     })
 
@@ -247,10 +248,16 @@ defmodule AshA2A.Semantic.CanonicalGraph do
            }}
       end
 
+    {outcome, code, field} =
+      case result do
+        :ok -> {:verified, nil, nil}
+        {:error, %{code: code, field: field}} -> {:refused, code, field}
+      end
+
     :telemetry.execute([:ash_a2a, :semantic, :canonical_graph, :pin], %{}, %{
-      outcome: if(result == :ok, do: :verified, else: :refused),
-      code: with({:error, %{code: code}} <- result, do: code, else: (_ -> nil)),
-      field: with({:error, %{field: field}} <- result, do: field, else: (_ -> nil))
+      outcome: outcome,
+      code: code,
+      field: field
     })
 
     result

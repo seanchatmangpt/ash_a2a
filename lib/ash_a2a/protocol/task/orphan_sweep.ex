@@ -21,6 +21,9 @@ defmodule AshA2A.Protocol.Task.OrphanSweep do
 
   alias AshA2A.Protocol.Task
 
+  @page_size 100
+  @max_pages 10_000
+
   @doc "Fails every orphaned `:working` task in `store`; returns the failed ids."
   @spec sweep({module(), term()}, keyword()) :: {:ok, [String.t()]} | {:error, term()}
   def sweep({store_mod, store_ref}, opts \\ []) do
@@ -29,12 +32,12 @@ defmodule AshA2A.Protocol.Task.OrphanSweep do
     now = Keyword.get(opts, :now, DateTime.utc_now())
 
     if Code.ensure_loaded?(store_mod) and function_exported?(store_mod, :list_all, 2) do
-      case store_mod.list_all(store_ref, status: :working, page_size: 1_000_000) do
-        {:ok, %{tasks: tasks}} ->
+      case collect_working_tasks(store_mod, store_ref, nil, 1, MapSet.new(), MapSet.new(), []) do
+        {:ok, tasks} ->
           {:ok, fail_orphans(tasks, store_mod, store_ref, now, lease_ms, live?)}
 
-        other ->
-          {:error, {:list_all_failed, other}}
+        {:error, _} = error ->
+          error
       end
     else
       :telemetry.execute([:ash_a2a, :task, :orphan_sweep_unsupported], %{count: 1}, %{
@@ -51,27 +54,99 @@ defmodule AshA2A.Protocol.Task.OrphanSweep do
     end
   end
 
+  defp collect_working_tasks(store_mod, store_ref, token, page_no, seen_ids, seen_tokens, acc) do
+    list_opts =
+      [status: :working, page_size: @page_size] ++ if(token, do: [page_token: token], else: [])
+
+    case store_mod.list_all(store_ref, list_opts) do
+      {:ok, %{tasks: tasks} = page} ->
+        {seen_ids, acc} =
+          Enum.reduce(tasks, {seen_ids, acc}, fn task, {seen, list} ->
+            if MapSet.member?(seen, task.id),
+              do: {seen, list},
+              else: {MapSet.put(seen, task.id), [task | list]}
+          end)
+
+        next = Map.get(page, :next_page_token)
+
+        cond do
+          next in [nil, ""] ->
+            {:ok, Enum.reverse(acc)}
+
+          MapSet.member?(seen_tokens, next) ->
+            {:error, {:list_all_failed, {:repeated_page_token, next}}}
+
+          page_no >= @max_pages ->
+            {:error, {:list_all_failed, :too_many_pages}}
+
+          true ->
+            collect_working_tasks(
+              store_mod,
+              store_ref,
+              next,
+              page_no + 1,
+              seen_ids,
+              MapSet.put(seen_tokens, next),
+              acc
+            )
+        end
+
+      other ->
+        {:error, {:list_all_failed, other}}
+    end
+  end
+
   defp fail_orphans(tasks, store_mod, store_ref, now, lease_ms, live?) do
     Enum.flat_map(tasks, fn task ->
       with true <- orphaned?(task, now, lease_ms, live?),
-           error =
-             AshA2A.Protocol.Message.new_agent("Error: orphaned (worker lost, lease expired)"),
-           failed = AshA2A.Protocol.Agent.State.transition(task, :failed, error),
-           :ok <- store_mod.put(store_ref, failed) do
-        :telemetry.execute([:ash_a2a, :task, :orphan_failed], %{count: 1}, %{task_id: task.id})
-        [task.id]
+           {:ok, full_task} <- store_mod.get(store_ref, task.id),
+           true <- stale_working?(full_task, now, lease_ms) do
+        error =
+          AshA2A.Protocol.Message.new_agent("Error: orphaned (worker lost, lease expired)")
+
+        failed = AshA2A.Protocol.Agent.State.transition(full_task, :failed, error)
+
+        case store_mod.put(store_ref, failed) do
+          :ok ->
+            :telemetry.execute([:ash_a2a, :task, :orphan_failed], %{count: 1}, %{
+              task_id: full_task.id
+            })
+
+            [full_task.id]
+
+          {:error, _reason} ->
+            # Store refused the write: skip this task so one failing put
+            # cannot abort the whole sweep (it is retried next sweep).
+            []
+        end
       else
-        # Not orphaned, or the store refused the write: skip this task so one
-        # failing put cannot abort the whole sweep (it is retried next sweep).
-        _ -> []
+        false ->
+          []
+
+        :error ->
+          []
+
+        {:error, _reason} ->
+          []
       end
     end)
   end
 
-  defp orphaned?(%Task{status: %{timestamp: %DateTime{} = ts}} = task, now, lease_ms, live?) do
-    not AshA2A.Cluster.Checkpoint.checkpointed?(task) and
-      DateTime.diff(now, ts, :millisecond) > lease_ms and not live?.(task.id)
+  defp orphaned?(task, now, lease_ms, live?) do
+    stale_working?(task, now, lease_ms) and not live?.(task.id)
   end
 
-  defp orphaned?(_task, _now, _lease_ms, _live?), do: false
+  defp stale_working?(%Task{status: %{state: :working, timestamp: ts}} = task, now, lease_ms) do
+    not AshA2A.Cluster.Checkpoint.checkpointed?(task) and expired?(ts, now, lease_ms)
+  end
+
+  defp stale_working?(_task, _now, _lease_ms), do: false
+
+  defp expired?(nil, _now, _lease_ms), do: true
+
+  defp expired?(%DateTime{} = ts, now, lease_ms) do
+    DateTime.diff(now, ts, :millisecond) > lease_ms
+  end
+
+  defp expired?(_ts, _now, _lease_ms), do: false
 end

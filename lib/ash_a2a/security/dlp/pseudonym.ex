@@ -9,8 +9,8 @@ defmodule AshA2A.Security.DLP.Pseudonym do
   For each detected sensitive span the filter mints a pseudonym token:
 
     * the AES-256-GCM data key is derived from the configured key via
-      HMAC-SHA256; the per-value nonce is derived as
-      `HMAC(key, type || pattern-name || plaintext)` truncated to 12 bytes,
+      HMAC-SHA512 truncated to 32 bytes; the per-value nonce is derived as
+      `HMAC-SHA512(key, type || pattern-name || plaintext)` truncated to 12 bytes,
     * the ciphertext is therefore deterministic: same key + same plaintext +
       same type => byte-identical token, stable across occurrences (and
       across restarts when a persistent key is configured),
@@ -34,17 +34,30 @@ defmodule AshA2A.Security.DLP.Pseudonym do
   one of `:pan`, `:ssn`, `:api_key`, `:phi`; `name` distinguishes PHI
   pattern families inside the `:phi` type (empty for built-in types).
   """
-  @spec token(binary, :pan | :ssn | :api_key | :phi, binary, String.t()) :: String.t()
+  @spec token(binary, :pan | :ssn | :api_key | :phi, binary, String.t() | atom) :: String.t()
   def token(plaintext, type, key, name \\ "")
 
   def token(plaintext, type, key, name)
-      when is_binary(plaintext) and is_binary(key) and (is_binary(name) or is_atom(name)) do
-    name = if is_atom(name), do: Atom.to_string(name), else: name
-    code = Map.fetch!(@type_code, type)
-    aes_key = :crypto.mac(:hmac, :sha256, key, "ash_a2a/dlp/aes-256-gcm")
+      when is_binary(plaintext) and is_binary(key) and is_atom(name) do
+    token(plaintext, type, key, Atom.to_string(name))
+  end
+
+  def token(plaintext, type, key, name)
+      when is_binary(plaintext) and is_binary(key) and is_binary(name) and byte_size(name) <= 255 do
+    code =
+      case Map.fetch(@type_code, type) do
+        {:ok, code} ->
+          code
+
+        :error ->
+          raise ArgumentError,
+                "unknown pseudonym type #{inspect(type)} (expected :pan, :ssn, :api_key, or :phi)"
+      end
+
+    aes_key = aes_key(key)
 
     nonce =
-      :crypto.mac(:hmac, :sha256, key, <<code::8, name::binary, 0, plaintext::binary>>)
+      :crypto.mac(:hmac, :sha512, key, <<code::8, name::binary, 0, plaintext::binary>>)
       |> binary_part(0, 12)
 
     {ct, tag} =
@@ -54,6 +67,23 @@ defmodule AshA2A.Security.DLP.Pseudonym do
       <<code::8, byte_size(name)::8, name::binary, nonce::binary-size(12), tag::binary-size(16)>>
 
     @prefix <> Base.url_encode64(header <> ct, padding: false)
+  end
+
+  def token(_plaintext, _type, _key, name) when is_binary(name) and byte_size(name) > 255 do
+    raise ArgumentError,
+          "pseudonym pattern name must be <= 255 bytes (got #{byte_size(name)})"
+  end
+
+  def token(plaintext, _type, _key, _name) when not is_binary(plaintext) do
+    raise ArgumentError, "pseudonym plaintext must be a binary"
+  end
+
+  def token(_plaintext, _type, key, _name) when not is_binary(key) do
+    raise ArgumentError, "pseudonym key must be a binary"
+  end
+
+  def token(_plaintext, _type, _key, _name) do
+    raise ArgumentError, "pseudonym pattern name must be a binary or atom <= 255 bytes"
   end
 
   @doc """
@@ -78,7 +108,9 @@ defmodule AshA2A.Security.DLP.Pseudonym do
            ) do
       {:ok, plain, type}
     else
-      _ -> :error
+      :error -> :error
+      nil -> :error
+      <<_::binary>> -> :error
     end
   end
 
@@ -87,7 +119,10 @@ defmodule AshA2A.Security.DLP.Pseudonym do
   defp aad(code, ""), do: <<"ASH_A2A_DLP", code::8>>
   defp aad(code, name), do: <<"ASH_A2A_DLP", code::8, 0, name::binary>>
 
-  defp aes_key(key), do: :crypto.mac(:hmac, :sha256, key, "ash_a2a/dlp/aes-256-gcm")
+  defp aes_key(key) do
+    :crypto.mac(:hmac, :sha512, key, "ash_a2a/dlp/aes-256-gcm")
+    |> binary_part(0, 32)
+  end
 
   defp decode(token) do
     # Byte-wise prefix match (String.split_at splits on graphemes).

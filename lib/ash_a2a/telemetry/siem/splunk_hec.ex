@@ -68,9 +68,13 @@ defmodule AshA2A.Telemetry.SIEM.SplunkHEC do
   end
 
   defp epoch_seconds(event, now_ms) do
-    case DateTime.from_iso8601(event["event_time"]) do
-      {:ok, dt, _offset} -> DateTime.to_unix(dt, :millisecond) / 1000
-      _ -> now_ms / 1000
+    with %{"event_time" => ts} when is_binary(ts) <- event,
+         {:ok, dt, _offset} <- DateTime.from_iso8601(ts) do
+      DateTime.to_unix(dt, :millisecond) / 1000
+    else
+      {:error, _reason} -> now_ms / 1000
+      %{} -> now_ms / 1000
+      nil -> now_ms / 1000
     end
   end
 

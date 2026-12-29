@@ -11,9 +11,9 @@ defmodule AshA2A.Genesis.HeuristicQuarantine do
   (Slot 03 boundary law). One conjunctive law over the pinned `earl_outcome:`
   field:
 
-  1. `:passed` backed by a well-formed `proof_digest:` (128-character
-     lowercase hex — SHA-512 hex form, matching the `0xE840` pin idiom)
-     admits the output.
+  1. `:passed` backed by a well-formed `proof_digest:` (`"sha512:"` followed
+     by 128 non-zero lowercase hex characters — SHA-512 ABI v2 form,
+     matching the `0xE840` pin idiom) admits the output.
   2. Anything else — `:untested`, `:failed`, a missing proof, or a present
      but malformed proof digest — is a typed refusal, `{:error, :"0xE801"}`,
      and the output is HELD in quarantine, never silently dropped.
@@ -29,6 +29,9 @@ defmodule AshA2A.Genesis.HeuristicQuarantine do
   @moduledoc since: "26.12.13"
 
   @refusal :"0xE801"
+  @sha512_prefix "sha512:"
+  @zero_hex_128 String.duplicate("0", 128)
+  @hex_128_format ~r/\A[0-9a-f]{128}\z/
 
   @typedoc "Genesis typed refusal: uncertified heuristic output (RW-12 / ARD-INV-12)."
   @type quarantine_refusal :: {:error, :"0xE801"}
@@ -45,15 +48,16 @@ defmodule AshA2A.Genesis.HeuristicQuarantine do
   @doc """
   Certifies one heuristic output against the quarantine law.
 
-  An output with `earl_outcome: :passed` backed by a well-formed 128-char
-  lowercase-hex `proof_digest:` admits (the output itself is returned).
+  An output with `earl_outcome: :passed` backed by a well-formed
+  `"sha512:"`-prefixed 128-char non-zero lowercase-hex `proof_digest:` admits
+  (the output itself is returned).
   `:untested`/`:failed`, a missing proof, or a malformed proof digest is
   refused with the exact tuple `{:error, :"0xE801"}` (malformed proofs carry
   the offending value as the reason).
 
-      iex> proof = String.duplicate("ab", 64)
+      iex> proof = "sha512:" <> String.duplicate("ab", 64)
       iex> AshA2A.Genesis.HeuristicQuarantine.admit(%{earl_outcome: :passed, proof_digest: proof})
-      {:admit, %{earl_outcome: :passed, proof_digest: "ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"}}
+      {:admit, %{earl_outcome: :passed, proof_digest: "sha512:abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"}}
 
       iex> AshA2A.Genesis.HeuristicQuarantine.admit(%{earl_outcome: :untested})
       {:error, :"0xE801"}
@@ -148,8 +152,8 @@ defmodule AshA2A.Genesis.HeuristicQuarantine do
 
   defp certification_keys, do: [:earl_outcome, :proof_digest]
 
-  defp valid_digest?(digest) when is_binary(digest) do
-    byte_size(digest) == 128 and Regex.match?(~r/\A[0-9a-f]{128}\z/, digest)
+  defp valid_digest?(<<@sha512_prefix, hex::binary-size(128)>>) do
+    hex != @zero_hex_128 and Regex.match?(@hex_128_format, hex)
   end
 
   defp valid_digest?(_digest), do: false

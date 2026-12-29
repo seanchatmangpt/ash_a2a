@@ -322,7 +322,7 @@ defmodule AshA2A.StandingRef do
                  true <- Regex.match?(@sha, sha) do
               [{sha, dir}]
             else
-              _ -> []
+              false -> []
             end
           end)
           |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))

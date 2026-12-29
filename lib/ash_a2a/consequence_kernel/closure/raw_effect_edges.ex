@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ConsequenceKernel.Closure.RawEffectEdges do
+  alias AshA2A.ConsequenceKernel.Closure.CallerPolicy
   alias AshA2A.ConsequenceKernel.Closure.GraphEdge
   alias AshA2A.ConsequenceKernel.Closure.GraphReport
 
@@ -11,8 +12,6 @@ defmodule AshA2A.ConsequenceKernel.Closure.RawEffectEdges do
     edges
     |> GraphReport.normalize()
     |> Enum.filter(&GraphEdge.consequential?/1)
-    |> Enum.reject(fn edge ->
-      String.starts_with?(to_string(edge.caller), "Elixir.AshA2A.ConsequenceKernel")
-    end)
+    |> Enum.reject(&CallerPolicy.kernel?(&1.caller))
   end
 end

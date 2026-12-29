@@ -91,7 +91,7 @@ defmodule AshA2A.ConsequenceKernel.PreparedEffectStore.Journal do
   @doc """
   Handle from application env: dir `:prepared_journal_dir` (default
   `<receipt_outbox_dir>/prepared_journal`), key `:receipt_outbox_key` or
-  `:receipt_binding_key` under `KeyCustody.HmacSha256`.
+  `:receipt_binding_key` under `KeyCustody.HmacSha512`.
   """
   @spec from_config() :: {:ok, handle()} | {:error, atom()}
   def from_config do
@@ -106,7 +106,7 @@ defmodule AshA2A.ConsequenceKernel.PreparedEffectStore.Journal do
       Application.get_env(:ash_a2a, :receipt_outbox_key) ||
         Application.get_env(:ash_a2a, :receipt_binding_key)
 
-    provider = if is_binary(key), do: {KeyCustody.HmacSha256, [key: key]}, else: nil
+    provider = if is_binary(key), do: {KeyCustody.HmacSha512, [key: key]}, else: nil
 
     if is_nil(Application.get_env(:ash_a2a, :prepared_journal_dir)) and is_nil(dir) and
          not (Code.ensure_loaded?(Mix) and function_exported?(Mix, :env, 0) and
@@ -173,12 +173,19 @@ defmodule AshA2A.ConsequenceKernel.PreparedEffectStore.Journal do
   @impl true
   def transition(h, digest, from, to) do
     mutate(h, fn st ->
-      with {:ok, r} <- Map.fetch(st.records, digest),
-           true <- r.state == from,
-           :ok <- Transition.admit(from, to) do
-        {:ok, :ok, [{:transition, digest, from, to}]}
-      else
-        _ -> {:error, :prepared_transition_refused}
+      case Map.fetch(st.records, digest) do
+        {:ok, r} ->
+          if r.state == from do
+            case Transition.admit(from, to) do
+              :ok -> {:ok, :ok, [{:transition, digest, from, to}]}
+              {:error, :prepared_transition_refused} = err -> err
+            end
+          else
+            {:error, :prepared_transition_refused}
+          end
+
+        :error ->
+          {:error, :prepared_transition_refused}
       end
     end)
   end
@@ -195,11 +202,10 @@ defmodule AshA2A.ConsequenceKernel.PreparedEffectStore.Journal do
     if replayable?(event) do
       mutate(h, fn st ->
         case Map.fetch(st.records, digest) do
-          {:ok, %{state: :completed, outcome: existing}} when not is_nil(existing) ->
-            {:error, :already_completed}
-
           {:ok, %{state: :completed}} ->
-            {:ok, :ok, [event]}
+            if Map.has_key?(st.completed, digest),
+              do: {:error, :already_completed},
+              else: {:ok, :ok, [event]}
 
           {:ok, _} ->
             {:error, :prepared_not_completed}
@@ -213,15 +219,16 @@ defmodule AshA2A.ConsequenceKernel.PreparedEffectStore.Journal do
     end
   end
 
-  defp claim(h, key, id, owner) do
+  defp claim(h, key, id, owner)
+       when is_binary(id) and byte_size(id) > 0 and not is_nil(owner) do
     event = {:claim, key, id, owner}
 
     if replayable?(event) do
       mutate(h, fn st ->
-        case get_in(st, [key, id]) do
-          nil -> {:ok, :ok, [event]}
-          ^owner -> {:ok, :ok, []}
-          _ -> {:error, :claim_conflict}
+        case Map.fetch(st[key], id) do
+          :error -> {:ok, :ok, [event]}
+          {:ok, ^owner} -> {:ok, :ok, []}
+          {:ok, _} -> {:error, :claim_conflict}
         end
       end)
     else
@@ -229,28 +236,42 @@ defmodule AshA2A.ConsequenceKernel.PreparedEffectStore.Journal do
     end
   end
 
+  defp claim(_h, _key, _id, _owner), do: {:error, :invalid_claim_identity}
+
   # -- log machinery --
 
   defp log_path(h), do: Path.join(h.dir, "journal.log")
   defp head_path(h), do: Path.join(h.dir, "head")
 
-  defp empty, do: %{seq: 0, tag: "", records: %{}, requests: %{}, effects: %{}}
+  defp empty, do: %{seq: 0, tag: "", records: %{}, completed: %{}, requests: %{}, effects: %{}}
 
   defp apply_event(st, {:put, %{digest: d} = r}), do: put_in(st, [:records, d], r)
   defp apply_event(st, {:transition, d, _from, to}), do: put_in(st, [:records, d, :state], to)
-  defp apply_event(st, {:complete, d, out}), do: put_in(st, [:records, d, :outcome], out)
+
+  defp apply_event(st, {:complete, d, out}) do
+    st
+    |> put_in([:records, d, :outcome], out)
+    |> put_in([:completed, d], true)
+  end
+
   defp apply_event(st, {:claim, key, id, owner}), do: put_in(st, [key, id], owner)
 
   # Lock-free reads race the writer (a half-written frame or a head ahead of
   # the log reads as corrupt/truncated). On those verdicts, re-read once under
   # the writer lock, where the log is quiescent.
   defp read_load(h) do
-    case load(h) do
-      {:error, reason} when reason in [:journal_corrupt, :journal_truncated] ->
-        with_lock(h, fn -> load(h, true) end)
+    if poisoned?(h) do
+      {:error, :journal_poisoned}
+    else
+      case load(h) do
+        {:error, reason} when reason in [:journal_corrupt, :journal_truncated] ->
+          with_lock(h, fn ->
+            if poisoned?(h), do: {:error, :journal_poisoned}, else: load(h, true)
+          end)
 
-      other ->
-        other
+        other ->
+          other
+      end
     end
   end
 
@@ -557,8 +578,8 @@ defmodule AshA2A.ConsequenceKernel.PreparedEffectStore.Journal do
 
   # The head MAC covers (seq, tag): the log entry at that sequence must carry
   # that very tag, else the log was rewritten behind the head.
-  defp check_head({:ok, {seq, tag}}, st) do
-    if Map.get(st, :at_head) == tag or seq == 0,
+  defp check_head({:ok, {_seq, tag}}, st) do
+    if Map.get(st, :at_head) == tag,
       do: {:ok, st},
       else: {:error, :journal_head_mismatch}
   end
@@ -566,7 +587,7 @@ defmodule AshA2A.ConsequenceKernel.PreparedEffectStore.Journal do
   # sobelow_skip ["Misc.BinToTerm"]
   defp decode_head(body) do
     case :erlang.binary_to_term(body, [:safe]) do
-      {seq, tag} when is_integer(seq) and is_binary(tag) -> {:ok, {seq, tag}}
+      {seq, tag} when is_integer(seq) and seq >= 1 and is_binary(tag) -> {:ok, {seq, tag}}
       _ -> {:error, :journal_corrupt}
     end
   rescue
@@ -683,12 +704,21 @@ defmodule AshA2A.ConsequenceKernel.PreparedEffectStore.Journal do
   end
 
   defp proc_start(pid) do
-    with ps when is_binary(ps) <- System.find_executable("ps"),
-         {out, 0} <- System.cmd(ps, ["-o", "lstart=", "-p", pid], stderr_to_stdout: true),
-         s when s != "" <- String.trim(out) do
-      {:ok, s}
-    else
-      _ -> :error
+    case System.find_executable("ps") do
+      nil ->
+        :error
+
+      ps when is_binary(ps) ->
+        case System.cmd(ps, ["-o", "lstart=", "-p", pid], stderr_to_stdout: true) do
+          {out, 0} ->
+            case String.trim(out) do
+              "" -> :error
+              s -> {:ok, s}
+            end
+
+          {_out, status} when is_integer(status) ->
+            :error
+        end
     end
   rescue
     ErlangError -> :error
@@ -709,19 +739,20 @@ defmodule AshA2A.ConsequenceKernel.PreparedEffectStore.Journal do
   end
 
   defp parse_holder(["v2", pid, host, nonce, start | _]) do
-    with {:ok, pid} <- parse_pid(pid) do
-      {:ok,
-       %{pid: pid, host: host, nonce: nonce, start: if(start in ["", "-"], do: nil, else: start)}}
-    else
-      _ -> :unknown
+    case parse_pid(pid) do
+      {:ok, pid} ->
+        {:ok,
+         %{pid: pid, host: host, nonce: nonce, start: if(start in ["", "-"], do: nil, else: start)}}
+
+      :error ->
+        :unknown
     end
   end
 
   defp parse_holder(["v1", pid, host, nonce | _]) do
-    with {:ok, pid} <- parse_pid(pid) do
-      {:ok, %{pid: pid, host: host, nonce: nonce, start: nil}}
-    else
-      _ -> :unknown
+    case parse_pid(pid) do
+      {:ok, pid} -> {:ok, %{pid: pid, host: host, nonce: nonce, start: nil}}
+      :error -> :unknown
     end
   end
 
@@ -882,17 +913,24 @@ defmodule AshA2A.ConsequenceKernel.PreparedEffectStore.Journal do
   end
 
   defp holder_state(%{pid: pid, start: start}) do
-    with kill when is_binary(kill) <- System.find_executable("kill"),
-         {out, status} <- run_kill(kill, pid) do
-      cond do
-        status == 0 -> verify_start(pid, start)
-        String.contains?(out, "No such process") -> :dead
-        # EPERM: exists under another user.
-        String.contains?(out, "not permitted") -> verify_start(pid, start)
-        true -> :unverifiable
-      end
-    else
-      _ -> :unverifiable
+    case System.find_executable("kill") do
+      nil ->
+        :unverifiable
+
+      kill when is_binary(kill) ->
+        case run_kill(kill, pid) do
+          {out, status} ->
+            cond do
+              status == 0 -> verify_start(pid, start)
+              String.contains?(out, "No such process") -> :dead
+              # EPERM: exists under another user.
+              String.contains?(out, "not permitted") -> verify_start(pid, start)
+              true -> :unverifiable
+            end
+
+          :error ->
+            :unverifiable
+        end
     end
   end
 

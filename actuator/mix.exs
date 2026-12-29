@@ -4,8 +4,8 @@ defmodule Actuator.MixProject do
   def project do
     [
       app: :actuator,
-      version: "26.9.29",
-      elixir: "~> 1.19",
+      version: "26.12.29",
+      elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
       deps: deps(),

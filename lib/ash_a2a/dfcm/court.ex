@@ -16,9 +16,10 @@ defmodule AshA2A.DfCM.Court do
 
   @spec load(String.t()) :: {:ok, map()} | {:error, map()}
   def load(id) when is_binary(id) do
-    path = Path.join(@court_dir, id <> ".json")
-
-    with {:ok, raw} <- File.read(path),
+    with :ok <- validate_donor_id(id),
+         {:ok, _} <- ensure_donor(id),
+         path = Path.join(@court_dir, id <> ".json"),
+         {:ok, raw} <- File.read(path),
          {:ok, decoded} <- Jason.decode(raw),
          :ok <- validate(id, decoded) do
       {:ok, decoded}
@@ -34,6 +35,22 @@ defmodule AshA2A.DfCM.Court do
     end
   end
 
+  defp validate_donor_id(id) when is_binary(id) do
+    if id != "" and id not in [".", ".."] and not String.contains?(id, ["/", "..", "\\", <<0>>]) do
+      :ok
+    else
+      refusal(id, :donor)
+    end
+  end
+
+  defp ensure_donor(id) do
+    case FleetIntake.fetch(id) do
+      {:ok, donor} when is_map(donor) -> {:ok, donor}
+      {:ok, _} -> {:error, %{code: :unknown_dfcm_donor, donor: id}}
+      {:error, _} = error -> error
+    end
+  end
+
   @spec validate_all() :: :ok | {:error, map()}
   def validate_all do
     Enum.reduce_while(FleetIntake.ids(), :ok, fn id, :ok ->
@@ -45,32 +62,35 @@ defmodule AshA2A.DfCM.Court do
   end
 
   defp validate(id, court) when is_map(court) do
-    donor = FleetIntake.fetch!(id)
+    with {:ok, donor} <- ensure_donor(id) do
+      cond do
+        court["schema"] != "ash-a2a.dfcm-court.v1" ->
+          refusal(id, :schema)
 
-    cond do
-      court["schema"] != "ash-a2a.dfcm-court.v1" ->
-        refusal(id, :schema)
+        court["donor"] != id ->
+          refusal(id, :donor)
 
-      court["donor"] != id ->
-        refusal(id, :donor)
+        court["subject"] != donor["subject"] ->
+          refusal(id, :subject)
 
-      court["subject"] != donor["subject"] ->
-        refusal(id, :subject)
+        court["capability"] != donor["capability"] ->
+          refusal(id, :capability)
 
-      court["authority"] != "NONE" ->
-        refusal(id, :authority)
+        court["authority"] != "NONE" ->
+          refusal(id, :authority)
 
-      court["consequence"] != "EVIDENCE_ONLY" ->
-        refusal(id, :consequence)
+        court["consequence"] != "EVIDENCE_ONLY" ->
+          refusal(id, :consequence)
 
-      court["falsifier"] != donor["falsifier"] ->
-        refusal(id, :falsifier)
+        court["falsifier"] != donor["falsifier"] ->
+          refusal(id, :falsifier)
 
-      court["expected"] not in ["REFUSED", "UNKNOWN", "UNSUPPORTED"] ->
-        refusal(id, :expected)
+        court["expected"] not in ["REFUSED", "UNKNOWN", "UNSUPPORTED"] ->
+          refusal(id, :expected)
 
-      true ->
-        :ok
+        true ->
+          :ok
+      end
     end
   end
 

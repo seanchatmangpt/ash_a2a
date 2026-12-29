@@ -81,7 +81,8 @@ defmodule AshA2A.Transport.Live.JSONRPC do
          [_ | _] = entries <- Registry.lookup(registry, {:task, agent, task_id}) do
       Enum.any?(entries, fn {_pid, owner} -> owner == ctx.principal end)
     else
-      _ -> false
+      nil -> false
+      [] -> false
     end
   end
 
@@ -173,7 +174,9 @@ defmodule AshA2A.Transport.Live.JSONRPC do
          {:ok, _task} <- GenServer.call(agent, {:ash_a2a_get_task, ctx.principal, id}, 5_000) do
       :ok
     else
-      _ -> {:error, Error.task_not_found()}
+      nil -> {:error, Error.task_not_found()}
+      false -> {:error, Error.task_not_found()}
+      {:error, _reason} -> {:error, Error.task_not_found()}
     end
   catch
     :exit, _ -> {:error, Error.internal_error("agent unavailable")}
@@ -207,7 +210,8 @@ defmodule AshA2A.Transport.Live.JSONRPC do
              {:ok, conn} <- chunk(conn, ": keepalive\n\n") do
           loop(conn, id, v11?, idle)
         else
-          _ -> conn
+          false -> conn
+          {:error, _reason} -> conn
         end
     end
   end

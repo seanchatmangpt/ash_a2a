@@ -28,7 +28,7 @@
 //
 // Prints one line of JSON on stdout:
 //   {"verdict":"REFUSED_AUTHORITY","code":"authority_required",
-//    "envelope_digest":"<sha256 hex>","actuator_calls":0,"host":"node"}
+//    "envelope_digest":"<sha512 hex>","actuator_calls":0,"host":"node"}
 
 import { readFileSync, appendFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -55,7 +55,7 @@ function canonicalJson(value) {
 }
 
 function digest(value) {
-  return createHash("sha256").update(canonicalJson(value), "utf8").digest("hex");
+  return createHash("sha512").update(canonicalJson(value), "utf8").digest("hex");
 }
 
 const CLASSIFIED = ["observe", "change", "external_do"];

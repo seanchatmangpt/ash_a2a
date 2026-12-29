@@ -4,6 +4,7 @@
 
 defmodule AshA2A.ConsequenceKernel.Closure.ReportSchema do
   @spec valid?(term()) :: boolean()
-  def valid?(%{edges: edges}) when is_list(edges), do: true
+  def valid?(%{edges: edges}) when is_list(edges),
+    do: Enum.all?(edges, &match?(%{caller: _, callee: _, kind: _}, &1))
   def valid?(_), do: false
 end

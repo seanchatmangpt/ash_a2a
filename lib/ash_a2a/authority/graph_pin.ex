@@ -41,7 +41,7 @@ defmodule AshA2A.Authority.GraphPin do
   defmodule Store do
     @moduledoc """
     Behaviour for graph-pin persistence. Keys are work-order ids; values are
-    `"sha256:" <> 64-hex` digest strings.
+    non-zero lowercase `"sha512:" <> 128-hex` digest strings.
     """
 
     @callback get(order_id :: String.t()) :: String.t() | nil
@@ -114,7 +114,7 @@ defmodule AshA2A.Authority.GraphPin do
   end
 
   @default_store AshA2A.Authority.GraphPin.Store.Memory
-  @digest_format ~r/\Asha256:[0-9a-f]{64}\z/
+  @digest_format ~r/\Asha512:(?!0{128}\z)[0-9a-f]{128}\z/
 
   @doc """
   Pins `digest` as the admitted graph identity for `order_id`. Overwrites any

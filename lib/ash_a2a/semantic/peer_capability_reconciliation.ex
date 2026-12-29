@@ -100,19 +100,26 @@ defmodule AshA2A.Semantic.PeerCapabilityReconciliation do
   """
   @spec reconcile(Peer.t(), Envelope.t()) :: :ok | {:error, MappingRegistry.refusal()}
   def reconcile(%Peer{} = peer, %Envelope{} = envelope) do
-    with %{label: label} = remote <- claimed_capability(envelope),
-         %{} = own <- own_identity(peer, label) do
-      registry = peer.mapping_registry || MappingRegistry.new()
+    case claimed_capability(envelope) do
+      nil ->
+        :ok
 
-      own_peer = Map.put(own, :peer_id, peer.name)
-      remote_peer = Map.put(remote, :peer_id, envelope.envelope_id)
+      %{label: label} = remote ->
+        case own_identity(peer, label) do
+          nil ->
+            :ok
 
-      case MappingRegistry.reconcile(registry, own_peer, remote_peer) do
-        {:ok, _outcome} -> :ok
-        {:error, refusal} -> {:error, refusal}
-      end
-    else
-      _no_claim_or_nothing_of_our_own -> :ok
+          %{} = own ->
+            registry = peer.mapping_registry || MappingRegistry.new()
+
+            own_peer = Map.put(own, :peer_id, peer.name)
+            remote_peer = Map.put(remote, :peer_id, envelope.envelope_id)
+
+            case MappingRegistry.reconcile(registry, own_peer, remote_peer) do
+              {:ok, _outcome} -> :ok
+              {:error, refusal} -> {:error, refusal}
+            end
+        end
     end
   end
 

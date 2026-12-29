@@ -139,11 +139,15 @@ defmodule AshA2A.Protocol.Registry do
   @spec get_for(GenServer.server(), module(), term()) ::
           {:ok, AshA2A.Protocol.Agent.card()} | {:error, :not_found}
   def get_for(registry, module, principal) do
-    with {:ok, card} <- get(registry, module),
-         shown when not is_nil(shown) <- disclose(registry, card, principal) do
-      {:ok, shown}
-    else
-      _ -> {:error, :not_found}
+    case get(registry, module) do
+      {:ok, card} ->
+        case disclose(registry, card, principal) do
+          nil -> {:error, :not_found}
+          shown -> {:ok, shown}
+        end
+
+      {:error, :not_found} ->
+        {:error, :not_found}
     end
   end
 

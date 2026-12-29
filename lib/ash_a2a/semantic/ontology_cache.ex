@@ -168,10 +168,16 @@ defmodule AshA2A.Semantic.OntologyCache do
         {:ok, %{entry: entry, body: body, digest: digest}}
       end
 
+    {outcome, code} =
+      case result do
+        {:ok, _loaded} -> {:loaded, nil}
+        {:error, %{code: code}} -> {:refused, code}
+      end
+
     # RFC-SA2A-002 §12 attempt evidence, emitted where the load decision is made.
     :telemetry.execute([:ash_a2a, :semantic, :ontology_cache, :load], %{}, %{
-      outcome: if(match?({:ok, _}, result), do: :loaded, else: :refused),
-      code: with({:error, %{code: code}} <- result, do: code, else: (_ -> nil)),
+      outcome: outcome,
+      code: code,
       iri: iri
     })
 

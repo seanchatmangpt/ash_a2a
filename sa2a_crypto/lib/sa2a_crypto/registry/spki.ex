@@ -13,7 +13,9 @@ defmodule Sa2aCrypto.Registry.Spki do
          {:ok, ^der} <- KeyRef.spki(alg, pub) do
       {:ok, pub}
     else
-      _ -> {:error, :bad_key}
+      :error -> {:error, :bad_key}
+      {:error, _reason} -> {:error, :bad_key}
+      {:ok, _other_der} -> {:error, :bad_key}
     end
   rescue
     _ -> {:error, :bad_key}
@@ -42,7 +44,8 @@ defmodule Sa2aCrypto.Registry.Spki do
          {:ok, 0x03, <<0, key::binary>>, <<>>} <- tlv(rest) do
       {:ok, key}
     else
-      _ -> :error
+      :error -> :error
+      {:ok, _tag, _val, _tail} -> :error
     end
   end
 
@@ -52,7 +55,8 @@ defmodule Sa2aCrypto.Registry.Spki do
       <<first::binary-size(^first_size), _::binary>> = der
       {:ok, first, rest}
     else
-      _ -> :error
+      :error -> :error
+      {:ok, _tag, _body, _rest} -> :error
     end
   end
 

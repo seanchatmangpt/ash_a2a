@@ -80,11 +80,15 @@ if Code.ensure_loaded?(Plug) do
     end
 
     defp show(conn, opts, principal, id) do
-      with {:ok, mod} <- find_module(opts.registry, id),
-           {:ok, card} <- Registry.get_for(opts.registry, mod, principal) do
-        respond(conn, opts, Jason.encode!(entry_json({mod, card})))
-      else
-        _ -> not_found(conn)
+      case find_module(opts.registry, id) do
+        {:ok, mod} ->
+          case Registry.get_for(opts.registry, mod, principal) do
+            {:ok, card} -> respond(conn, opts, Jason.encode!(entry_json({mod, card})))
+            {:error, :not_found} -> not_found(conn)
+          end
+
+        :error ->
+          not_found(conn)
       end
     end
 

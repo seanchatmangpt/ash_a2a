@@ -205,11 +205,20 @@ defmodule AshA2A.Health do
       |> Keyword.get(:name, AshA2A.ReceiptStore.Ekv)
 
     # `EKV.Supervisor.start_link/1` registers as `:"\#{name}_ekv_sup"`.
-    is_atom(name) and is_pid(Process.whereis(:"#{name}_ekv_sup"))
+    ekv_sup_running?(name)
   end
 
   # Custom stores own their own lifecycle; nothing here can observe them.
   defp store_running?(_custom), do: true
+
+  defp ekv_sup_running?(name) when is_atom(name) do
+    sup_name = String.to_existing_atom("#{name}_ekv_sup")
+    is_pid(Process.whereis(sup_name))
+  rescue
+    ArgumentError -> false
+  end
+
+  defp ekv_sup_running?(_name), do: false
 
   @doc "Outbox ready-count above which readiness degrades: `config :ash_a2a, :outbox_ready_max` (default `1_000`)."
   def outbox_ready_max,

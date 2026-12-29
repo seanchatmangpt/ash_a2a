@@ -1,89 +1,83 @@
 {
+  "abi_version": 1,
   "artifact": {
-    "blake3": "4724fbf950599642f898175319790bb35f192a60189e7b19963195fc3106cd36",
-    "bytes": 3249361,
-    "name": "praxis_graphlaw.wasm",
-    "sha256": "187688d9e7e33a575713d6911d75687adb38713ed37412e211af263dfcbe0c28",
-    "sha512": "sha512:896399f4eb1be1fb4760c5962e36f10605fbebe16ea68c819661ce085f25e834c9b81c94dcdc0c79be0b6010faf2dd32e67e93f4f157fddd316e1ed25021fdff"
+    "bytes": 32056921,
+    "name": "graphlaw.wasm",
+    "sha256": "27d95820c507069a981a361c0697939fd2cdb04f654dbabf7571ab3a93713b2d",
+    "sha512": "sha512:5a9ceacf934aab3ab1d25fa8ae186393429211d04407bc00281ac9a2d103361d16b1095e5621845e9d06f072f2c79c3210647edf704358dce1bd35f2bb969bbc",
+    "url": "https://github.com/seanchatmangpt/graphlaw/releases/tag/v26.12.29"
   },
-  "content_digest": "d895a3422d394a54c05f1c2e365ec90499933d8928c31bdd6c12a988e9e62696",
-  "graphlaw_version": "praxis-graphlaw v26.7.5",
+  "content_digest": "d9cccf53d245d342f85b61443ce1968ac95fe658ebe0c3ab1c8b089d3b5f28e5",
+  "graphlaw_version": "26.12.29",
   "host_abi": {
     "exports": [
       "memory",
-      "blake3_hex",
-      "graph_hash",
-      "graphlaw_version",
-      "init_panic_hook",
-      "run_hooks",
-      "validate_all",
-      "__abort_handler",
-      "__instance_terminated",
-      "__wbindgen_export",
-      "__wbindgen_add_to_stack_pointer",
-      "__wbindgen_export2",
-      "__wbindgen_export3",
-      "__wbindgen_export4",
-      "__wbindgen_start"
+      "gl_alloc",
+      "gl_call",
+      "gl_free",
+      "__cxa_atexit",
+      "__cxa_finalize",
+      "__funcs_on_exit",
+      "atexit"
     ],
+    "import_module": "wasi_snapshot_preview1",
     "imports": [
-      "./praxis_graphlaw_wasm_bg.js::__wbindgen_object_drop_ref",
-      "./praxis_graphlaw_wasm_bg.js::__wbg_getRandomValues_3f44b700395062e5"
+      "wasi_snapshot_preview1::random_get",
+      "wasi_snapshot_preview1::environ_get",
+      "wasi_snapshot_preview1::environ_sizes_get",
+      "wasi_snapshot_preview1::clock_time_get",
+      "wasi_snapshot_preview1::fd_close",
+      "wasi_snapshot_preview1::fd_datasync",
+      "wasi_snapshot_preview1::fd_fdstat_get",
+      "wasi_snapshot_preview1::fd_fdstat_set_flags",
+      "wasi_snapshot_preview1::fd_filestat_get",
+      "wasi_snapshot_preview1::fd_filestat_set_size",
+      "wasi_snapshot_preview1::fd_pread",
+      "wasi_snapshot_preview1::fd_prestat_get",
+      "wasi_snapshot_preview1::fd_prestat_dir_name",
+      "wasi_snapshot_preview1::fd_pwrite",
+      "wasi_snapshot_preview1::fd_read",
+      "wasi_snapshot_preview1::fd_readdir",
+      "wasi_snapshot_preview1::fd_seek",
+      "wasi_snapshot_preview1::fd_write",
+      "wasi_snapshot_preview1::path_create_directory",
+      "wasi_snapshot_preview1::path_filestat_get",
+      "wasi_snapshot_preview1::path_open",
+      "wasi_snapshot_preview1::path_readlink",
+      "wasi_snapshot_preview1::path_remove_directory",
+      "wasi_snapshot_preview1::path_rename",
+      "wasi_snapshot_preview1::path_unlink_file",
+      "wasi_snapshot_preview1::poll_oneoff",
+      "wasi_snapshot_preview1::proc_exit",
+      "wasi_snapshot_preview1::sched_yield"
     ],
-    "note": "The module is instantiated directly; wasm-pack's JS glue is not used. See docs/explanation/graphlaw-wasm-integration.md.",
+    "note": "WASI preview1 JSON ABI v1: gl_alloc(len) -> ptr, gl_call(ptr, len) -> (out_ptr << 32 | out_len), gl_free(out_ptr, out_len) -> ().",
     "string_abi": {
-      "call": "fn(retptr, ptr0, len0, ...) then read two LE i32 at retptr+0/+4 => (ptr, len)",
-      "free": "__wbindgen_export4(ptr, len, align) -> ()",
-      "malloc": "__wbindgen_export2(len, align) -> ptr",
-      "realloc": "__wbindgen_export3(ptr, old_len, new_len, align) -> ptr",
-      "ret_area": "__wbindgen_add_to_stack_pointer(-16) -> retptr, +16 to restore"
+      "alloc": "gl_alloc(len: i32) -> i32",
+      "call": "gl_call(ptr: i32, len: i32) -> i64 ((out_ptr << 32) | out_len)",
+      "free": "gl_free(ptr: i32, len: i32) -> ()"
     }
   },
   "provenance": {
-    "built_at": "2026-07-08T23:31:00Z",
-    "graphlaw_crate": "praxis-graphlaw",
-    "graphlaw_crate_version": "26.7.5",
-    "praxis_git_describe": null,
-    "praxis_git_dirty": null,
-    "praxis_git_sha": "bf96ea56d4055b5accd3f5124e559805f6502e2f",
-    "praxis_root_at_build": null,
-    "provenance_confidence": "praxis_git_sha is INFERRED from the artifact mtime falling between bf96ea5 (15:47) and 7765777 (17:40) on 2026-07-08, and corroborated by both crate versions being 26.7.5 at that SHA, matching graphlaw_version(). rustc_version and the original wasm-pack version were not recorded at build time and are NOT guessed here.",
-    "rust_target": "wasm32-unknown-unknown",
-    "rustc_version": null,
-    "vendored_by": "hand-copied Jul 8 2026; re-registered by mix ash_a2a.vendor_graphlaw's own pipeline code",
-    "wasm_crate": "praxis-graphlaw-wasm",
-    "wasm_crate_version": "26.7.5",
-    "wasm_pack_target": "bundler",
-    "wasm_pack_version": "wasm-pack 0.13.1 (measured at vendor time; the Jul 8 build's own wasm-pack version was not recorded)"
-  },
-  "rebuild": {
-    "note": "Measured this session. The three wasm-pack targets bundler/web/nodejs produce a BYTE-IDENTICAL core module; only the JS glue differs, and this repository does not use the glue.",
-    "pinned_sha_rebuild": {
-      "byte_reproducible_vs_committed": false,
-      "bytes": 3248401,
-      "evidence": "All three rebuilt targets and the committed artifact return identical graphlaw_version() and identical graph_hash over all three committed fixtures.",
-      "praxis_sha": "bf96ea56d4055b5accd3f5124e559805f6502e2f",
-      "rustc": "rustc 1.97.0 (2d8144b78 2026-07-07)",
-      "semantically_equivalent_to_committed": true,
-      "sha256": "0582d595cd0d474fad90d67f1918509281067e6b8dc315df6048d8967edbec1a",
-      "wasm_bindgen": "wasm-bindgen 0.2.126",
-      "wasm_pack": "wasm-pack 0.13.1"
-    },
-    "praxis_head_wasm32_build": "BLOCKED: praxis-graphlaw does not compile for wasm32-unknown-unknown at praxis HEAD (31f149d) -- E0599 no associated function `open` for oxigraph `Store` at crates/praxis-graphlaw/src/chatman/engine.rs:597"
+    "built_at": "2026-12-29T00:00:00Z",
+    "graphlaw_crate": "graphlaw",
+    "graphlaw_crate_version": "26.12.29",
+    "rust_target": "wasm32-wasip1",
+    "source_path": "/Users/sac/graphlaw/priv/graphlaw.wasm",
+    "wasm_crate": "graphlaw-wasm",
+    "wasm_crate_version": "26.12.29"
   },
   "schema": "ash_a2a.graphlaw.manifest/v1",
   "verification": {
-    "blake3_hex_abc": "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
-    "blake3_hex_abc_matches_published_vector": true,
     "canonical_order_invariant": true,
     "distinct_graph_distinct_hash": true,
     "fixtures": {
-      "base.ttl": "9b8180962a93910d17c51d029626f393d65ac2f724b9ffc657c90bc4f3b5939d",
-      "mutated.ttl": "610ccbcd4ed4b23cf4179fde360625da286557d18a15403f76797e28c1c68f66",
-      "reordered.ttl": "9b8180962a93910d17c51d029626f393d65ac2f724b9ffc657c90bc4f3b5939d"
+      "base.ttl": "sha512:792ad5b8d99dd3654fd0004fe06f6c05225ae4e92ae633a35f9e6f400f080ee89dcc27450ab6754c3c13bcd8788e0dbef29f50d4e0a0d98833d99071570700be",
+      "mutated.ttl": "sha512:6df7ae225d23b365a3ce022da98ec4796785afb8f3b59125ef8782fe1e7bbff1b05a21a47edf515713d5af7fa4ff79f346c25e30a23f4495bebea9c303334f73",
+      "reordered.ttl": "sha512:792ad5b8d99dd3654fd0004fe06f6c05225ae4e92ae633a35f9e6f400f080ee89dcc27450ab6754c3c13bcd8788e0dbef29f50d4e0a0d98833d99071570700be"
     },
-    "graphlaw_version": "praxis-graphlaw v26.7.5",
-    "method": "real WebAssembly instantiation and execution via priv/graphlaw/host/graphlaw_host.mjs",
-    "verified_at": "2026-09-16T08:36:08.647342Z"
+    "graphlaw_version": "26.12.29",
+    "method": "canonical WASI preview1 gl_alloc/gl_call/gl_free ABI v1 from graphlaw 26.12.29",
+    "verified_at": "2026-12-29T00:00:00Z"
   }
 }

@@ -58,6 +58,11 @@ defmodule AshA2A.Semantic.CanonicalDigest do
 
   alias AshA2A.Semantic.{GraphLawBridge, Ontology, Serialize}
 
+  @zero_digest_64 String.duplicate("0", 64)
+  @zero_digest_sha512 "sha512:" <> String.duplicate("0", 128)
+  @sha512_format ~r/\Asha512:[0-9a-f]{128}\z/
+  @hex_64_format ~r/\A[0-9a-f]{64}\z/
+
   @type t :: %{
           algorithm: :graphlaw_graph_hash,
           format: :ntriples | :turtle,
@@ -219,10 +224,16 @@ defmodule AshA2A.Semantic.CanonicalDigest do
   defp canonical_key(%{subject: s, predicate: p, object: o}), do: {s, p, o}
   defp canonical_key(other), do: other
 
-  # graph_hash/1 returns {"error": "..."} JSON rather than raising; a 64-hex
-  # digest is the only shape we accept as an identity.
-  defp reject_error_payload(digest) do
-    if Regex.match?(~r/^[0-9a-f]{64}$/, digest) do
+  # graph_hash/1 returns {"error": "..."} JSON rather than raising; a non-zero
+  # canonical digest is the only shape we accept as an identity.
+  defp reject_error_payload(@zero_digest_64),
+    do: {:error, %{code: :graphlaw_unexpected_digest, detail: :zero_digest}}
+
+  defp reject_error_payload(@zero_digest_sha512),
+    do: {:error, %{code: :graphlaw_unexpected_digest, detail: :zero_digest}}
+
+  defp reject_error_payload(digest) when is_binary(digest) do
+    if Regex.match?(@sha512_format, digest) or Regex.match?(@hex_64_format, digest) do
       :ok
     else
       case Serialize.from_json(digest) do
@@ -231,4 +242,7 @@ defmodule AshA2A.Semantic.CanonicalDigest do
       end
     end
   end
+
+  defp reject_error_payload(other),
+    do: {:error, %{code: :graphlaw_unexpected_digest, detail: other}}
 end

@@ -16,19 +16,20 @@ defmodule AshA2A.SA2A.Conformance.Checks.C0 do
   def checks(ctx) do
     ctx = Context.build(ctx)
 
-    [
-      Check.run("c0.subject_identity", :c0, "subject SHA names a clean tree", fn ->
-        subject_identity(ctx)
-      end),
-      Check.run("c0.refusal_totality", :c0, "refusal totality both ways", &refusal_totality/0),
-      Check.run(
-        "c0.standing_derived",
-        :c0,
-        "standing is derived, never literal",
-        &standing_derived/0
-      ),
-      Check.run("c0.canonical_digest", :c0, "canonical digest deterministic", &canonical_digest/0)
+    specs = [
+      {"c0.subject_identity", "subject SHA names a clean tree", fn -> subject_identity(ctx) end},
+      {"c0.refusal_totality", "refusal totality both ways", &refusal_totality/0},
+      {"c0.standing_derived", "standing is derived, never literal", &standing_derived/0},
+      {"c0.canonical_digest", "canonical digest deterministic", &canonical_digest/0}
     ]
+
+    results = Enum.map(specs, fn {id, desc, fun} -> Check.run(id, :c0, desc, fun) end)
+
+    if results == [] do
+      raise "empty check list"
+    else
+      results
+    end
   end
 
   @doc "Subject SHA of `ctx.root` via git; nil when not a checkout."
@@ -42,19 +43,26 @@ defmodule AshA2A.SA2A.Conformance.Checks.C0 do
 
   def subject_identity(ctx) do
     ctx = Context.build(ctx)
+    unverified = {:unverified, "#{ctx.root} is not a git checkout; no subject SHA can be named"}
 
-    with {:ok, sha} <- git(ctx.root, ["rev-parse", "HEAD"]),
-         {:ok, porcelain} <- git(ctx.root, ["status", "--porcelain"]) do
-      if porcelain == "" do
-        {:pass, "HEAD #{sha}; `git status --porcelain` empty (tree equals the named commit)"}
-      else
-        n = porcelain |> String.split("\n", trim: true) |> length()
+    case git(ctx.root, ["rev-parse", "HEAD"]) do
+      {:ok, sha} ->
+        case git(ctx.root, ["status", "--porcelain"]) do
+          {:ok, ""} ->
+            {:pass, "HEAD #{sha}; `git status --porcelain` empty (tree equals the named commit)"}
 
-        {:fail,
-         "dirty tree: #{n} uncommitted path(s); SHA #{sha} does not describe the tree under test"}
-      end
-    else
-      _ -> {:unverified, "#{ctx.root} is not a git checkout; no subject SHA can be named"}
+          {:ok, porcelain} ->
+            n = porcelain |> String.split("\n", trim: true) |> length()
+
+            {:fail,
+             "dirty tree: #{n} uncommitted path(s); SHA #{sha} does not describe the tree under test"}
+
+          {:error, _reason} ->
+            unverified
+        end
+
+      {:error, _reason} ->
+        unverified
     end
   end
 
@@ -110,11 +118,16 @@ defmodule AshA2A.SA2A.Conformance.Checks.C0 do
     a = %{"b" => 1, "a" => [1, 2, %{"y" => "z", "x" => true}]}
     b = %{"a" => [1, 2, %{"x" => true, "y" => "z"}], "b" => 1}
     c = %{"a" => [1, 2, %{"x" => true, "y" => "z"}], "b" => 2}
+    sha512_re = ~r/\Asha512:[0-9a-f]{128}\z/
 
-    with {:ok, da} <- AshA2A.Identity.Canonical.digest(a),
-         {:ok, db} <- AshA2A.Identity.Canonical.digest(b),
-         {:ok, dc} <- AshA2A.Identity.Canonical.digest(c) do
+    with {:ok, da} <- AshA2A.Identity.Canonical.digest_sha512(a),
+         {:ok, db} <- AshA2A.Identity.Canonical.digest_sha512(b),
+         {:ok, dc} <- AshA2A.Identity.Canonical.digest_sha512(c) do
       cond do
+        not Enum.all?([da, db, dc], &(is_binary(&1) and Regex.match?(sha512_re, &1))) ->
+          {:fail,
+           "Identity.Canonical.digest_sha512 did not emit sha512:<128 lowercase hex>: #{inspect({da, db, dc})}"}
+
         da != db ->
           {:fail, "key order changes the digest"}
 
@@ -122,11 +135,13 @@ defmodule AshA2A.SA2A.Conformance.Checks.C0 do
           {:fail, "a differing value does not change the digest"}
 
         true ->
-          {:pass, "Identity.Canonical.digest is key-order invariant and value sensitive (#{da})"}
+          {:pass,
+           "Identity.Canonical.digest_sha512 is key-order invariant and value sensitive (#{da})"}
       end
     else
       other ->
-        {:fail, "Identity.Canonical.digest refused a plain map: #{inspect(other, limit: 5)}"}
+        {:fail,
+         "Identity.Canonical.digest_sha512 refused a plain map: #{inspect(other, limit: 5)}"}
     end
   end
 

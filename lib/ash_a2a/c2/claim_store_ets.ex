@@ -21,18 +21,20 @@ defmodule AshA2A.C2.ClaimStoreETS do
 
   @spec start_link(keyword()) :: GenServer.on_start()
 
-  @spec claim(GenServer.server(), term(), integer()) ::
-          :ok | {:error, :already_claimed | :stale_generation | {:already_complete, term()}}
+  @spec claim(GenServer.server(), term(), term()) ::
+          :ok
+          | {:error,
+             :already_claimed | :invalid_generation | :stale_generation | {:already_complete, term()}}
   def claim(server, digest, generation),
     do: GenServer.call(server, {:claim, digest, generation}, @call_timeout)
 
   @spec complete(GenServer.server(), term(), term()) ::
-          :ok | {:error, :already_complete | :not_claim_owner}
+          :ok | {:error, :already_complete | :not_claim_owner | :claim_monitor_mismatch}
   def complete(server, digest, result),
     do: GenServer.call(server, {:complete, digest, result}, @call_timeout)
 
   @impl GenServer
-  def handle_call({:claim, d, g}, {caller_pid, _tag}, state) do
+  def handle_call({:claim, d, g}, {caller_pid, _tag}, state) when is_integer(g) and g >= 0 do
     case :ets.lookup(state.table, d) do
       [] when g <= state.floor ->
         {:reply, {:error, :stale_generation}, state}
@@ -54,12 +56,21 @@ defmodule AshA2A.C2.ClaimStoreETS do
     end
   end
 
+  def handle_call({:claim, _d, _g}, _from, state),
+    do: {:reply, {:error, :invalid_generation}, state}
+
   def handle_call({:complete, d, r}, {caller_pid, _tag}, state) do
     case :ets.lookup(state.table, d) do
-      [{^d, {:claimed, _g, ^caller_pid, mref}}] ->
-        Process.demonitor(mref, [:flush])
-        :ets.insert(state.table, {d, {:complete, System.monotonic_time(), r}})
-        {:reply, :ok, %{state | monitors: Map.delete(state.monitors, mref)}}
+      [{^d, {:claimed, g, ^caller_pid, mref}}] ->
+        case Map.get(state.monitors, mref) do
+          {^d, ^caller_pid, ^g} ->
+            Process.demonitor(mref, [:flush])
+            :ets.insert(state.table, {d, {:complete, System.monotonic_time(), r}})
+            {:reply, :ok, %{state | monitors: Map.delete(state.monitors, mref)}}
+
+          _ ->
+            {:reply, {:error, :claim_monitor_mismatch}, state}
+        end
 
       [{^d, {:complete, _ts, _prev_r}}] ->
         {:reply, {:error, :already_complete}, state}

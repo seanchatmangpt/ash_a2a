@@ -36,8 +36,8 @@ defmodule AshA2A.SA2A.Conformance.Checks.C3 do
   alias AshA2A.SA2A.Conformance.{Check, Context}
 
   @spec checks(map()) :: [Check.t()]
-  def checks(ctx) do
-    ctx = Context.build(ctx)
+  def checks(ctx) when is_map(ctx) or is_list(ctx) do
+    ctx = if is_list(ctx), do: ctx |> Map.new() |> Context.build(), else: Context.build(ctx)
 
     [
       Check.run(

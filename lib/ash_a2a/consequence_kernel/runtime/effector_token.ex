@@ -8,14 +8,27 @@ defmodule AshA2A.ConsequenceKernel.Runtime.EffectorToken do
   @enforce_keys [:request_id, :effect_id, :prepared_digest, :owner]
   defstruct [:request_id, :effect_id, :prepared_digest, :owner]
 
-  def issue(prepared, owner) do
-    {:ok, digest} = PreparedDigest.fetch(prepared)
+  def issue(
+        %{instance: %{request_id: request_id, effect_id: effect_id}} = prepared,
+        owner
+      )
+      when not is_nil(request_id) and not is_nil(effect_id) and not is_nil(owner) do
+    case PreparedDigest.fetch(prepared) do
+      {:ok, digest} when is_binary(digest) and byte_size(digest) > 0 ->
+        %__MODULE__{
+          request_id: request_id,
+          effect_id: effect_id,
+          prepared_digest: digest,
+          owner: owner
+        }
 
-    %__MODULE__{
-      request_id: prepared.instance.request_id,
-      effect_id: prepared.instance.effect_id,
-      prepared_digest: digest,
-      owner: owner
-    }
+      {:error, _} = error ->
+        error
+
+      _other ->
+        {:error, :invalid_prepared_digest}
+    end
   end
+
+  def issue(_prepared, _owner), do: {:error, :invalid_prepared_effect}
 end

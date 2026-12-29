@@ -34,23 +34,40 @@ defmodule AshA2A.AuthZEN.Wire do
     }
   end
 
-  @doc "Decodes a raw PDP decision map; a non-boolean `decision` is `{:error, :invalid_decision}`."
+  @doc """
+  Decodes a raw PDP decision map; non-boolean `decision`, non-map `context`, or
+  conflicting string/atom keys produce `{:error, :invalid_decision}`.
+  """
   @spec decode_decision(term()) :: {:ok, %Types.Decision{}} | {:error, :invalid_decision}
-  def decode_decision(raw) when is_map(raw) do
-    decision = Map.get(raw, "decision", Map.get(raw, :decision))
-
-    if is_boolean(decision) do
+  def decode_decision(raw) when is_map(raw) and not is_struct(raw) do
+    with {:ok, decision} <- fetch_field(raw, "decision", :decision, nil),
+         true <- is_boolean(decision),
+         {:ok, context} <- fetch_field(raw, "context", :context, %{}),
+         true <- is_map(context) and not is_struct(context),
+         {:ok, source} <- fetch_field(raw, "source", :source, nil),
+         {:ok, observed_at} <- fetch_field(raw, "observed_at", :observed_at, nil) do
       {:ok,
        %Types.Decision{
          decision: decision,
-         context: Map.get(raw, "context", Map.get(raw, :context, %{})),
-         source: Map.get(raw, "source", Map.get(raw, :source)),
-         observed_at: Map.get(raw, "observed_at", Map.get(raw, :observed_at))
+         context: context,
+         source: source,
+         observed_at: observed_at
        }}
     else
-      {:error, :invalid_decision}
+      :conflict -> {:error, :invalid_decision}
+      false -> {:error, :invalid_decision}
     end
   end
 
   def decode_decision(_), do: {:error, :invalid_decision}
+
+  defp fetch_field(raw, str_key, atom_key, default) do
+    case {Map.fetch(raw, str_key), Map.fetch(raw, atom_key)} do
+      {{:ok, str_val}, {:ok, atom_val}} when str_val !== atom_val -> :conflict
+      {{:ok, str_val}, {:ok, _atom_val}} -> {:ok, str_val}
+      {{:ok, val}, :error} -> {:ok, val}
+      {:error, {:ok, val}} -> {:ok, val}
+      {:error, :error} -> {:ok, default}
+    end
+  end
 end

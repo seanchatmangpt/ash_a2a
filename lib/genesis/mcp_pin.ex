@@ -59,7 +59,8 @@ defmodule AshA2A.Genesis.McpPin do
          true <- raw_disc == raw_exec do
       :ok
     else
-      _ -> {:error, :"0xE840"}
+      {:error, {:malformed_digest, _input}} -> {:error, :"0xE840"}
+      false -> {:error, :"0xE840"}
     end
   end
 

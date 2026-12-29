@@ -3,7 +3,13 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ConsequenceKernel.Closure.CallerPolicy do
-  @spec kernel?(atom() | String.t()) :: boolean()
-  def kernel?(caller),
-    do: String.starts_with?(to_string(caller), "Elixir.AshA2A.ConsequenceKernel")
+  @kernel_prefix "Elixir.AshA2A.ConsequenceKernel"
+
+  @spec kernel?(term()) :: boolean()
+  def kernel?(caller) when is_atom(caller) or is_binary(caller) do
+    name = to_string(caller)
+    name == @kernel_prefix or String.starts_with?(name, @kernel_prefix <> ".")
+  end
+
+  def kernel?(_), do: false
 end

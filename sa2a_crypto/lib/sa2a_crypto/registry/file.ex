@@ -40,11 +40,16 @@ defmodule Sa2aCrypto.Registry.File do
   @doc "Creates an empty registry file (refuses to overwrite). Returns its root."
   @spec create(Path.t()) :: {:ok, String.t()} | {:error, atom()}
   def create(path) do
-    if Elixir.File.exists?(path) do
-      {:error, :registry_exists}
-    else
-      doc = %{"v" => @v, "epoch" => 0, "keys" => []}
-      with :ok <- write(path, doc), do: {:ok, root_of(doc)}
+    case check_path(path) do
+      {:error, :enoent} ->
+        doc = %{"v" => @v, "epoch" => 0, "keys" => []}
+        with :ok <- write(path, doc), do: {:ok, root_of(doc)}
+
+      :ok ->
+        {:error, :registry_exists}
+
+      {:error, _} = err ->
+        err
     end
   end
 
@@ -114,7 +119,7 @@ defmodule Sa2aCrypto.Registry.File do
 
         key =
           if to == :active,
-            do: Map.put_new_lazy(key, "activated_at", fn -> now(opts) end),
+            do: Map.update!(key, "activated_at", &(&1 || now(opts))),
             else: key
 
         {:ok, put_key(doc, key)}
@@ -153,7 +158,6 @@ defmodule Sa2aCrypto.Registry.File do
   def rotate(path, old_kid, %KeyRecord{} = new, opts) do
     mutate(path, opts, fn doc ->
       overlap = Keyword.get(opts, :overlap, 0)
-      cap = now(opts) + overlap
 
       with :ok <- check_record(new),
            true <-
@@ -162,6 +166,7 @@ defmodule Sa2aCrypto.Registry.File do
            :ok <- absent(doc, new.kid),
            {:ok, old} <- fetch_key(doc, old_kid),
            true <- old["state"] == "active" or {:error, :old_key_not_active} do
+        cap = now(opts) + overlap
         na = if is_integer(old["not_after"]), do: min(old["not_after"], cap), else: cap
         old = %{old | "not_after" => na}
         {:ok, doc |> put_key(old) |> put_key(encode_record(new, doc["epoch"], opts))}
@@ -201,15 +206,28 @@ defmodule Sa2aCrypto.Registry.File do
 
   defp root_of(doc), do: :crypto.hash(:sha256, Jcs.encode(doc)) |> Base.encode16(case: :lower)
 
+  defp check_path(path) do
+    case Elixir.File.lstat(path) do
+      {:ok, %Elixir.File.Stat{type: :regular}} -> :ok
+      {:ok, %Elixir.File.Stat{type: :symlink}} -> {:error, :symlink_not_allowed}
+      {:ok, %Elixir.File.Stat{}} -> {:error, :not_regular_file}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   defp read_doc(path) do
-    with {:ok, bin} <- Elixir.File.read(path),
+    with :ok <- check_path(path),
+         {:ok, bin} <- Elixir.File.read(path),
          {:ok, %{"v" => @v, "epoch" => e, "keys" => keys} = doc}
          when is_integer(e) and e >= 0 and is_list(keys) and map_size(doc) == 3 <-
            Sa2aCrypto.StrictJson.decode(bin, canonical: false) do
       {:ok, doc}
     else
       {:error, :enoent} -> {:error, :registry_missing}
-      _ -> {:error, :registry_corrupt}
+      {:error, :symlink_not_allowed} = err -> err
+      {:error, :not_regular_file} = err -> err
+      {:error, _reason} -> {:error, :registry_corrupt}
+      {:ok, _doc} -> {:error, :registry_corrupt}
     end
   end
 
@@ -288,7 +306,8 @@ defmodule Sa2aCrypto.Registry.File do
          true <- Base.url_encode64(bin, padding: false) == s do
       {:ok, bin}
     else
-      _ -> {:error, :registry_corrupt}
+      :error -> {:error, :registry_corrupt}
+      false -> {:error, :registry_corrupt}
     end
   end
 

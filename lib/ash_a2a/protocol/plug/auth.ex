@@ -93,7 +93,7 @@ if Code.ensure_loaded?(Plug) do
       verify = validate_verify!(opts)
       security = validate_security!(opts, schemes)
       exempt_paths = Keyword.get(opts, :exempt_paths, @default_exempt_paths)
-      realm = Keyword.get(opts, :realm, @default_realm)
+      realm = normalize_realm(Keyword.get(opts, :realm, @default_realm))
       mtls_header = Keyword.get(opts, :mtls_header)
 
       %{
@@ -168,6 +168,11 @@ if Code.ensure_loaded?(Plug) do
       scheme_names = Map.keys(schemes) |> MapSet.new()
 
       Enum.each(alternatives, fn alt ->
+        if not is_map(alt) or map_size(alt) == 0 do
+          raise ArgumentError,
+                "AshA2A.Protocol.Plug.Auth :security alternatives must be non-empty maps"
+        end
+
         Enum.each(alt, fn {name, _scopes} ->
           unless MapSet.member?(scheme_names, name) do
             raise ArgumentError,
@@ -249,6 +254,22 @@ if Code.ensure_loaded?(Plug) do
         )
 
         {:error, :verify_raised}
+    catch
+      :exit, reason ->
+        Logger.warning(
+          "AshA2A.Protocol.Plug.Auth verify/3 exited for scheme #{inspect(name)}: " <>
+            Exception.format(:exit, reason, __STACKTRACE__)
+        )
+
+        {:error, :verify_exited}
+
+      :throw, reason ->
+        Logger.warning(
+          "AshA2A.Protocol.Plug.Auth verify/3 threw for scheme #{inspect(name)}: " <>
+            Exception.format(:throw, reason, __STACKTRACE__)
+        )
+
+        {:error, :verify_exited}
     end
 
     defp evaluate_requirements(conn, requirements, opts) do
@@ -329,24 +350,30 @@ if Code.ensure_loaded?(Plug) do
 
     defp extract_credential(_conn, %HTTPAuth{}, _opts), do: :unsupported
 
-    defp extract_credential(conn, %APIKey{in: "header", name: name}, _opts) do
+    defp extract_credential(conn, %APIKey{in: "header", name: name}, _opts)
+         when is_binary(name) do
       case get_req_header(conn, String.downcase(name)) do
-        [value | _] -> non_blank_credential(value)
+        [value] -> non_blank_credential(value)
+        [_, _ | _] -> :missing
         [] -> :missing
       end
     end
 
-    defp extract_credential(conn, %APIKey{in: "query", name: name}, _opts) do
+    defp extract_credential(conn, %APIKey{in: "query", name: name}, _opts)
+         when is_binary(name) do
       conn = fetch_query_params(conn)
 
       non_blank_credential(conn.query_params[name])
     end
 
-    defp extract_credential(conn, %APIKey{in: "cookie", name: name}, _opts) do
+    defp extract_credential(conn, %APIKey{in: "cookie", name: name}, _opts)
+         when is_binary(name) do
       conn = fetch_cookies(conn)
 
       non_blank_credential(conn.req_cookies[name])
     end
+
+    defp extract_credential(_conn, %APIKey{}, _opts), do: :unsupported
 
     defp extract_credential(conn, %OAuth2{}, _opts) do
       extract_bearer(conn)
@@ -387,14 +414,17 @@ if Code.ensure_loaded?(Plug) do
         _ -> nil
       end
     rescue
-      _ -> nil
+      UndefinedFunctionError -> nil
+      KeyError -> nil
+      ArgumentError -> nil
     end
 
     defp header_cert(_conn, nil), do: :unsupported
 
     defp header_cert(conn, header) do
       case get_req_header(conn, String.downcase(header)) do
-        [value | _] -> decode_forwarded_cert(value)
+        [value] -> decode_forwarded_cert(value)
+        [_, _ | _] -> :missing
         [] -> :missing
       end
     end
@@ -432,7 +462,7 @@ if Code.ensure_loaded?(Plug) do
     # separator, verbatim.
     defp authorization_scheme_credential(conn) do
       case get_req_header(conn, "authorization") do
-        [value | _] ->
+        [value] ->
           case String.split(value, " ", parts: 2) do
             [scheme, credential] ->
               case String.trim(credential) do
@@ -443,6 +473,9 @@ if Code.ensure_loaded?(Plug) do
             _ ->
               nil
           end
+
+        [_, _ | _] ->
+          nil
 
         [] ->
           nil
@@ -492,7 +525,7 @@ if Code.ensure_loaded?(Plug) do
       # standard challenge form (api-key, mTLS) contribute none.
       challenges =
         opts.schemes
-        |> Enum.map(fn {_name, scheme} -> challenge_for(scheme, opts.realm) end)
+        |> Enum.map(fn {_name, scheme} -> challenge_for(scheme, Map.get(opts, :realm)) end)
         |> Enum.reject(&is_nil/1)
         |> Enum.uniq()
 
@@ -514,9 +547,16 @@ if Code.ensure_loaded?(Plug) do
     end
 
     defp send_insufficient_scope(conn, opts, scopes) do
+      scope_value =
+        scopes
+        |> List.wrap()
+        |> Enum.map(&coerce_header_value/1)
+        |> Enum.reject(&(&1 == ""))
+        |> Enum.join(" ")
+
       challenge =
-        "Bearer realm=#{inspect(opts.realm)}, error=\"insufficient_scope\"" <>
-          if(scopes == [], do: "", else: ", scope=#{inspect(Enum.join(scopes, " "))}")
+        "Bearer realm=#{format_realm(Map.get(opts, :realm))}, error=\"insufficient_scope\"" <>
+          if(scope_value == "", do: "", else: ", scope=#{rfc7235_quoted_string(scope_value)}")
 
       conn
       |> put_resp_header("www-authenticate", challenge)
@@ -525,7 +565,7 @@ if Code.ensure_loaded?(Plug) do
         403,
         refusal_body(opts, 403, %{
           "error" => "insufficient_scope",
-          "scope" => Enum.join(scopes, " ")
+          "scope" => scope_value
         })
       )
       |> halt()
@@ -573,7 +613,7 @@ if Code.ensure_loaded?(Plug) do
     end
 
     defp challenge_for(%HTTPAuth{scheme: scheme}, realm) do
-      "#{auth_scheme_token(scheme)} realm=#{inspect(realm)}"
+      "#{auth_scheme_token(scheme)} realm=#{format_realm(realm)}"
     end
 
     defp challenge_for(scheme, realm) do
@@ -592,14 +632,80 @@ if Code.ensure_loaded?(Plug) do
     end
 
     defp add_www_authenticate(conn, %OAuth2{}, realm) do
-      put_resp_header(conn, "www-authenticate", "Bearer realm=#{inspect(realm)}")
+      put_resp_header(conn, "www-authenticate", "Bearer realm=#{format_realm(realm)}")
     end
 
     defp add_www_authenticate(conn, %OpenIDConnect{}, realm) do
-      put_resp_header(conn, "www-authenticate", "Bearer realm=#{inspect(realm)}")
+      put_resp_header(conn, "www-authenticate", "Bearer realm=#{format_realm(realm)}")
     end
 
     # API key and mTLS have no standard WWW-Authenticate header
     defp add_www_authenticate(conn, _scheme, _realm), do: conn
+
+    defp format_realm(realm) do
+      realm
+      |> normalize_realm()
+      |> rfc7235_quoted_string()
+    end
+
+    defp normalize_realm(nil), do: @default_realm
+    defp normalize_realm(realm) when is_binary(realm), do: realm
+
+    defp normalize_realm(realm) when is_atom(realm) and not is_boolean(realm),
+      do: Atom.to_string(realm)
+
+    defp normalize_realm(realm) when is_integer(realm), do: Integer.to_string(realm)
+    defp normalize_realm(_), do: @default_realm
+
+    defp coerce_header_value(nil), do: ""
+    defp coerce_header_value(value) when is_binary(value), do: value
+
+    defp coerce_header_value(value) when is_atom(value) and not is_boolean(value),
+      do: Atom.to_string(value)
+
+    defp coerce_header_value(value) when is_integer(value), do: Integer.to_string(value)
+    defp coerce_header_value(_), do: ""
+
+    # RFC 7235 §2.1 / RFC 9110 §5.6.4 quoted-string:
+    # DQUOTE *( qdtext / quoted-pair ) DQUOTE.
+    # Escapes `"` and `\` with `\`, permits HTAB (0x09), SP..~ (0x20..0x7E),
+    # and valid non-control UTF-8 (`obs-text`), and strips control characters
+    # and invalid UTF-8 bytes so header injection or `<<...>>` is never emitted.
+    defp rfc7235_quoted_string(value) when is_binary(value) do
+      "\"" <> escape_qdtext(value, []) <> "\""
+    end
+
+    defp escape_qdtext(<<>>, acc) do
+      acc |> Enum.reverse() |> IO.iodata_to_binary()
+    end
+
+    defp escape_qdtext(<<"\"", rest::binary>>, acc) do
+      escape_qdtext(rest, ["\\\"" | acc])
+    end
+
+    defp escape_qdtext(<<"\\", rest::binary>>, acc) do
+      escape_qdtext(rest, ["\\\\" | acc])
+    end
+
+    defp escape_qdtext(<<0x09, rest::binary>>, acc) do
+      escape_qdtext(rest, [0x09 | acc])
+    end
+
+    defp escape_qdtext(<<byte, rest::binary>>, acc) when byte in 0x20..0x7E do
+      escape_qdtext(rest, [byte | acc])
+    end
+
+    defp escape_qdtext(<<byte, rest::binary>>, acc)
+         when byte in 0x00..0x1F or byte == 0x7F do
+      escape_qdtext(rest, acc)
+    end
+
+    defp escape_qdtext(<<codepoint::utf8, rest::binary>>, acc) when codepoint >= 0xA0 do
+      escape_qdtext(rest, [<<codepoint::utf8>> | acc])
+    end
+
+    defp escape_qdtext(<<_invalid_or_c1, rest::binary>>, acc) do
+      escape_qdtext(rest, acc)
+    end
   end
 end

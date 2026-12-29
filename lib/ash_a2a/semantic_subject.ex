@@ -52,13 +52,17 @@ defmodule AshA2A.SemanticSubject do
     }
   end
 
-  defp digest(field, "sha256:" <> hex) when byte_size(hex) == 64 do
-    if String.match?(hex, ~r/\A[0-9a-f]{64}\z/) do
+  defp digest(field, "sha512:" <> hex), do: valid_hex_digest(field, hex, 128)
+  defp digest(field, "sha256:" <> hex), do: valid_hex_digest(field, hex, 64)
+  defp digest(field, _), do: {:error, {:refused_semantic_subject, field}}
+
+  defp valid_hex_digest(field, hex, len) when byte_size(hex) == len do
+    if String.match?(hex, ~r/\A[0-9a-f]+\z/) and hex != String.duplicate("0", len) do
       :ok
     else
       {:error, {:refused_semantic_subject, field}}
     end
   end
 
-  defp digest(field, _), do: {:error, {:refused_semantic_subject, field}}
+  defp valid_hex_digest(field, _, _), do: {:error, {:refused_semantic_subject, field}}
 end

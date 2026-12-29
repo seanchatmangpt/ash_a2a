@@ -623,7 +623,9 @@ defmodule AshA2A.Chicago.Courts.ObserverQualification do
         stop_scratch(recovered, Keyword.fetch!(opts, :run_id))
       end
     else
-      _ -> %{"restored_twice" => :absent, "duplicate_lines" => :absent, "detail" => "no journal"}
+      :error -> %{"restored_twice" => :absent, "duplicate_lines" => :absent, "detail" => "no journal"}
+      {:error, _reason} -> %{"restored_twice" => :absent, "duplicate_lines" => :absent, "detail" => "no journal"}
+      false -> %{"restored_twice" => :absent, "duplicate_lines" => :absent, "detail" => "no journal"}
     end
   rescue
     exception ->

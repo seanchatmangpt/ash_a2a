@@ -198,6 +198,8 @@ defmodule AshA2A.SecurityProfile.Boot do
     |> Kernel.++(claim_store_violations(s))
   end
 
+  def violations(:legacy_compat, s), do: violations(:strict, s)
+
   def violations(_profile, _snapshot), do: []
 
   # Evaluated only when the snapshot carries the claim-store facts (the real
@@ -296,14 +298,12 @@ defmodule AshA2A.SecurityProfile.Boot do
   def enforce!(:legacy_compat, snapshot) do
     case violations(:strict, snapshot) do
       [] ->
-        :telemetry.execute(
-          [:ash_a2a, :security_profile, :legacy_compat],
-          %{system_time: System.system_time()},
-          %{profile: :legacy_compat}
-        )
-
-        SecurityPreflight.check!()
-        boot_check!(false)
+        raise SecurityPreflight.Error, [
+          %{
+            code: :legacy_compat_forbidden,
+            detail: "0xE864 DIV-LOUPE-04: :legacy_compat profile is excised and refused at boot"
+          }
+        ]
 
       vs ->
         # DIV-LOUPE-04: the warn-and-boot fallback is removed. A

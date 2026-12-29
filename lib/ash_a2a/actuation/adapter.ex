@@ -42,7 +42,7 @@ defmodule AshA2A.Actuation.Adapter.Noop do
     nonce = Map.get(ctx, :adapter_nonce, "")
 
     stub =
-      :crypto.hash(:sha256, :erlang.term_to_binary({ticket.id, nonce}))
+      :crypto.hash(:sha256, :erlang.term_to_binary({ticket.id, nonce}, [:deterministic]))
       |> Base.encode16(case: :lower)
 
     {:ok, %{adapter: __MODULE__, receipt_digest: stub, settled: false}}

@@ -28,8 +28,10 @@ defmodule AshA2A.AuthZEN.DecisionPool do
   @doc "Supervision child spec: one GenServer owning one Finch pool and the ETS cache."
   @spec child_spec(keyword()) :: Supervisor.child_spec()
   def child_spec(opts) do
+    name = Keyword.get(opts, :name, __MODULE__)
+
     %{
-      id: __MODULE__,
+      id: name,
       start: {__MODULE__, :start_link, [opts]},
       type: :worker
     }
@@ -37,64 +39,115 @@ defmodule AshA2A.AuthZEN.DecisionPool do
 
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
-    GenServer.start_link(__MODULE__, opts, name: __MODULE__)
+    name = Keyword.get(opts, :name, __MODULE__)
+    GenServer.start_link(__MODULE__, opts, name: name)
   end
 
   @doc """
   Lazily starts the pool if it is not already running. Unlinked
   (`GenServer.start/3`): the pool outlives the calling process. Returns
-  `:ok` when the pool is (now) already running or a typed error otherwise.
+  `:ok` when the pool is (now) already running (with a matching `:profile`) or
+  a typed error otherwise (`{:error, {:profile_mismatch, running, requested}}`
+  if a pool is already running under a different profile).
   """
   @spec ensure_started(keyword()) :: :ok | {:error, term()}
   def ensure_started(opts \\ []) do
-    case GenServer.whereis(__MODULE__) do
-      nil ->
-        case GenServer.start(__MODULE__, opts, name: __MODULE__) do
-          {:ok, _pid} -> :ok
-          {:error, :normal} -> :ok
-          {:error, {:already_started, _pid}} -> :ok
-        end
+    with {:ok, requested} <- parse_profile(opts) do
+      case GenServer.whereis(__MODULE__) do
+        nil ->
+          case GenServer.start(__MODULE__, opts, name: __MODULE__) do
+            {:ok, _pid} -> :ok
+            {:error, :normal} -> {:error, :pool_unavailable}
+            {:error, {:already_started, pid}} -> verify_running_profile(pid, requested)
+            {:error, _reason} = error -> error
+          end
 
-      pid when is_pid(pid) ->
-        :ok
+        pid when is_pid(pid) ->
+          verify_running_profile(pid, requested)
+      end
     end
+  end
+
+  defp verify_running_profile(pid, requested) do
+    case GenServer.call(pid, :profile) do
+      ^requested -> :ok
+      running -> {:error, {:profile_mismatch, running, requested}}
+    end
+  catch
+    :exit, _ -> {:error, :pool_unavailable}
   end
 
   @doc """
   Runs the real POST to the PDP endpoint through the named Finch pool.
-  Transport failure or timeout collapses to the typed `{:error,
-  :pdp_unreachable}` fail-closed refusal; non-2xx collapses to
+  Requires an `"https://"` URL unless `allow_http: true` is explicitly passed
+  for a local test seam; non-HTTPS URLs fail closed with
+  `{:error, :https_required}`. Transport failure or timeout collapses to the
+  typed `{:error, :pdp_unreachable}` fail-closed refusal; non-2xx collapses to
   `{:error, {:pdp_error, status}}`. Returns `{:ok, status, body}` on 2xx.
   """
   @spec post(String.t(), iodata(), [{String.t(), String.t()}], keyword()) ::
           {:ok, pos_integer(), binary()}
+          | {:error, :https_required}
           | {:error, :pdp_unreachable}
           | {:error, {:pdp_error, pos_integer()}}
-  def post(url, body, headers, opts \\ []) do
-    request = Finch.build(:post, url, headers, body)
-    timeout = Keyword.get(opts, :receive_timeout, @default_timeout)
+  def post(url, body, headers, opts \\ []) when is_list(opts) do
+    with :ok <- validate_post_scheme(url, opts) do
+      request = Finch.build(:post, url, headers, body)
+      timeout = Keyword.get(opts, :receive_timeout, @default_timeout)
 
-    case Finch.request(request, @finch, receive_timeout: timeout) do
-      {:ok, %Finch.Response{status: status, body: body}} when status in 200..299 ->
-        {:ok, status, body}
+      try do
+        case Finch.request(request, @finch, receive_timeout: timeout) do
+          {:ok, %Finch.Response{status: status, body: body}} when status in 200..299 ->
+            {:ok, status, body}
 
-      {:ok, %Finch.Response{status: status}} ->
-        {:error, {:pdp_error, status}}
+          {:ok, %Finch.Response{status: status}} ->
+            {:error, {:pdp_error, status}}
 
-      {:error, _exception} ->
-        {:error, :pdp_unreachable}
+          {:error, _exception} ->
+            {:error, :pdp_unreachable}
+        end
+      catch
+        :exit, _ -> {:error, :pdp_unreachable}
+      end
     end
   end
 
+  defp validate_post_scheme(url, opts) when is_binary(url) do
+    case URI.new(url) do
+      {:ok, %URI{scheme: scheme, host: host}}
+      when is_binary(scheme) and is_binary(host) and host != "" ->
+        case String.downcase(scheme) do
+          "https" ->
+            :ok
+
+          "http" ->
+            if Keyword.get(opts, :allow_http, false) === true do
+              :ok
+            else
+              {:error, :https_required}
+            end
+
+          _ ->
+            {:error, :https_required}
+        end
+
+      _ ->
+        {:error, :https_required}
+    end
+  end
+
+  defp validate_post_scheme(_url, _opts), do: {:error, :https_required}
+
   @doc """
-  Reads a cached decision for `{endpoint, encoded_request}` that has not
-  passed its TTL. Returns `{:ok, decision}` (the cached
+  Reads a cached decision for `{endpoint, encoded_request}` (scoped by
+  `:policy_decision_point` or `:scope` when provided in `opts` or `{pdp, endpoint}`)
+  that has not passed its TTL. Returns `{:ok, decision}` (the cached
   `%AshA2A.AuthZEN.Types.Decision{}`), `:miss`, or `:expired`.
   """
-  @spec cache_get(String.t(), iodata(), integer()) ::
+  @spec cache_get(String.t() | {term(), String.t()}, iodata(), integer(), keyword()) ::
           {:ok, AshA2A.AuthZEN.Types.Decision.t()} | :miss | :expired
-  def cache_get(endpoint, encoded_request, now_ms) do
-    key = cache_key(endpoint, encoded_request)
+  def cache_get(endpoint, encoded_request, now_ms, opts \\ []) when is_list(opts) do
+    key = cache_key(endpoint, encoded_request, opts)
 
     case :ets.lookup(@table, key) do
       [{_key, {decision, expires_at}}] when is_integer(expires_at) ->
@@ -113,7 +166,12 @@ defmodule AshA2A.AuthZEN.DecisionPool do
   and a cold table degrades to `false` (write lost, next read is a miss) —
   both failure modes are cache misses, never stale allows.
   """
-  @spec cache_put(String.t(), iodata(), AshA2A.AuthZEN.Types.Decision.t(), keyword()) :: boolean()
+  @spec cache_put(
+          String.t() | {term(), String.t()},
+          iodata(),
+          AshA2A.AuthZEN.Types.Decision.t(),
+          keyword()
+        ) :: boolean()
   def cache_put(endpoint, encoded_request, decision, opts) do
     cache_insert(endpoint, encoded_request, decision, opts) == :ok
   end
@@ -127,7 +185,12 @@ defmodule AshA2A.AuthZEN.DecisionPool do
   entries), `{:error, :ttl_not_positive}`, or `{:error, :pool_unavailable}`
   (owner not running).
   """
-  @spec cache_insert(String.t(), iodata(), AshA2A.AuthZEN.Types.Decision.t(), keyword()) ::
+  @spec cache_insert(
+          String.t() | {term(), String.t()},
+          iodata(),
+          AshA2A.AuthZEN.Types.Decision.t(),
+          keyword()
+        ) ::
           :ok
           | {:error, :cache_full}
           | {:error, :ttl_not_positive}
@@ -137,7 +200,7 @@ defmodule AshA2A.AuthZEN.DecisionPool do
     ttl_ms = Keyword.fetch!(opts, :ttl_ms)
 
     if is_integer(ttl_ms) and ttl_ms > 0 do
-      key = cache_key(endpoint, encoded_request)
+      key = cache_key(endpoint, encoded_request, opts)
 
       try do
         GenServer.call(__MODULE__, {:insert, key, decision, now_ms, now_ms + ttl_ms})
@@ -181,24 +244,96 @@ defmodule AshA2A.AuthZEN.DecisionPool do
   end
 
   @impl GenServer
-  def init(_opts) do
+  def init(opts) do
+    profile =
+      case parse_profile(opts) do
+        {:ok, normalized} ->
+          normalized
+
+        {:error, {:unsupported_profile, other}} ->
+          raise ArgumentError, "unsupported TLS profile: #{inspect(other)}"
+      end
+
+    transport_opts = transport_opts_for(profile)
+
     {:ok, _finch_pid} =
       Finch.start_link(
         name: @finch,
-        pools: %{default: [protocols: [:http1], conn_opts: [protocols: [:http1]]]}
+        pools: %{
+          default: [
+            protocols: [:http1],
+            conn_opts: [
+              protocols: [:http1],
+              transport_opts: transport_opts
+            ]
+          ]
+        }
       )
 
     :ets.new(@table, [:named_table, :public, :set, read_concurrency: true])
 
-    {:ok, %{}}
+    {:ok, %{profile: profile}}
+  end
+
+  defp parse_profile(opts) do
+    case Keyword.get(opts, :profile, :"0x0014") do
+      p when p in [:"0x0014", 0x0014] -> {:ok, :"0x0014"}
+      p when p in [:"0x0015", 0x0015] -> {:ok, :"0x0015"}
+      other -> {:error, {:unsupported_profile, other}}
+    end
+  end
+
+  defp transport_opts_for(profile) do
+    [
+      verify: :verify_peer,
+      cacerts: :public_key.cacerts_get()
+    ] ++ profile_transport_opts(profile)
+  end
+
+  defp profile_transport_opts(:"0x0014") do
+    [
+      versions: [:"tlsv1.3"],
+      supported_groups: [:mlkem1024, :secp384r1],
+      ciphers: [%{cipher: :aes_256_gcm, key_exchange: :any, mac: :aead, prf: :sha384}]
+    ]
+  end
+
+  defp profile_transport_opts(:"0x0015") do
+    [
+      supported_groups: [:secp384r1, :secp256r1]
+    ]
   end
 
   @impl GenServer
+  def handle_call(:profile, _from, %{profile: profile} = state) do
+    {:reply, profile, state}
+  end
+
   def handle_call({:insert, key, decision, now_ms, expires_at}, _from, state) do
     {:reply, insert_bounded(key, decision, now_ms, expires_at), state}
   end
 
-  defp cache_key(endpoint, encoded_request) do
-    :crypto.hash(:sha256, endpoint <> ":" <> IO.iodata_to_binary(encoded_request))
+  defp cache_key({pdp, endpoint}, encoded_request, opts) do
+    scope = cache_scope(opts) || pdp
+    hash_cache_key(scope, endpoint, encoded_request)
+  end
+
+  defp cache_key(endpoint, encoded_request, opts) do
+    scope = cache_scope(opts)
+    hash_cache_key(scope, endpoint, encoded_request)
+  end
+
+  defp cache_scope(opts) do
+    case Keyword.fetch(opts, :policy_decision_point) do
+      {:ok, pdp} when not is_nil(pdp) -> pdp
+      _ -> Keyword.get(opts, :scope)
+    end
+  end
+
+  defp hash_cache_key(scope, endpoint, encoded_request) do
+    :crypto.hash(
+      :sha512,
+      :erlang.term_to_binary({scope, endpoint, IO.iodata_to_binary(encoded_request)}, [:deterministic])
+    )
   end
 end

@@ -59,7 +59,7 @@ defmodule Sa2aCrypto.VerifyEnvelopeTest do
         "v" => 2,
         "alg" => "EdDSA",
         "kid" => "other-kid",
-        "effect_digest" => "sha256:" <> String.duplicate("cd", 32),
+        "effect_digest" => "sha512:" <> String.duplicate("cd", 64),
         "principal" => "agent:mallory",
         "policy_epoch" => 4,
         "revocation_epoch" => 8,
@@ -185,9 +185,17 @@ defmodule Sa2aCrypto.VerifyEnvelopeTest do
     end
 
     test "key states other than :active are refused with a typed code" do
+      expected = %{
+        pre_activation: :key_pre_activation,
+        suspended: :key_suspended,
+        deactivated: :key_deactivated,
+        compromised: :key_compromised,
+        destroyed: :key_destroyed
+      }
+
       for state <- KeyRecord.states() -- [:active] do
         f = Fixtures.signed("ES256", %{}, state: state)
-        refused(verify(f), :"key_#{state}")
+        refused(verify(f), Map.fetch!(expected, state))
       end
     end
 

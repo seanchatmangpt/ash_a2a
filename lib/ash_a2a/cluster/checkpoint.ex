@@ -9,8 +9,10 @@ defmodule AshA2A.Cluster.Checkpoint do
   The execution call frame and pending steps of a task that cannot finish
   inside the drain window are serialized into the same durable storage the
   task already lives in -- `AshA2A.TaskStore.Ekv`'s on-disk EKV instance
-  (whose `put/2` raises on any non-`:ok` EKV acknowledgement, so a failed
-  landing is a crash, never a silent non-durable success).
+  (whose `put/2` returns error tuples such as `{:error, :terminal_immutable}`
+  and `{:error, :stale_generation}` on guarded refusals and raises
+  `AshA2A.TaskStore.Ekv.WriteError` on EKV failures, never a silent
+  non-durable success).
 
   The landed record is a real `AshA2A.Protocol.Task` whose metadata carries
   the `"a2a.cluster.checkpoint"` envelope:
@@ -33,6 +35,8 @@ defmodule AshA2A.Cluster.Checkpoint do
 
   @version 1
   @metadata_key "a2a.cluster.checkpoint"
+  @claim_key "a2a.cluster.claim"
+  @stale_generation_refusal :"0xE201"
 
   @type store :: {module(), term()}
 
@@ -46,85 +50,156 @@ defmodule AshA2A.Cluster.Checkpoint do
   Reads the task from the store (a task admitted before dispatch is already
   there; a task the store has never seen is synthesized in `:working` so the
   frame is never lost for lack of a prior record), stamps the checkpoint
-  envelope into its metadata, and writes through the store. Any store `put`
-  failure raises -- the drain must not report a checkpoint it does not have.
+  envelope into its metadata, and writes through the store. Store `put`
+  error tuples fail closed (`:terminal_immutable` skips cleanly as terminal,
+  `:stale_generation` maps to `{:error, :"0xE201"}`, and other errors
+  propagate), and readback verification raises if an `:ok` write was dropped --
+  the drain must not report a checkpoint it does not have.
   """
-  @spec land(store(), String.t(), term(), keyword()) :: Task.t()
+  @spec land(store(), String.t(), term(), keyword()) :: Task.t() | {:error, term()}
   def land(store, task_id, frame, opts \\ []) when is_binary(task_id) do
     {store_mod, store_ref} = store
-    task = fetch_or_synthesize(store_mod, store_ref, task_id, opts)
 
-    if Task.terminal?(task) do
-      # A task that already finished must never be resurrected to :working
-      # by a late drain: nothing is written and the terminal task is returned
-      # without an envelope (see `checkpointed?/1`).
-      :telemetry.execute([:ash_a2a, :cluster, :checkpoint, :terminal_skipped], %{count: 1}, %{
-        task_id: task_id,
-        state: task.status.state
-      })
-
-      task
-    else
-      do_land(store_mod, store_ref, task, frame, opts)
+    with {:ok, task} <- fetch_or_synthesize(store_mod, store_ref, task_id, opts) do
+      if Task.terminal?(task) do
+        skip_terminal(task)
+      else
+        do_land(store_mod, store_ref, task, frame, opts)
+      end
     end
   end
 
   defp do_land(store_mod, store_ref, task, frame, opts) do
     sequence = Keyword.get(opts, :sequence, 1)
+    next_generation = (task.generation || 0) + 1
+
+    status =
+      if AshA2A.Protocol.Task.Status.interrupted?(task.status) do
+        task.status
+      else
+        AshA2A.Protocol.Task.Status.new(:working)
+      end
 
     envelope = %{
       "version" => @version,
       "frame" => frame,
       "sequence" => sequence,
-      "generation" => task.generation,
+      "generation" => next_generation,
       "checkpointed_at" => DateTime.utc_now(),
       "source_node" => Keyword.get(opts, :source_node, node()),
       "reason" => Keyword.get(opts, :reason, :drain_deadline),
       "drain_manager" => Keyword.get(opts, :drain_manager, nil)
     }
 
+    drop_keys =
+      if active_claim?(task.metadata) do
+        ["a2a.auth", :stream]
+      else
+        ["a2a.auth", @claim_key, :stream]
+      end
+
     checkpointed = %{
       task
-      | status: AshA2A.Protocol.Task.Status.new(:working),
+      | status: status,
+        generation: next_generation,
         metadata:
           Map.put(task.metadata || %{}, @metadata_key, envelope)
-          |> Map.drop(["a2a.auth", :stream])
+          |> Map.drop(drop_keys)
     }
 
-    :ok = store_mod.put(store_ref, checkpointed)
-    verify_landed!(store_mod, store_ref, checkpointed, envelope)
-    checkpointed
+    case store_mod.put(store_ref, checkpointed) do
+      :ok ->
+        verify_landed!(store_mod, store_ref, checkpointed, envelope)
+        checkpointed
+
+      {:error, :terminal_immutable} ->
+        skip_terminal_from_store(store_mod, store_ref, task.id)
+
+      {:error, :stale_generation} ->
+        {:error, @stale_generation_refusal}
+
+      {:error, _reason} = error ->
+        error
+
+      other ->
+        {:error, {:unexpected_store_put, other}}
+    end
+  end
+
+  defp active_claim?(metadata) when is_map(metadata) do
+    case Map.get(metadata, @claim_key) do
+      %{"expires_at_ms" => exp} when is_integer(exp) ->
+        exp > System.system_time(:millisecond)
+
+      _other ->
+        false
+    end
+  end
+
+  defp active_claim?(_metadata), do: false
+
+  defp skip_terminal(%Task{} = task) do
+    # A task that already finished must never be resurrected to :working
+    # by a late drain: nothing is written and the terminal task is returned
+    # without an envelope (see `checkpointed?/1`).
+    :telemetry.execute([:ash_a2a, :cluster, :checkpoint, :terminal_skipped], %{count: 1}, %{
+      task_id: task.id,
+      state: task.status.state
+    })
+
+    task
+  end
+
+  defp skip_terminal_from_store(store_mod, store_ref, task_id) do
+    case store_mod.get(store_ref, task_id) do
+      {:ok, %Task{} = current} ->
+        if Task.terminal?(current) do
+          skip_terminal(current)
+        else
+          {:error, :terminal_immutable}
+        end
+
+      {:error, _} = error ->
+        error
+
+      other ->
+        {:error, {:unexpected_store_get, other}}
+    end
   end
 
   # A store may drop a write silently (e.g. a stale-generation guard answers
   # `:ok` without storing). Read the task back and require OUR envelope, so a
   # discarded checkpoint is never reported as landed.
   defp verify_landed!(store_mod, store_ref, task, envelope) do
-    stored_stamp =
-      case store_mod.get(store_ref, task.id) do
-        {:ok, %Task{metadata: %{@metadata_key => %{"checkpointed_at" => at}}}} -> at
-        _ -> nil
-      end
+    expected_generation = task.generation
+    expected_status = task.status
 
-    if stored_stamp != envelope["checkpointed_at"] do
-      raise "checkpoint for task #{inspect(task.id)} was not stored " <>
-              "(store dropped the write; stale generation?)"
+    case store_mod.get(store_ref, task.id) do
+      {:ok,
+       %Task{
+         generation: ^expected_generation,
+         status: ^expected_status,
+         metadata: %{@metadata_key => ^envelope}
+       }} ->
+        :ok
+
+      _ ->
+        raise "checkpoint for task #{inspect(task.id)} was not stored " <>
+                "(store dropped the write; stale generation?)"
     end
-
-    :ok
   end
 
   @doc "`true` when `task` carries a drain checkpoint envelope."
   @spec checkpointed?(Task.t()) :: boolean()
-  def checkpointed?(%Task{metadata: metadata}) when is_map(metadata),
-    do: Map.has_key?(metadata, @metadata_key)
+  def checkpointed?(%Task{metadata: %{@metadata_key => envelope}}) when is_map(envelope),
+    do: true
 
   def checkpointed?(_other), do: false
 
   @doc "The checkpoint envelope of a checkpointed task, or `:error`."
   @spec envelope(Task.t()) :: {:ok, map()} | :error
-  def envelope(%Task{metadata: metadata}) when is_map(metadata),
-    do: Map.fetch(metadata, @metadata_key)
+  def envelope(%Task{metadata: %{@metadata_key => envelope}}) when is_map(envelope),
+    do: {:ok, envelope}
 
   def envelope(_other), do: :error
 
@@ -153,15 +228,22 @@ defmodule AshA2A.Cluster.Checkpoint do
   defp fetch_or_synthesize(store_mod, store_ref, task_id, opts) do
     case store_mod.get(store_ref, task_id) do
       {:ok, %Task{} = task} ->
-        task
+        {:ok, task}
 
       {:error, :not_found} ->
-        Task.new(
-          id: task_id,
-          context_id: Keyword.get(opts, :context_id),
-          metadata: Keyword.get(opts, :metadata, %{})
-        )
-        |> then(&%{&1 | status: AshA2A.Protocol.Task.Status.new(:working)})
+        {:ok,
+         Task.new(
+           id: task_id,
+           context_id: Keyword.get(opts, :context_id),
+           metadata: Keyword.get(opts, :metadata, %{})
+         )
+         |> then(&%{&1 | status: AshA2A.Protocol.Task.Status.new(:working)})}
+
+      {:error, _reason} = error ->
+        error
+
+      other ->
+        {:error, {:unexpected_store_get, other}}
     end
   end
 end

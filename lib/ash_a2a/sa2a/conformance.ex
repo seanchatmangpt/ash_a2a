@@ -295,58 +295,117 @@ defmodule AshA2A.SA2A.Conformance do
   def replay(prior, opts \\ []) when is_map(prior) do
     runtime_a = Keyword.get(opts, :runtime_a, AshA2A.GraphLaw.WasmexSession)
     runtime_b = Keyword.get(opts, :runtime_b, AshA2A.GraphLaw.RuntimeB)
-    prior = prior |> JSON.encode!() |> JSON.decode!()
 
-    cond do
-      not match?(
-        %{"runtime_a" => %{"runtime_module" => _}, "runtime_b" => %{"runtime_module" => _}},
-        prior
-      ) ->
+    with {:ok, normalized} <- normalize_prior(prior) do
+      cond do
+        not match?(
+          %{
+            "runtime_a" => %{"runtime_module" => mod_a},
+            "runtime_b" => %{"runtime_module" => mod_b}
+          }
+          when is_binary(mod_a) and is_binary(mod_b),
+          normalized
+        ) ->
+          emit_replay(:not_comparable, runtime_a, runtime_b, %{code: :sa2a_replay_prior_malformed})
+
+          {:error,
+           %{
+             code: :sa2a_replay_prior_malformed,
+             message: "the prior receipt names no runtime modules; there is nothing to replay"
+           }}
+
+        normalized["runtime_a"]["runtime_module"] != inspect(runtime_a) or
+            normalized["runtime_b"]["runtime_module"] != inspect(runtime_b) ->
+          emit_replay(:not_comparable, runtime_a, runtime_b, %{
+            code: :sa2a_replay_subject_mismatch
+          })
+
+          {:error,
+           %{
+             code: :sa2a_replay_subject_mismatch,
+             prior: [
+               normalized["runtime_a"]["runtime_module"],
+               normalized["runtime_b"]["runtime_module"]
+             ],
+             replay: [inspect(runtime_a), inspect(runtime_b)],
+             message: "a replay against different runtimes is not a determinism check"
+           }}
+
+        not valid_prior_shape?(normalized) ->
+          emit_replay(:not_comparable, runtime_a, runtime_b, %{code: :sa2a_replay_prior_malformed})
+
+          {:error,
+           %{
+             code: :sa2a_replay_prior_malformed,
+             message:
+               "the prior receipt is missing required profile, result, assertions, or vectors fields"
+           }}
+
+        true ->
+          case run(opts) do
+            {_tag, %{"profile" => _} = receipt} ->
+              divergences =
+                diff(semantic(normalized), semantic(receipt |> JSON.encode!() |> JSON.decode!()), [])
+
+              outcome = if divergences == [], do: :agreed, else: :diverged
+
+              emit_replay(outcome, runtime_a, runtime_b, %{
+                divergence_count: length(divergences),
+                divergences: divergences |> Enum.take(20) |> Enum.join(","),
+                prior_result: normalized["result"],
+                result: receipt["result"]
+              })
+
+              if outcome == :agreed,
+                do: {:ok, %{outcome: :agreed, receipt: receipt}},
+                else: {:error, %{outcome: :diverged, divergences: divergences, receipt: receipt}}
+
+            {:error, reason} ->
+              emit_replay(:not_comparable, runtime_a, runtime_b, %{code: reason[:code]})
+              {:error, Map.put(reason, :replay, :not_comparable)}
+          end
+      end
+    else
+      {:error, :malformed_json} ->
         emit_replay(:not_comparable, runtime_a, runtime_b, %{code: :sa2a_replay_prior_malformed})
 
         {:error,
          %{
            code: :sa2a_replay_prior_malformed,
-           message: "the prior receipt names no runtime modules; there is nothing to replay"
+           message: "the prior receipt could not be encoded and decoded as JSON"
          }}
-
-      prior["runtime_a"]["runtime_module"] != inspect(runtime_a) or
-          prior["runtime_b"]["runtime_module"] != inspect(runtime_b) ->
-        emit_replay(:not_comparable, runtime_a, runtime_b, %{code: :sa2a_replay_subject_mismatch})
-
-        {:error,
-         %{
-           code: :sa2a_replay_subject_mismatch,
-           prior: [prior["runtime_a"]["runtime_module"], prior["runtime_b"]["runtime_module"]],
-           replay: [inspect(runtime_a), inspect(runtime_b)],
-           message: "a replay against different runtimes is not a determinism check"
-         }}
-
-      true ->
-        case run(opts) do
-          {_tag, %{"profile" => _} = receipt} ->
-            divergences =
-              diff(semantic(prior), semantic(receipt |> JSON.encode!() |> JSON.decode!()), [])
-
-            outcome = if divergences == [], do: :agreed, else: :diverged
-
-            emit_replay(outcome, runtime_a, runtime_b, %{
-              divergence_count: length(divergences),
-              divergences: divergences |> Enum.take(20) |> Enum.join(","),
-              prior_result: prior["result"],
-              result: receipt["result"]
-            })
-
-            if outcome == :agreed,
-              do: {:ok, %{outcome: :agreed, receipt: receipt}},
-              else: {:error, %{outcome: :diverged, divergences: divergences, receipt: receipt}}
-
-          {:error, reason} ->
-            emit_replay(:not_comparable, runtime_a, runtime_b, %{code: reason[:code]})
-            {:error, Map.put(reason, :replay, :not_comparable)}
-        end
     end
   end
+
+  defp normalize_prior(prior) do
+    case Jason.encode(prior) do
+      {:ok, encoded} ->
+        case Jason.decode(encoded) do
+          {:ok, %{} = decoded} -> {:ok, decoded}
+          {:ok, _non_map} -> {:error, :malformed_json}
+          {:error, _reason} -> {:error, :malformed_json}
+        end
+
+      {:error, _reason} ->
+        {:error, :malformed_json}
+    end
+  end
+
+  defp valid_prior_shape?(%{
+         "profile" => profile,
+         "result" => result,
+         "assertions" => assertions,
+         "runtime_a" => %{"vectors" => vectors_a},
+         "runtime_b" => %{"vectors" => vectors_b}
+       })
+       when is_binary(profile) and profile != "" and is_binary(result) and result != "" and
+              is_map(assertions) and is_list(vectors_a) and is_list(vectors_b) do
+    Enum.all?(Map.values(assertions), &is_map/1) and
+      Enum.all?(vectors_a, &is_map/1) and
+      Enum.all?(vectors_b, &is_map/1)
+  end
+
+  defp valid_prior_shape?(_), do: false
 
   defp semantic(receipt) do
     receipt
@@ -540,7 +599,7 @@ defmodule AshA2A.SA2A.Conformance do
         extra = Map.merge(observed, %{executed_a: a.digest, executed_b: b.digest})
 
         if Execution.disjoint?(a.engines, b.engines) do
-          emit_identity(:distinct, :observed_executable, mod_a, mod_b, extra)
+          emit_identity(:distinct, :executed_engine, mod_a, mod_b, extra)
 
           {:ok, %{session: identity_a, executed: a.engines},
            %{session: identity_b, executed: b.engines}}
@@ -615,8 +674,8 @@ defmodule AshA2A.SA2A.Conformance do
 
     started = System.monotonic_time(:microsecond)
 
-    with {:ok, version} <- mod.call(session, :graphlaw_version, []),
-         {:ok, root_raw} <- mod.call(session, :blake3_hex, [root_manifest]) do
+    with {:ok, version} <- mod.call(session, :graphlaw_version, []) |> admit_version(),
+         {:ok, root_raw} <- mod.call(session, :graph_hash, [payload_ttl(root_manifest)]) do
       # A root digest that is not a digest is not computed (nil), never a
       # value two degenerate hosts could agree on.
       root_digest = value(admit_digest({:ok, root_raw}, :root_manifest))
@@ -727,9 +786,9 @@ defmodule AshA2A.SA2A.Conformance do
           digest_call(
             mod,
             session,
-            :blake3_hex,
-            [ResultProjection.validation_summary(decoded)],
-            :blake3_validation
+            :graph_hash,
+            [payload_ttl(ResultProjection.validation_summary(decoded))],
+            :digest_validation
           )
 
         {:error, reason} ->
@@ -752,16 +811,18 @@ defmodule AshA2A.SA2A.Conformance do
           digest_call(
             mod,
             session,
-            :blake3_hex,
+            :graph_hash,
             [
-              evidence_package(vector, version, %{
-                input_graph_hash: input,
-                state: state,
-                validation_digest: validation_hash,
-                output_graph_hash: output
-              })
+              payload_ttl(
+                evidence_package(vector, version, %{
+                  input_graph_hash: input,
+                  state: state,
+                  validation_digest: validation_hash,
+                  output_graph_hash: output
+                })
+              )
             ],
-            :blake3_evidence
+            :digest_evidence
           )
 
         _ ->
@@ -779,8 +840,8 @@ defmodule AshA2A.SA2A.Conformance do
           error_of(hooks, :run_hooks),
           error_of(output_graph_hash, :graph_hash_output),
           error_of(post_state_identity, :post_state_identity),
-          error_of(validation_digest, :blake3_validation),
-          error_of(evidence_hash, :blake3_evidence),
+          error_of(validation_digest, :digest_validation),
+          error_of(evidence_hash, :digest_evidence),
           error_of(input_graph_hash_repeat, :graph_hash_input_repeat)
         ],
         &is_nil/1
@@ -814,13 +875,42 @@ defmodule AshA2A.SA2A.Conformance do
     do: mod |> call(session, fun, args) |> admit_digest(step)
 
   defp admit_digest({:ok, value}, step) do
-    if hex64?(value), do: {:ok, value}, else: degenerate(step, value, "a 64-hex digest")
+    if valid_digest?(value),
+      do: {:ok, value},
+      else: degenerate(step, value, "a sha512:<128-hex> or 64-hex digest")
   end
 
   defp admit_digest(error, _step), do: error
 
+  defp admit_version({:ok, version}) when is_binary(version) do
+    if String.trim(version) == "" do
+      degenerate(:graphlaw_version, version, "a non-empty version string")
+    else
+      case json_error_message(version) do
+        {:error, message} ->
+          {:error, %{code: :graphlaw_error, step: :graphlaw_version, message: message}}
+
+        :none ->
+          {:ok, version}
+      end
+    end
+  end
+
+  defp admit_version({:ok, other}),
+    do: degenerate(:graphlaw_version, other, "a non-empty version string")
+
+  defp admit_version(error), do: error
+
+  defp json_error_message(raw) do
+    case JSON.decode(raw) do
+      {:ok, %{"error" => message}} -> {:error, message}
+      {:ok, _other} -> :none
+      {:error, _reason} -> :none
+    end
+  end
+
   defp admit_validation({:ok, %{"graph_hash" => hash, "dialects" => [_ | _] = dialects} = v}) do
-    if hex64?(hash) and Enum.all?(dialects, &dialect_shape?/1),
+    if valid_digest?(hash) and Enum.all?(dialects, &dialect_shape?/1),
       do: {:ok, v},
       else: degenerate(:validate_all, v, "a graph_hash digest and a dialect list")
   end
@@ -852,10 +942,17 @@ defmodule AshA2A.SA2A.Conformance do
      }}
   end
 
-  defp hex64?(value) when is_binary(value),
-    do: byte_size(value) == 64 and String.match?(value, ~r/\A[0-9a-f]{64}\z/)
+  defp valid_digest?(value) when is_binary(value),
+    do:
+      (byte_size(value) == 135 and String.match?(value, ~r/\Asha512:[0-9a-f]{128}\z/)) or
+        (byte_size(value) == 64 and String.match?(value, ~r/\A[0-9a-f]{64}\z/))
 
-  defp hex64?(_), do: false
+  defp valid_digest?(_), do: false
+
+  defp payload_ttl(payload) when is_binary(payload) do
+    encoded = Base.url_encode64(payload, padding: false)
+    "<urn:sa2a:conformance:payload> <urn:sa2a:conformance:body> \"#{encoded}\" ."
+  end
 
   # A call that was deliberately not issued, because issuing it would have
   # required inventing an input the engine never produced.
@@ -863,13 +960,7 @@ defmodule AshA2A.SA2A.Conformance do
     do: {:error, %{code: :sa2a_not_computed, skipped_after: step, cause: cause}}
 
   @doc """
-  The canonical evidence package for one vector in one runtime: the exact
-  string that runtime hands to `blake3_hex/1`.
-
-  Fixed field order, newline separated, no map iteration anywhere. It carries
-  the vector's own digest, so an evidence hash cannot collide across
-  different inputs, and it carries the full S41 trace, so two runtimes that
-  reached `ADMITTED` by different routes cannot report the same evidence.
+  The canonical evidence package for one vector in one runtime.
   """
   @spec evidence_package(Vector.t(), String.t(), map()) :: String.t()
   def evidence_package(%Vector{} = vector, version, fields) do
@@ -902,7 +993,7 @@ defmodule AshA2A.SA2A.Conformance do
           observation.vectors
           |> Enum.map_join("", fn v -> "#{v.vector}=#{Map.get(v, field)}\n" end)
 
-        value(digest_call(mod, session, :blake3_hex, [payload], :rollup))
+        value(digest_call(mod, session, :graph_hash, [payload_ttl(payload)], :rollup))
       end
     end
 
@@ -922,7 +1013,7 @@ defmodule AshA2A.SA2A.Conformance do
       admission: if(complete? and all_admitted?, do: "ADMITTED", else: "REFUSED"),
       admission_digest:
         if(complete?,
-          do: value(digest_call(mod, session, :blake3_hex, [admission_payload], :rollup))
+          do: value(digest_call(mod, session, :graph_hash, [payload_ttl(admission_payload)], :rollup))
         )
     })
   end
@@ -938,7 +1029,7 @@ defmodule AshA2A.SA2A.Conformance do
       end
     end
   rescue
-    _ -> nil
+    _error in [ArgumentError, ErlangError, FunctionClauseError, MatchError] -> nil
   end
 
   defp engine_of(AshA2A.GraphLaw.RuntimeB = mod, session),
@@ -1019,8 +1110,6 @@ defmodule AshA2A.SA2A.Conformance do
     judged? = fn name -> Map.fetch!(assertions, name).computed == true end
 
     admission_diverged = diverged.(:same_admission)
-    input_diverged = diverged.(:same_input_identity)
-    output_diverged = diverged.(:same_output_semantics)
 
     for {va, vb} <- Enum.zip(a.vectors, b.vectors) do
       id = va.vector
@@ -1046,11 +1135,13 @@ defmodule AshA2A.SA2A.Conformance do
             computed and judged?.(:same_admission) and not MapSet.member?(admission_diverged, id),
           refusal_equal: computed and va.admission == vb.admission and class_a == class_b,
           input_identity_equal:
-            computed and judged?.(:same_input_identity) and
-              not MapSet.member?(input_diverged, id),
+            computed and va.input_graph_hash != nil and
+              va.input_graph_hash == vb.input_graph_hash and
+              va.input_graph_hash == va.input_graph_hash_repeat and
+              vb.input_graph_hash == vb.input_graph_hash_repeat,
           post_state_equal:
-            computed and judged?.(:same_output_semantics) and
-              not MapSet.member?(output_diverged, id),
+            computed and va.post_state_identity != nil and
+              va.post_state_identity == vb.post_state_identity,
           post_state_a: va.post_state_identity,
           post_state_b: vb.post_state_identity,
           degenerate: Enum.any?(va.errors ++ vb.errors, &degenerate_error?/1)
@@ -1096,10 +1187,30 @@ defmodule AshA2A.SA2A.Conformance do
   # AND the S12 canonical identity of each host's decoded result must agree.
   defp same_output(a, b) do
     engine = per_vector(a, b, :output_graph_hash)
+    canonical = per_vector(a, b, :post_state_identity)
 
-    if engine.computed and engine.value,
-      do: per_vector(a, b, :post_state_identity),
-      else: engine
+    cond do
+      not engine.computed ->
+        engine
+
+      engine.value and not canonical.computed ->
+        canonical
+
+      not engine.value and canonical.computed and not canonical.value ->
+        failed(
+          "#{engine.detail}; #{canonical.detail}",
+          engine.divergences ++ canonical.divergences
+        )
+
+      not engine.value ->
+        engine
+
+      not canonical.value ->
+        canonical
+
+      true ->
+        passed()
+    end
   end
 
   # Cross-runtime equality is necessary but not sufficient: an input identity
@@ -1125,10 +1236,23 @@ defmodule AshA2A.SA2A.Conformance do
       end)
 
     cond do
-      not cross.computed -> cross
-      not cross.value -> cross
-      unstable != [] -> failed("input identity is not a function of the input graph", unstable)
-      true -> passed()
+      not cross.computed ->
+        cross
+
+      not cross.value and unstable != [] ->
+        failed(
+          "#{cross.detail}; input identity is not a function of the input graph",
+          cross.divergences ++ unstable
+        )
+
+      not cross.value ->
+        cross
+
+      unstable != [] ->
+        failed("input identity is not a function of the input graph", unstable)
+
+      true ->
+        passed()
     end
   end
 

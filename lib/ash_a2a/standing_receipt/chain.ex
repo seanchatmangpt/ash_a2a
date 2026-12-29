@@ -123,8 +123,21 @@ defmodule AshA2a.StandingReceipt.Chain do
     end
   end
 
-  defp chain_present(path),
-    do: if(File.exists?(path), do: {:present, path}, else: {:absent, path})
+  defp chain_present(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular}} ->
+        {:present, path}
+
+      {:ok, %File.Stat{type: type}} ->
+        {:refused, "chain file is not a regular file (#{inspect(type)}): #{path}"}
+
+      {:error, :enoent} ->
+        {:absent, path}
+
+      {:error, reason} ->
+        {:refused, "chain file lstat failed (#{inspect(reason)}): #{path}"}
+    end
+  end
 
   defp read_chain(path) do
     case File.read(path) do

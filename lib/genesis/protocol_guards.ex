@@ -25,11 +25,40 @@ defmodule AshA2A.Genesis.ProtocolGuards do
 
   @default_min_protocol_version "1.0.0"
 
-  @illegal_transitions [
-    {:working, :submitted},
-    {:input_required, :submitted},
-    {:auth_required, :submitted}
+  @ambient_session_string_keys [
+    "session_id",
+    "session_state",
+    "session",
+    "ambient_session"
   ]
+
+  @allowed_transitions %{
+    submitted: [
+      :submitted,
+      :working,
+      :input_required,
+      :auth_required,
+      :completed,
+      :failed,
+      :canceled,
+      :rejected
+    ],
+    working: [
+      :working,
+      :input_required,
+      :auth_required,
+      :completed,
+      :failed,
+      :canceled,
+      :rejected
+    ],
+    input_required: [:input_required, :working, :completed, :failed, :canceled, :rejected],
+    auth_required: [:auth_required, :working, :completed, :failed, :canceled, :rejected],
+    completed: [:completed],
+    failed: [:failed],
+    canceled: [:canceled],
+    rejected: [:rejected]
+  }
 
   @typedoc "Genesis typed refusal: MCP stateless envelope violation (`CAP-MCP-STATELESS`)."
   @type mcp_stateless_refusal :: {:error, :"0xE841"}
@@ -52,13 +81,7 @@ defmodule AshA2A.Genesis.ProtocolGuards do
   """
   @spec check_mcp_stateless(term()) :: :ok | mcp_stateless_refusal()
   def check_mcp_stateless(%{stateless: true} = envelope) do
-    has_ambient_session? =
-      Map.get(envelope, :session_id) != nil or
-        Map.get(envelope, :session_state) != nil or
-        Map.get(envelope, :session) != nil or
-        Map.get(envelope, :ambient_session) == true
-
-    if has_ambient_session?, do: {:error, :"0xE841"}, else: :ok
+    if has_ambient_session?(envelope), do: {:error, :"0xE841"}, else: :ok
   end
 
   def check_mcp_stateless(_envelope), do: {:error, :"0xE841"}
@@ -66,26 +89,20 @@ defmodule AshA2A.Genesis.ProtocolGuards do
   @doc """
   Slot 6 (A2A) task FSM transition guard (`0xE842`, `CAP-A2A-TASK-FSM`).
 
-  Delegates to `AshA2A.TaskLifecycle.check_transition/2` and additionally
-  refuses unknown source states (when non-`nil`) and backward rollbacks to
-  `:submitted` from active/interrupted states.
+  Refuses `nil`, unknown states, terminal-state exits, and any transition not
+  in the explicit forward state-transition allowlist, while delegating to
+  `AshA2A.TaskLifecycle.check_transition/2`.
   """
   @spec check_task_transition(term(), term()) :: :ok | task_fsm_refusal()
-  def check_task_transition(from, to) when (is_atom(from) or is_nil(from)) and is_atom(to) do
-    valid_from? = is_nil(from) or from in TaskLifecycle.states()
+  def check_task_transition(from, to)
+      when is_atom(from) and not is_nil(from) and is_atom(to) and not is_nil(to) do
+    allowed_targets = Map.get(@allowed_transitions, from, [])
 
-    cond do
-      not valid_from? ->
-        {:error, :"0xE842"}
-
-      {from, to} in @illegal_transitions ->
-        {:error, :"0xE842"}
-
-      TaskLifecycle.check_transition(from, to) == :ok ->
-        :ok
-
-      true ->
-        {:error, :"0xE842"}
+    if from in TaskLifecycle.states() and to in allowed_targets and
+         TaskLifecycle.check_transition(from, to) == :ok do
+      :ok
+    else
+      {:error, :"0xE842"}
     end
   end
 
@@ -95,13 +112,15 @@ defmodule AshA2A.Genesis.ProtocolGuards do
   Slot 6 (A2A) quarantine observation guard (`0xE845`, `CAP-QUARANTINE-OBS`).
 
   Refuses any raw observation promoted past quarantine unless
-  `verified: true`, `quarantine_status: :admitted`, and `:digest` decodes to a
-  valid 64-byte SHA-512 digest via `AshA2A.Genesis.DigestCanon.decode/1`. When
-  a `:payload` binary is present, its SHA-512 digest must match `:digest`.
+  `verified: true`, `quarantine_status: :admitted`, `:digest` decodes to a
+  valid 64-byte SHA-512 digest via `AshA2A.Genesis.DigestCanon.decode/1`, and
+  a binary `:payload` is present whose SHA-512 digest matches `:digest`.
   """
   @spec check_quarantine_obs(term()) :: :ok | quarantine_obs_refusal()
-  def check_quarantine_obs(%{verified: true, quarantine_status: :admitted, digest: digest} = obs)
-      when is_binary(digest) do
+  def check_quarantine_obs(
+        %{verified: true, quarantine_status: :admitted, digest: digest, payload: payload} = obs
+      )
+      when is_binary(digest) and is_binary(payload) do
     case DigestCanon.decode(digest) do
       {:ok, raw_digest} ->
         if digest_matches_payload?(obs, raw_digest), do: :ok, else: {:error, :"0xE845"}
@@ -120,28 +139,98 @@ defmodule AshA2A.Genesis.ProtocolGuards do
   `attested: true`, a valid SHA-512 `:attestation_digest`, and a
   `:protocol_version` semver string greater than or equal to `min_version`
   (default `#{inspect(@default_min_protocol_version)}`).
-  """
-  @spec check_a2a_guard(term(), String.t()) :: :ok | a2a_guard_refusal()
-  def check_a2a_guard(attestation, min_version \\ @default_min_protocol_version)
 
-  def check_a2a_guard(
-        %{
-          peer_id: peer_id,
-          attested: true,
-          attestation_digest: digest,
-          protocol_version: version
-        },
-        min_version
-      )
-      when is_binary(peer_id) and byte_size(peer_id) > 0 and is_binary(digest) and
-             is_binary(version) and is_binary(min_version) do
-    case DigestCanon.decode(digest) do
-      {:ok, _raw_digest} -> check_semver_floor(version, min_version)
+  Optional fail-closed freshness checks when present on `attestation` (atom or
+  string keys):
+  - `:ttl_ms` / `"ttl_ms"`: must be a positive integer (`v > 0`).
+  - `:expires_at_ms` / `"expires_at_ms"`: must be an integer strictly greater
+    than `Keyword.get(opts, :now_ms, System.system_time(:millisecond))`.
+
+  The second argument may be either a `min_version` string or an `opts` keyword
+  list (supporting `:min_version` and `:now_ms`).
+  """
+  @spec check_a2a_guard(term(), String.t() | keyword()) :: :ok | a2a_guard_refusal()
+  def check_a2a_guard(attestation, min_version_or_opts \\ @default_min_protocol_version)
+
+  def check_a2a_guard(attestation, min_version) when is_binary(min_version) do
+    do_check_a2a_guard(attestation, min_version, [])
+  end
+
+  def check_a2a_guard(attestation, opts) when is_list(opts) do
+    if Keyword.keyword?(opts) do
+      min_version = Keyword.get(opts, :min_version, @default_min_protocol_version)
+      do_check_a2a_guard(attestation, min_version, opts)
+    else
+      {:error, :"0xE846"}
+    end
+  end
+
+  def check_a2a_guard(_attestation, _min_version_or_opts), do: {:error, :"0xE846"}
+
+  @doc false
+  @spec check_a2a_guard(term(), String.t(), keyword()) :: :ok | a2a_guard_refusal()
+  def check_a2a_guard(attestation, min_version, opts) when is_list(opts) do
+    if Keyword.keyword?(opts) do
+      do_check_a2a_guard(attestation, min_version, opts)
+    else
+      {:error, :"0xE846"}
+    end
+  end
+
+  def check_a2a_guard(_attestation, _min_version, _opts), do: {:error, :"0xE846"}
+
+  defp do_check_a2a_guard(
+         %{
+           peer_id: peer_id,
+           attested: true,
+           attestation_digest: digest,
+           protocol_version: version
+         } = attestation,
+         min_version,
+         opts
+       )
+       when is_binary(peer_id) and byte_size(peer_id) > 0 and is_binary(digest) and
+              is_binary(version) and is_binary(min_version) do
+    with {:ok, _raw_digest} <- DigestCanon.decode(digest),
+         :ok <- check_semver_floor(version, min_version),
+         :ok <- check_optional_int_keys(attestation, [:ttl_ms, "ttl_ms"], &(&1 > 0)) do
+      check_expires_at_ms(attestation, opts)
+    else
       {:error, _reason} -> {:error, :"0xE846"}
     end
   end
 
-  def check_a2a_guard(_attestation, _min_version), do: {:error, :"0xE846"}
+  defp do_check_a2a_guard(_attestation, _min_version, _opts), do: {:error, :"0xE846"}
+
+  defp check_expires_at_ms(attestation, opts) do
+    if Map.has_key?(attestation, :expires_at_ms) or Map.has_key?(attestation, "expires_at_ms") do
+      now_ms = Keyword.get_lazy(opts, :now_ms, fn -> System.system_time(:millisecond) end)
+
+      if is_integer(now_ms) do
+        check_optional_int_keys(attestation, [:expires_at_ms, "expires_at_ms"], &(&1 > now_ms))
+      else
+        {:error, :"0xE846"}
+      end
+    else
+      :ok
+    end
+  end
+
+  defp check_optional_int_keys(map, keys, predicate) do
+    Enum.reduce_while(keys, :ok, fn key, :ok ->
+      case Map.fetch(map, key) do
+        :error ->
+          {:cont, :ok}
+
+        {:ok, value} ->
+          if is_integer(value) and predicate.(value) do
+            {:cont, :ok}
+          else
+            {:halt, {:error, :"0xE846"}}
+          end
+      end
+    end)
+  end
 
   defp check_semver_floor(version, min_version) do
     case {parse_semver(version), parse_semver(min_version)} do
@@ -152,11 +241,18 @@ defmodule AshA2A.Genesis.ProtocolGuards do
     end
   end
 
+  defp has_ambient_session?(envelope) do
+    Map.get(envelope, :session_id) != nil or
+      Map.get(envelope, :session_state) != nil or
+      Map.get(envelope, :session) != nil or
+      Map.get(envelope, :ambient_session) == true or
+      Enum.any?(@ambient_session_string_keys, &Map.has_key?(envelope, &1))
+  end
+
   defp digest_matches_payload?(%{payload: payload}, raw_digest) when is_binary(payload),
     do: :crypto.hash(:sha512, payload) == raw_digest
 
-  defp digest_matches_payload?(%{payload: _non_binary}, _raw_digest), do: false
-  defp digest_matches_payload?(_obs, _raw_digest), do: true
+  defp digest_matches_payload?(_obs, _raw_digest), do: false
 
   defp parse_semver(version) do
     case String.split(version, ".") do

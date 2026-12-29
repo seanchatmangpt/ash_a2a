@@ -245,7 +245,7 @@ defmodule AshA2A.ConsequenceKernel.ClosureCourt do
   # An unresolved call site whose function name is a DO entry name (or a fully dynamic
   # apply/remote) can reach a DO entry from any module, not only DO-adjacent ones.
   defp do_shaped_site?(site) do
-    case Regex.run(~r/^\?:(.+)\/\d+$/, site) do
+    case Regex.run(~r/^\?:(.+)\/\d+\z/, site) do
       [_, "?"] -> true
       [_, fun] -> fun in do_function_names()
       nil -> String.starts_with?(site, "apply/")

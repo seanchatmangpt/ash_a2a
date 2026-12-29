@@ -12,7 +12,7 @@ defmodule AshA2A.SA2A.Conformance.Checks.Supply do
   alias AshA2A.SA2A.Conformance.{Check, Context}
 
   @spec checks(map()) :: [Check.t()]
-  def checks(ctx) do
+  def checks(ctx) when is_map(ctx) do
     ctx = Context.build(ctx)
 
     [
@@ -37,7 +37,7 @@ defmodule AshA2A.SA2A.Conformance.Checks.Supply do
     gated(ctx, fn ->
       case run(ctx.gh, ["api", "repos/{owner}/{repo}/branches/main/protection"], ctx.root) do
         {:ok, {out, 0}} ->
-          case Jason.decode(out) do
+          case JSON.decode(out) do
             {:ok, %{} = body} ->
               rules =
                 Map.keys(body)
@@ -143,25 +143,30 @@ defmodule AshA2A.SA2A.Conformance.Checks.Supply do
   end
 
   defp release_trigger?(file) do
-    with {:ok, doc} when is_map(doc) <- YamlElixir.read_from_file(file) do
-      on = Map.get(doc, "on", Map.get(doc, true))
+    case YamlElixir.read_from_file(file) do
+      {:ok, doc} when is_map(doc) ->
+        on = Map.get(doc, "on", Map.get(doc, true))
 
-      case on do
-        %{} = m ->
-          Map.has_key?(m, "release") or
-            match?(%{"tags" => t} when t not in [nil, []], m["push"])
+        case on do
+          %{} = m ->
+            Map.has_key?(m, "release") or
+              match?(%{"tags" => t} when t not in [nil, []], m["push"])
 
-        list when is_list(list) ->
-          "release" in list
+          list when is_list(list) ->
+            "release" in list
 
-        "release" ->
-          true
+          "release" ->
+            true
 
-        _ ->
-          false
-      end
-    else
-      _ -> false
+          _ ->
+            false
+        end
+
+      {:ok, _non_map} ->
+        false
+
+      {:error, _reason} ->
+        false
     end
   end
 

@@ -21,7 +21,7 @@ defmodule AuthorityService.KeyFile do
           {:ok, t()}
           | {:error, :key_file_unreadable | :key_file_permissions | :key_file_malformed}
   def load(path) do
-    with {:ok, %File.Stat{mode: mode, type: :regular}} <- File.stat(path) |> readable(),
+    with {:ok, %File.Stat{mode: mode, type: :regular}} <- lstat_regular(path),
          :ok <- perms(mode),
          {:ok, body} <- File.read(path) |> readable(),
          {:ok, priv} <- decode(body) do
@@ -38,6 +38,13 @@ defmodule AuthorityService.KeyFile do
     end
   end
 
+  defp lstat_regular(path) do
+    case File.lstat(path) do
+      {:ok, %File.Stat{type: :regular} = stat} -> {:ok, stat}
+      _ -> {:error, :key_file_unreadable}
+    end
+  end
+
   defp readable({:ok, v}), do: {:ok, v}
   defp readable(_), do: {:error, :key_file_unreadable}
 
@@ -49,7 +56,9 @@ defmodule AuthorityService.KeyFile do
          true <- valid_scalar?(priv) do
       {:ok, priv}
     else
-      _ -> {:error, :key_file_malformed}
+      :error -> {:error, :key_file_malformed}
+      false -> {:error, :key_file_malformed}
+      size when is_integer(size) -> {:error, :key_file_malformed}
     end
   end
 

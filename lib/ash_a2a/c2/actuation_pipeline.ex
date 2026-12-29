@@ -21,13 +21,26 @@ defmodule AshA2A.C2.ActuationPipeline do
       ) do
     request = AuthorityRequest.new(effect, ctx)
 
-    with {:ok, %{decision: :admit, certificate: cert}} <-
-           AuthorityClient.authorize(authority_client, request, ctx),
-         {:ok, receipt} <- ActuatorClient.execute(actuator_client, effect, cert, ctx) do
+    with {:auth, {:ok, %{decision: :admit, certificate: cert}}} <-
+           {:auth, AuthorityClient.authorize(authority_client, request, ctx)},
+         {:exec, {:ok, receipt}} <-
+           {:exec, ActuatorClient.execute(actuator_client, effect, cert, ctx)} do
       {:ok, receipt}
     else
-      {:ok, %{decision: :refuse, reason: reason}} -> {:error, {:authority_refused, reason}}
-      other -> other
+      {:auth, {:ok, %{decision: :refuse, reason: reason}}} ->
+        {:error, {:authority_refused, reason}}
+
+      {:auth, {:error, _} = err} ->
+        err
+
+      {:exec, {:error, _} = err} ->
+        err
+
+      {:auth, _other} ->
+        {:error, :actuation_refused}
+
+      {:exec, _other} ->
+        {:error, :actuation_refused}
     end
   end
 end

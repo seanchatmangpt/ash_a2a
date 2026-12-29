@@ -5,27 +5,90 @@
 defmodule AshA2A.Gall.Closure.Migration do
   @moduledoc "Migrates older GALL candidate maps into the closure-v1 representation without rewriting canonical source identity."
 
-  @schema "ash_a2a.gall.closure/v1"
+  alias AshA2A.Gall.Closure.ExactSubject
 
-  def to_v1(candidate) when is_map(candidate) do
-    with digest when is_binary(digest) <- AshA2A.Gall.Fields.get(candidate, :candidate_digest),
-         repo when is_binary(repo) <- AshA2A.Gall.Fields.get(candidate, :producer_repository),
-         sha when is_binary(sha) <- AshA2A.Gall.Fields.get(candidate, :producer_sha) do
-      {:ok,
-       candidate
-       |> stringify_keys()
-       |> Map.put_new("schema_version", @schema)
-       |> Map.put_new("authority", "NONE")
-       |> Map.put_new("standing", "CANDIDATE")
-       |> Map.put("candidate_digest", digest)
-       |> Map.put("producer_repository", repo)
-       |> Map.put("producer_sha", sha)}
+  @schema "ash_a2a.gall.closure/v1"
+  @allowed_standing ["CANDIDATE", "UNKNOWN"]
+
+  def to_v1(candidate) when is_map(candidate) and not is_struct(candidate) do
+    with {:ok, authority} <- validate_authority(candidate),
+         {:ok, standing} <- validate_standing(candidate),
+         {:ok, digest} <- fetch_binary(candidate, :candidate_digest),
+         {:ok, repo} <- fetch_binary(candidate, :producer_repository),
+         {:ok, sha} <- fetch_binary(candidate, :producer_sha) do
+      migrated =
+        candidate
+        |> stringify_keys()
+        |> Map.put_new("schema_version", @schema)
+        |> Map.put("authority", authority)
+        |> Map.put("standing", standing)
+        |> Map.put("candidate_digest", digest)
+        |> Map.put("producer_repository", repo)
+        |> Map.put("producer_sha", sha)
+
+      with {:ok, _exact} <- ExactSubject.admit(migrated) do
+        {:ok, migrated}
+      end
     else
-      _ -> {:error, {:refused_gall, :migration, :missing_exact_identity}}
+      {:error, :invalid_authority} ->
+        {:error, {:refused_gall, :migration, :invalid_authority}}
+
+      {:error, :invalid_standing} ->
+        {:error, {:refused_gall, :migration, :invalid_standing}}
+
+      {:error, :missing_exact_identity} ->
+        {:error, {:refused_gall, :migration, :missing_exact_identity}}
     end
   end
 
   def to_v1(_), do: {:error, {:refused_gall, :migration, :invalid_candidate}}
+
+  defp fetch_binary(candidate, key) do
+    value = AshA2A.Gall.Fields.get(candidate, key)
+
+    if is_binary(value) do
+      {:ok, value}
+    else
+      {:error, :missing_exact_identity}
+    end
+  end
+
+  defp validate_authority(candidate) do
+    case present_values(candidate, :authority, "authority") do
+      [] ->
+        {:ok, "NONE"}
+
+      values ->
+        if Enum.all?(values, &(&1 == "NONE")) do
+          {:ok, "NONE"}
+        else
+          {:error, :invalid_authority}
+        end
+    end
+  end
+
+  defp validate_standing(candidate) do
+    case present_values(candidate, :standing, "standing") do
+      [] ->
+        {:ok, "CANDIDATE"}
+
+      values ->
+        if Enum.all?(values, &(&1 in @allowed_standing)) and length(Enum.uniq(values)) == 1 do
+          {:ok, hd(values)}
+        else
+          {:error, :invalid_standing}
+        end
+    end
+  end
+
+  defp present_values(map, atom_key, string_key) do
+    Enum.flat_map([atom_key, string_key], fn key ->
+      case Map.fetch(map, key) do
+        {:ok, value} -> [value]
+        :error -> []
+      end
+    end)
+  end
 
   defp stringify_keys(map) do
     Map.new(map, fn {key, value} -> {to_string(key), value} end)

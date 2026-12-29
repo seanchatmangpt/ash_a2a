@@ -169,7 +169,8 @@ defmodule AshA2A.Semantic.Refusal do
   # a time. Codes here are NEVER renamed -- this is a projection of the
   # existing vocabulary, not a replacement for it.
   @mapping %{
-    # --- WAVE_R1 X07 FM-RevOps (0xE560-0xE565) & Genesis Slots 5/6 (0xE840/43/44/47) ---
+    # --- WAVE_R1 X07 FM-RevOps (0xE560-0xE565), DFLSS CAS (0xE201), & Genesis/V27 A2A (0xE840-0xE84B) ---
+    :"0xE201" => :refused_consequence,
     :"0xE560" => :refused_rule,
     :"0xE561" => :refused_rule,
     :"0xE562" => :refused_bounds,
@@ -177,9 +178,20 @@ defmodule AshA2A.Semantic.Refusal do
     :"0xE564" => :refused_bounds,
     :"0xE565" => :refused_consequence,
     :"0xE840" => :refused_identity,
+    :"0xE841" => :refused_profile,
+    :"0xE842" => :refused_consequence,
     :"0xE843" => :refused_plan,
     :"0xE844" => :refused_bounds,
+    :"0xE845" => :refused_provenance,
+    :"0xE846" => :refused_authority,
     :"0xE847" => :refused_rule,
+    :"0xE848" => :refused_identity,
+    :"0xE849" => :refused_provenance,
+    :"0xE84A" => :refused_authority,
+    :"0xE84B" => :refused_rule,
+    # RFC-SJIRA-26.12.11 §4 / L9 (refusal_registry.toml)
+    :"0xE811" => :refused_receipt,
+    :"0xE820" => :refused_authority,
     :"0xE546" => :refused_rule,
     :"0xE547" => :refused_receipt,
     :"0xE880" => :refused_structure,
@@ -297,6 +309,7 @@ defmodule AshA2A.Semantic.Refusal do
     truncated_frame: :refused_structure,
     truncated_gzip: :refused_structure,
     pccf_len_export_not_found: :refused_structure,
+    pccf_len_vault_spill: :refused_bounds,
     pccf_wasm_refused: :refused_structure,
     payload_too_large: :refused_bounds,
     # --- claim / session identity ---
@@ -1548,7 +1561,8 @@ defmodule AshA2A.Semantic.Refusal do
       when is_atom(class) and is_atom(code) and is_atom(stage) do
     :crypto.hash(
       :sha256,
-      Atom.to_string(class) <> <<0>> <> :erlang.term_to_binary({code, stage, subject})
+      Atom.to_string(class) <>
+        <<0>> <> :erlang.term_to_binary({code, stage, subject}, [:deterministic])
     )
   end
 

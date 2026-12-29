@@ -303,7 +303,7 @@ defmodule AshA2A.Reconciliation do
              {:ok, final} <- classify_quiet(c, store, store_opts) do
           {:resolved, final}
         else
-          _ -> {:unresolved, c}
+          {:error, :receipt_store_unavailable} -> {:unresolved, c}
         end
 
       _unknown ->

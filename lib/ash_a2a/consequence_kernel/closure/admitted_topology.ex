@@ -4,9 +4,12 @@
 
 defmodule AshA2A.ConsequenceKernel.Closure.AdmittedTopology do
   @kernel_prefix "Elixir.AshA2A.ConsequenceKernel"
-  @spec admitted?(atom() | String.t(), atom()) :: boolean()
-  def admitted?(caller, kind) when kind in [:effect, :dynamic_effect, :dispatcher] do
-    String.starts_with?(to_string(caller), @kernel_prefix)
+  @spec admitted?(term(), term()) :: boolean()
+  def admitted?(caller, kind)
+      when (is_atom(caller) or is_binary(caller)) and
+             kind in [:effect, :dynamic_effect, :dispatcher] do
+    name = to_string(caller)
+    name == @kernel_prefix or String.starts_with?(name, @kernel_prefix <> ".")
   end
 
   def admitted?(_caller, :observe), do: true

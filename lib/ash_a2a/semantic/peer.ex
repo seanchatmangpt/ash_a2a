@@ -562,27 +562,35 @@ defmodule AshA2A.Semantic.Peer do
   """
   @spec envelope_from_artifact(AshA2A.Protocol.Artifact.t()) ::
           {:ok, Envelope.t()} | {:error, %{code: atom(), detail: String.t()}}
-  def envelope_from_artifact(%AshA2A.Protocol.Artifact{metadata: metadata}) do
+  def envelope_from_artifact(%AshA2A.Protocol.Artifact{metadata: metadata})
+      when is_map(metadata) do
     case Map.get(metadata, Extension.extension_key()) do
       %{} = payload ->
         Envelope.from_map(payload)
 
       _ ->
-        {:error,
-         %{
-           code: :profile_not_activated,
-           detail: "artifact metadata carries no `#{Extension.extension_key()}` payload"
-         }}
+        artifact_profile_not_activated()
     end
+  end
+
+  def envelope_from_artifact(%AshA2A.Protocol.Artifact{}) do
+    artifact_profile_not_activated()
+  end
+
+  defp artifact_profile_not_activated do
+    {:error,
+     %{
+       code: :profile_not_activated,
+       detail: "artifact metadata carries no `#{Extension.extension_key()}` payload"
+     }}
   end
 
   # Reconciled against the round-2-fixed `AshA2A.Semantic.Envelope` (which
   # dropped the earlier top-level `:claimed_graph_digest` field entirely --
   # RFC S11's real wire shape already carries the sender-claimed digest at
   # `graph.digest`, so there was never a need for a second field).
-  defp check_claimed_digest(%Envelope{graph: %{digest: nil}}, _digest), do: :ok
-
-  defp check_claimed_digest(%Envelope{graph: %{digest: claimed}}, digest) do
+  defp check_claimed_digest(%Envelope{graph: %{digest: claimed}}, digest)
+       when is_binary(claimed) and claimed != "" do
     if claimed == digest do
       :ok
     else
@@ -592,6 +600,14 @@ defmodule AshA2A.Semantic.Peer do
          detail: "sender claimed #{claimed}, this peer computed #{digest}"
        }}
     end
+  end
+
+  defp check_claimed_digest(%Envelope{}, digest) do
+    {:error,
+     %{
+       code: :semantic_digest_missing,
+       detail: "envelope graph carries no claimed digest; this peer computed #{digest}"
+     }}
   end
 
   # A `%AshA2A.Semantic.Refusal{}` carries its own S42 class; its terminal
@@ -642,27 +658,40 @@ defmodule AshA2A.Semantic.Peer do
 
     if grounded?,
       do: :ok,
-      else:
-        {:error,
-         %{
-           code: :provenance_missing,
-           detail: "provenance #{inspect(provenance)} does not say where the envelope came from"
-         }}
+      else: provenance_missing(provenance)
+  end
+
+  defp check_provenance(%Envelope{provenance: provenance}), do: provenance_missing(provenance)
+
+  defp provenance_missing(provenance) do
+    {:error,
+     %{
+       code: :provenance_missing,
+       detail: "provenance #{inspect(provenance)} does not say where the envelope came from"
+     }}
   end
 
   @consequence_bearing ["change", "external_do"]
+  @sufficient_authority_requirements ~w(delegated principal attested)
 
   defp check_authority_requirement(%Envelope{
          consequence_class: class,
-         authority_requirement: "none"
+         authority_requirement: requirement
+       })
+       when class in @consequence_bearing and requirement in @sufficient_authority_requirements,
+       do: :ok
+
+  defp check_authority_requirement(%Envelope{
+         consequence_class: class,
+         authority_requirement: requirement
        })
        when class in @consequence_bearing do
     {:error,
      %{
        code: :consequence_without_authority_requirement,
        detail:
-         "consequenceClass #{class} declares authorityRequirement none; a consequence " <>
-           "never has no authority requirement"
+         "consequenceClass #{class} declares authorityRequirement #{inspect(requirement)}; " <>
+           "a consequence requires one of #{inspect(@sufficient_authority_requirements)}"
      }}
   end
 
@@ -701,21 +730,10 @@ defmodule AshA2A.Semantic.Peer do
        when is_binary(receipt_id) and command != "" and is_binary(fp) do
     case store.fetch(AshA2A.Identity.command(command), store_opts) do
       {:ok, %AshA2A.Receipt{} = receipt} ->
-        cond do
-          AshA2A.Identity.external(receipt.receipt_id) != receipt_id ->
-            {:error,
-             "receipt #{receipt_id} is not the receipt this peer holds for command:#{command}"}
-
-          receipt.fingerprint != fp ->
-            {:error, "receipt #{receipt_id} fingerprint does not match this peer's receipt"}
-
-          Map.has_key?(reference, "status") and
-              reference["status"] != Atom.to_string(receipt.status) ->
-            {:error,
-             "receipt #{receipt_id} status #{inspect(reference["status"])} is not #{receipt.status}"}
-
-          true ->
-            :ok
+        with :ok <- verify_receipt_identity(receipt, receipt_id, command, fp),
+             {:ok, _binding_report} <- verify_receipt_binding(receipt, receipt_id),
+             :ok <- verify_receipt_status(receipt, receipt_id, reference) do
+          :ok
         end
 
       _ ->
@@ -732,6 +750,61 @@ defmodule AshA2A.Semantic.Peer do
        "{receiptId, commandId: \"command:...\", fingerprint} reference"}
   end
 
+  defp verify_receipt_identity(receipt, receipt_id, command, fp) do
+    cond do
+      AshA2A.Identity.external(receipt.receipt_id) != receipt_id ->
+        {:error,
+         "receipt #{receipt_id} is not the receipt this peer holds for command:#{command}"}
+
+      receipt.fingerprint != fp ->
+        {:error, "receipt #{receipt_id} fingerprint does not match this peer's receipt"}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp verify_receipt_binding(receipt, receipt_id) do
+    case AshA2A.Receipt.Binding.verify(receipt) do
+      {:ok, _report} = ok ->
+        ok
+
+      {:error, %{code: code, detail: detail}} ->
+        {:error,
+         "receipt #{receipt_id} binding verification failed (#{code}): #{inspect(detail, limit: 5)}"}
+
+      other ->
+        {:error,
+         "receipt #{receipt_id} binding verification failed: #{inspect(other, limit: 5)}"}
+    end
+  end
+
+  defp verify_receipt_status(receipt, receipt_id, reference) do
+    has_status? = Map.has_key?(reference, "status")
+    claimed_status = Map.get(reference, "status")
+
+    cond do
+      has_status? and
+          (not is_atom(receipt.status) or is_nil(receipt.status) or
+             claimed_status != Atom.to_string(receipt.status)) ->
+        {:error,
+         "receipt #{receipt_id} status #{inspect(claimed_status)} is not #{receipt.status}"}
+
+      receipt.terminal_status in [:executed, :reconciled] ->
+        :ok
+
+      has_status? and
+          ((receipt.status == :pending and receipt.terminal_status == nil) or
+             (receipt.status == :failed and receipt.terminal_status in [:failed, :refused]) or
+             (receipt.status == :unknown and receipt.terminal_status == :unknown_outcome)) ->
+        :ok
+
+      true ->
+        {:error,
+         "receipt #{receipt_id} terminal_status #{inspect(receipt.terminal_status)} is not executed or reconciled"}
+    end
+  end
+
   @doc false
   def __sa2a_refusal_codes__ do
     %{
@@ -743,6 +816,7 @@ defmodule AshA2A.Semantic.Peer do
       profile_not_advertised: :unsupported_profile,
       profile_not_negotiated: :unsupported_profile,
       unsupported_profile: :unsupported_profile,
+      semantic_digest_missing: :refused_identity,
       semantic_digest_mismatch: :refused_identity,
       semantic_shape_violation: :refused_shacl,
       semantic_replay_divergence: :refused_identity,

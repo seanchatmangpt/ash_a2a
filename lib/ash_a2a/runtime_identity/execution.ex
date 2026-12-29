@@ -42,6 +42,8 @@ defmodule AshA2A.RuntimeIdentity.Execution do
   `{:unobservable, detail}` -- never a guessed identity (§130).
   """
 
+  require Logger
+
   alias AshA2A.RuntimeIdentity
 
   @system_apps [:kernel, :stdlib, :erts, :logger, :compiler, :sasl]
@@ -73,18 +75,24 @@ defmodule AshA2A.RuntimeIdentity.Execution do
   end
 
   defp round(probe, traced, seen, engines, latency, n, max_rounds, leader) do
-    {_result, elapsed, events} = traced_run(traced, probe, :observe)
-    {found, expandable} = classify(events, seen, leader)
-    engines = Enum.uniq(engines ++ found)
-    latency = latency || elapsed
+    case traced_run(traced, probe, :observe) do
+      {:ok, {_result, elapsed, events}} ->
+        {found, expandable} = classify(events, seen, leader)
+        engines = Enum.uniq(engines ++ found)
+        latency = latency || elapsed
 
-    new = Enum.reject(expandable, &MapSet.member?(seen, &1))
+        new = Enum.reject(expandable, &MapSet.member?(seen, &1))
 
-    if new == [] or n >= max_rounds or MapSet.size(seen) >= @max_expanded do
-      finish(engines, n, MapSet.size(seen) - 1, latency)
-    else
-      seen = Enum.reduce(new, seen, &MapSet.put(&2, &1))
-      round(probe, traced ++ new, seen, engines, latency, n + 1, max_rounds, leader)
+        if new == [] or n >= max_rounds or MapSet.size(seen) >= @max_expanded or
+             Enum.any?(engines, &unobservable?/1) do
+          finish(engines, n, MapSet.size(seen) - 1, latency)
+        else
+          seen = Enum.reduce(new, seen, &MapSet.put(&2, &1))
+          round(probe, traced ++ new, seen, engines, latency, n + 1, max_rounds, leader)
+        end
+
+      {:unobservable, _detail} = unobservable ->
+        unobservable
     end
   end
 
@@ -117,7 +125,11 @@ defmodule AshA2A.RuntimeIdentity.Execution do
     do: is_nil(identity["executable_sha256"])
 
   defp unobservable?(%{"kind" => "beam_process"} = identity),
-    do: is_nil(identity["emulator_sha256"]) or is_nil(identity["engine_module"])
+    do:
+      is_nil(identity["emulator_sha256"]) or
+        is_nil(identity["engine_module"]) or
+        is_nil(identity["engine_module_md5"]) or
+        is_nil(identity["engine_native_sha256"])
 
   @doc "True when two engine sets share no engine identity."
   @spec disjoint?([map()], [map()]) :: boolean()
@@ -145,14 +157,20 @@ defmodule AshA2A.RuntimeIdentity.Execution do
   A process that exited before it could be sampled is counted in
   `"processes"` but not in `"sampled"`; its peak is not invented.
   """
-  @spec meter((-> result), keyword()) :: {result, map()} when result: var
+  @spec meter((-> result), keyword()) :: {result, map()} | {:unobservable, String.t()}
+        when result: var
   def meter(fun, opts \\ []) when is_function(fun, 0) do
     interval = Keyword.get(opts, :interval_ms, 25)
-    {result, elapsed, report} = traced_run([self()], fun, {:meter, interval})
 
-    case result do
-      {:ok, value} -> {value, Map.put(report, "wall_us", elapsed)}
-      {:raised, {kind, reason, stack}} -> :erlang.raise(kind, reason, stack)
+    case traced_run([self()], fun, {:meter, interval}) do
+      {:ok, {result, elapsed, report}} ->
+        case result do
+          {:ok, value} -> {value, Map.put(report, "wall_us", elapsed)}
+          {:raised, {kind, reason, stack}} -> :erlang.raise(kind, reason, stack)
+        end
+
+      {:unobservable, _detail} = unobservable ->
+        unobservable
     end
   end
 
@@ -160,7 +178,13 @@ defmodule AshA2A.RuntimeIdentity.Execution do
 
   defp traced_run(pids, fun, mode) do
     traced = Enum.filter(pids, &(node(&1) == node() and Process.alive?(&1)))
-    collector = spawn(fn -> collect(mode, initial_state(mode, traced)) end)
+    caller = self()
+
+    collector =
+      spawn(fn ->
+        Process.monitor(caller)
+        collect(mode, initial_state(mode, traced))
+      end)
     session = :trace.session_create(:ash_a2a_runtime_execution, collector, [])
 
     try do
@@ -186,21 +210,18 @@ defmodule AshA2A.RuntimeIdentity.Execution do
       ref = :trace.delivered(session, :all)
 
       receive do
-        {:trace_delivered, :all, ^ref} -> :ok
+        {:trace_delivered, :all, ^ref} ->
+          send(collector, {:finish, self()})
+
+          receive do
+            {:collected, ^collector, collected} -> {:ok, {result, elapsed, collected}}
+          after
+            60_000 -> {:unobservable, "trace collector timed out after 60000ms"}
+          end
       after
-        5_000 -> :ok
+        5_000 ->
+          {:unobservable, "trace delivery timed out after 5000ms"}
       end
-
-      send(collector, {:finish, self()})
-
-      collected =
-        receive do
-          {:collected, ^collector, collected} -> collected
-        after
-          60_000 -> if match?({:meter, _}, mode), do: %{}, else: []
-        end
-
-      {result, elapsed, collected}
     after
       :trace.session_destroy(session)
       Process.exit(collector, :kill)
@@ -221,6 +242,7 @@ defmodule AshA2A.RuntimeIdentity.Execution do
   defp collect(:observe, acc) do
     receive do
       {:finish, from} -> send(from, {:collected, self(), Enum.reverse(acc)})
+      {:DOWN, _ref, :process, _pid, _reason} -> :ok
       event -> collect(:observe, [event | acc])
     end
   end
@@ -229,6 +251,9 @@ defmodule AshA2A.RuntimeIdentity.Execution do
     receive do
       {:finish, from} ->
         send(from, {:collected, self(), meter_report(state)})
+
+      {:DOWN, _ref, :process, _pid, _reason} ->
+        :ok
 
       {:trace, _parent, :spawn, child, _mfa} when is_pid(child) ->
         collect(mode, %{state | traced: MapSet.put(state.traced, child)})
@@ -256,7 +281,14 @@ defmodule AshA2A.RuntimeIdentity.Execution do
 
       case {Port.info(port, :os_pid), executable_of(port, name)} do
         {{:os_pid, os_pid}, {path, sha}} when is_binary(sha) ->
-          sampler = spawn(fn -> sample_rss(os_pid, interval, nil, 0) end)
+          collector = self()
+
+          sampler =
+            spawn(fn ->
+              collector_ref = Process.monitor(collector)
+              sample_rss(os_pid, interval, nil, 0, collector_ref)
+            end)
+
           add_os(state, sha, path, sampler)
 
         {_, {path, sha}} when is_binary(sha) ->
@@ -310,38 +342,64 @@ defmodule AshA2A.RuntimeIdentity.Execution do
     %{state | os: Map.put(state.os, sha, entry)}
   end
 
-  defp sample_rss(os_pid, interval, peak, samples) do
+  defp sample_rss(os_pid, interval, peak, samples, collector_ref) do
     receive do
-      {:stop, from} -> send(from, {:peak, self(), peak, samples})
+      {:stop, from} ->
+        send(from, {:peak, self(), peak, samples})
+
+      {:DOWN, ^collector_ref, :process, _pid, _reason} ->
+        :ok
     after
       0 ->
         case rss_bytes(os_pid) do
           nil ->
             receive do
-              {:stop, from} -> send(from, {:peak, self(), peak, samples})
+              {:stop, from} ->
+                send(from, {:peak, self(), peak, samples})
+
+              {:DOWN, ^collector_ref, :process, _pid, _reason} ->
+                :ok
             end
 
           bytes ->
-            # SLEEP-CLASS: POLL-STEP (RSS sampler interval, stopped by message)
-            Process.sleep(interval)
-            sample_rss(os_pid, interval, max(peak || 0, bytes), samples + 1)
+            receive do
+              {:stop, from} ->
+                send(from, {:peak, self(), max(peak || 0, bytes), samples + 1})
+
+              {:DOWN, ^collector_ref, :process, _pid, _reason} ->
+                :ok
+            after
+              interval ->
+                sample_rss(os_pid, interval, max(peak || 0, bytes), samples + 1, collector_ref)
+            end
         end
     end
   end
 
   defp rss_bytes(os_pid) do
-    case System.cmd("ps", ["-o", "rss=", "-p", to_string(os_pid)], stderr_to_stdout: true) do
-      {out, 0} ->
+    case AshA2A.SafeExec.run(:ps, ["-o", "rss=", "-p", {:pid, os_pid}],
+           stderr_to_stdout: true
+         ) do
+      {:ok, %{output: out, exit: 0}} ->
         case Integer.parse(String.trim(out)) do
           {kb, ""} -> kb * 1024
           _ -> nil
         end
 
-      _ ->
+      {:ok, %{output: out, exit: code}} ->
+        trimmed = String.trim(out)
+
+        if trimmed != "" do
+          Logger.warning(
+            "RuntimeIdentity.Execution.rss_bytes/1: ps exited #{code} for pid #{os_pid}: #{trimmed}"
+          )
+        end
+
         nil
+
+      {:error, reason} ->
+        raise "AshA2A.SafeExec.run(:ps, ...) failed for pid #{inspect(os_pid)}: #{inspect(reason)}"
     end
-  rescue
-    _ -> nil
   end
 
   defp meter_report(state) do
@@ -351,12 +409,20 @@ defmodule AshA2A.RuntimeIdentity.Execution do
         peaks =
           entry.samplers
           |> Enum.map(fn sampler ->
+            ref = Process.monitor(sampler)
             send(sampler, {:stop, self()})
 
             receive do
-              {:peak, ^sampler, peak, samples} -> {peak, samples}
+              {:peak, ^sampler, peak, samples} ->
+                Process.demonitor(ref, [:flush])
+                {peak, samples}
+
+              {:DOWN, ^ref, :process, ^sampler, reason} ->
+                raise "RSS sampler crashed: #{inspect(reason)}"
             after
-              10_000 -> {nil, 0}
+              10_000 ->
+                Process.demonitor(ref, [:flush])
+                raise "RSS sampler timed out"
             end
           end)
           |> Enum.filter(fn {peak, _} -> is_integer(peak) end)
@@ -426,20 +492,33 @@ defmodule AshA2A.RuntimeIdentity.Execution do
       |> Enum.filter(&is_pid/1)
       |> Enum.reject(&(MapSet.member?(traced, &1) or &1 == leader))
       |> Enum.reduce({[], []}, fn pid, {engines, expand} ->
-        case local_identity(pid) do
-          nil ->
+        identity = RuntimeIdentity.observe_resource(pid)
+
+        cond do
+          engine?(identity) ->
+            {[identity | engines], expand}
+
+          system?(identity) and not is_nil(identity["emulator_sha256"]) ->
             {engines, expand}
 
-          identity ->
-            cond do
-              engine?(identity) -> {[identity | engines], expand}
-              system?(identity) -> {engines, expand}
-              true -> {engines, [pid | expand]}
-            end
+          is_nil(identity["emulator_sha256"]) or is_nil(identity["engine_module"]) or
+              is_nil(identity["engine_module_md5"]) ->
+            {[identity | engines], expand}
+
+          true ->
+            {engines, [pid | expand]}
         end
       end)
 
-    {Enum.uniq(port_engines ++ beam_engines), Enum.reverse(expandable)}
+    remote_engines =
+      for {:remote, target} <- recipients,
+          do: %{
+            "kind" => "beam_process",
+            "emulator_sha256" => nil,
+            "remote_target" => inspect(target)
+          }
+
+    {Enum.uniq(port_engines ++ beam_engines ++ remote_engines), Enum.reverse(expandable)}
   end
 
   defp resolve(to) when is_pid(to) or is_port(to), do: to
@@ -448,6 +527,7 @@ defmodule AshA2A.RuntimeIdentity.Execution do
     do: Process.whereis(name) || Port.list() |> find_named(name)
 
   defp resolve({name, node}) when is_atom(name) and node == node(), do: resolve(name)
+  defp resolve({name, node}) when is_atom(name) and is_atom(node), do: {:remote, {name, node}}
   defp resolve(_), do: nil
 
   defp find_named(ports, name),

@@ -10,15 +10,13 @@ defmodule Mix.Tasks.AshA2a.VerifyGraphlaw do
 
   Two independent checks, both real:
 
-    * **Content address.** Recompute the real SHA-256 (and, when a `b3sum`
-      executable is available, the real BLAKE3) of `priv/graphlaw/*.wasm` and
-      compare with `MANIFEST.json`. Also recompute the manifest's own
-      `content_digest` over its canonical serialization.
+    * **Content address.** Recompute the real SHA-256 and SHA-512 of
+      `priv/graphlaw/*.wasm` and compare with `MANIFEST.json`. Also recompute
+      the manifest's own `content_digest` over its canonical serialization.
     * **Execution.** Actually instantiate and run the artifact, and re-assert
       the same semantic properties the vendor task accepted it on: canonical
-      graph identity across prefix-label and triple-order permutation, a
-      different hash for a different graph, and `blake3_hex("abc")` matching
-      the published BLAKE3 test vector.
+      graph identity across prefix-label and triple-order permutation, and a
+      different hash for a different graph.
 
   A digest match alone is not acceptance. A file can hash correctly and still
   be a module that no longer runs, so this task refuses to pass on digests
@@ -104,10 +102,10 @@ defmodule Mix.Tasks.AshA2a.VerifyGraphlaw do
         Mix.shell().info("bytes       : OK #{result.bytes_actual}")
         Mix.shell().info("sha256      : OK #{result.sha256_actual}")
 
-        case result.blake3_status do
-          :match -> Mix.shell().info("blake3      : OK #{result.blake3_actual}")
-          :skipped -> Mix.shell().info("blake3      : SKIP (no b3sum executable on PATH)")
-          :unclaimed -> Mix.shell().info("blake3      : SKIP (manifest claims no blake3)")
+        case result.sha512_status do
+          :match -> Mix.shell().info("sha512      : OK #{result.sha512_actual}")
+          :missing -> Mix.shell().info("sha512      : SKIP (manifest claims no sha512)")
+          :mismatch -> Mix.shell().info("sha512      : MISMATCH #{result.sha512_actual}")
         end
 
       {:error, result} ->
@@ -116,8 +114,8 @@ defmodule Mix.Tasks.AshA2a.VerifyGraphlaw do
           bytes  claimed=#{inspect(result.bytes_claimed)} actual=#{result.bytes_actual}
           sha256 claimed=#{inspect(result.sha256_claimed)}
                  actual =#{result.sha256_actual}
-          blake3 claimed=#{inspect(result.blake3_claimed)}
-                 actual =#{inspect(result.blake3_actual)} (#{result.blake3_status})
+          sha512 claimed=#{inspect(result.sha512_claimed)}
+                 actual =#{result.sha512_actual} (#{result.sha512_status})
         The committed artifact no longer matches its manifest.
         """)
     end
@@ -183,7 +181,6 @@ defmodule Mix.Tasks.AshA2a.VerifyGraphlaw do
         Mix.shell().info("  graph_hash(base.ttl)      = #{probe.graph_hash_base}")
         Mix.shell().info("  canonical order invariant : PASS")
         Mix.shell().info("  distinct graph distinct   : PASS")
-        Mix.shell().info("  blake3_hex(\"abc\") vector  : PASS")
     end
   end
 end

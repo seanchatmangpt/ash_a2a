@@ -138,7 +138,14 @@ defmodule AshA2A.Authority.Decision do
         nil
     end
   rescue
-    _error -> nil
+    _error in [
+      ArgumentError,
+      UndefinedFunctionError,
+      FunctionClauseError,
+      KeyError,
+      Protocol.UndefinedError
+    ] ->
+      nil
   end
 
   defp build_envelope(%Command{} = command, consequence, attested, opts) do
@@ -163,6 +170,7 @@ defmodule AshA2A.Authority.Decision do
   defp authority_envelope(%Authority{} = authority) do
     %{
       "capability_id" => authority.capability_id,
+      "constraints" => authority.constraints,
       "expires_at" => authority.expires_at && DateTime.to_iso8601(authority.expires_at),
       "source" => to_string(authority.source),
       "subject" => Identity.external(authority.subject),
@@ -303,8 +311,58 @@ defmodule AshA2A.Authority.Decision do
   defp binds?(authority, envelope) do
     same?(Map.get(authority, "subject"), Map.get(envelope, "principal")) and
       same?(Map.get(authority, "capability_id"), Map.get(envelope, "capability_id")) and
-      not expired?(Map.get(authority, "expires_at"), Map.get(envelope, "evaluated_at"))
+      not expired?(Map.get(authority, "expires_at"), Map.get(envelope, "evaluated_at")) and
+      constraints_satisfied?(authority, envelope)
   end
+
+  # RFC-SA2A-004 S10: non-empty constraints must bind the decision via
+  # `AshA2A.Authority.constraints_satisfied?/2` and fail closed otherwise.
+  defp constraints_satisfied?(authority, envelope) do
+    case fetch_either(authority, "constraints", :constraints) do
+      :error ->
+        true
+
+      {:ok, constraints}
+      when is_map(constraints) and not is_struct(constraints) and map_size(constraints) == 0 ->
+        true
+
+      {:ok, constraints} when is_map(constraints) and not is_struct(constraints) ->
+        verify_constraints(constraints, envelope)
+
+      {:ok, _invalid} ->
+        false
+    end
+  end
+
+  defp verify_constraints(constraints, envelope) do
+    if Code.ensure_loaded?(Authority) and function_exported?(Authority, :constraints_satisfied?, 2) do
+      Authority.constraints_satisfied?(
+        struct(Authority, constraints: constraints),
+        envelope_command_view(envelope)
+      )
+    else
+      false
+    end
+  end
+
+  defp envelope_command_view(envelope) do
+    %{}
+    |> put_if_fetched(:input, fetch_either(envelope, "input", :input))
+    |> put_if_fetched(
+      :semantic_subject,
+      fetch_either(envelope, "semantic_subject", :semantic_subject)
+    )
+  end
+
+  defp fetch_either(map, string_key, atom_key) do
+    case Map.fetch(map, string_key) do
+      {:ok, _} = found -> found
+      :error -> Map.fetch(map, atom_key)
+    end
+  end
+
+  defp put_if_fetched(map, key, {:ok, value}), do: Map.put(map, key, value)
+  defp put_if_fetched(map, _key, :error), do: map
 
   # `nil == nil` is not a match; it is two absences. Both sides must really
   # be there before sameness means anything.
@@ -359,11 +417,18 @@ defmodule AshA2A.Authority.Decision do
   @spec canonical_json(term()) :: String.t()
   def canonical_json(value), do: IO.iodata_to_binary(encode(value))
 
-  defp encode(map) when is_map(map) do
-    inner =
+  defp encode(map) when is_map(map) and not is_struct(map) do
+    pairs =
       map
       |> Enum.map(fn {k, v} -> {to_string(k), v} end)
       |> Enum.sort_by(&elem(&1, 0))
+
+    if length(Enum.uniq_by(pairs, &elem(&1, 0))) != length(pairs) do
+      raise ArgumentError, "canonical_json/1 cannot encode map with duplicate stringified keys"
+    end
+
+    inner =
+      pairs
       |> Enum.map(fn {k, v} -> [JSON.encode!(k), ?:, encode(v)] end)
       |> Enum.intersperse(?,)
 
@@ -380,12 +445,12 @@ defmodule AshA2A.Authority.Decision do
   defp encode(value) when is_binary(value), do: JSON.encode!(value)
   defp encode(value) when is_atom(value), do: JSON.encode!(Atom.to_string(value))
 
-  @doc "SHA-256 hex of `canonical_json/1` -- a stable cross-host content address."
+  @doc "SHA-512 (128 lowercase hex) of `canonical_json/1` -- a stable cross-host content address."
   @spec digest(term()) :: String.t()
   def digest(value) do
     value
     |> canonical_json()
-    |> then(&:crypto.hash(:sha256, &1))
+    |> then(&:crypto.hash(:sha512, &1))
     |> Base.encode16(case: :lower)
   end
 end

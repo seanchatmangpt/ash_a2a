@@ -23,13 +23,13 @@ defmodule AshA2A.Evidence.Affidavit do
           {:ok, res}
 
         {:refused, ref} ->
-          {:error, {:refused_affidavit, ref}}
+          {:error, {:refused_affidavit, redact_refusal(ref)}}
 
         {:trap, trap} ->
-          {:error, {:affidavit_trap, trap}}
+          {:error, {:affidavit_trap, redact_refusal(trap)}}
 
         {:unsupported, unsup} ->
-          {:error, {:unsupported_affidavit, unsup}}
+          {:error, {:unsupported_affidavit, redact_refusal(unsup)}}
           # (the old bare `other` catch-all was dead: `AshAffidavit.call/1`'s
           # success type is exactly the four tagged tuples above)
       end
@@ -43,17 +43,20 @@ defmodule AshA2A.Evidence.Affidavit do
   def verify_receipt(receipt) do
     if available?() do
       case AshAffidavit.call(%{"op" => "verify", "receipt" => receipt}) do
-        {:ok, %{"accepted" => accepted}} ->
+        {:ok, %{"accepted" => accepted}} when is_boolean(accepted) ->
           {:ok, accepted}
 
+        {:ok, _other} ->
+          {:error, :malformed_affidavit_response}
+
         {:refused, ref} ->
-          {:error, {:refused_affidavit, ref}}
+          {:error, {:refused_affidavit, redact_refusal(ref)}}
 
         {:trap, trap} ->
-          {:error, {:affidavit_trap, trap}}
+          {:error, {:affidavit_trap, redact_refusal(trap)}}
 
         {:unsupported, unsup} ->
-          {:error, {:unsupported_affidavit, unsup}}
+          {:error, {:unsupported_affidavit, redact_refusal(unsup)}}
           # (same dead `other` catch-all as `assemble_receipt/1` above)
       end
     else
@@ -67,12 +70,15 @@ defmodule AshA2A.Evidence.Affidavit do
     if available?() do
       case AshAffidavit.call(%{"op" => "conform", "model" => model, "trace" => trace}) do
         {:ok, res} -> {:ok, res}
-        {:refused, ref} -> {:error, {:refused_affidavit, ref}}
-        {:trap, trap} -> {:error, {:affidavit_trap, trap}}
-        {:unsupported, unsup} -> {:error, {:unsupported_affidavit, unsup}}
+        {:refused, ref} -> {:error, {:refused_affidavit, redact_refusal(ref)}}
+        {:trap, trap} -> {:error, {:affidavit_trap, redact_refusal(trap)}}
+        {:unsupported, unsup} -> {:error, {:unsupported_affidavit, redact_refusal(unsup)}}
       end
     else
       {:error, :ash_affidavit_unavailable}
     end
   end
+
+  defp redact_refusal(%{code: code, class: class}), do: %{code: code, class: class}
+  defp redact_refusal(_other), do: %{code: :unknown, class: :unknown}
 end

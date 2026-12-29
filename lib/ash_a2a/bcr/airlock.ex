@@ -130,10 +130,10 @@ defmodule AshA2A.BCR.Airlock do
   def park_once(park_state, request) when is_map(park_state) and is_map(request) do
     key = Map.get(request, :counterparty)
 
-    if Map.has_key?(park_state, key) do
-      {:error, :bcr_e007}
-    else
+    if non_empty_binary?(key) and not Map.has_key?(park_state, key) do
       {:ok, Map.put(park_state, key, %{outcome: :attached_parked, refusal: :bcr_e007, notices: 1, retries: 0})}
+    else
+      {:error, :bcr_e007}
     end
   end
 
@@ -151,7 +151,7 @@ defmodule AshA2A.BCR.Airlock do
   addressed to the delivery's exact `:target`, (2) unexpired against the
   INJECTED integer `opts[:now]` (`now < expires_at`, both exact integers —
   the wall clock is never read), and (3) carrying a well-formed
-  `:token_ni` canonical `ni:///sha-512;` digest when one is present.
+  `:token_ni` canonical `ni:///sha-512;` digest.
 
   Every other shape refuses `{:error, :bcr_e008}` — zero bytes sent. A
   float anywhere in the delivery or token is a typed `BCR-E012` precision
@@ -184,7 +184,7 @@ defmodule AshA2A.BCR.Airlock do
       not is_map(token) ->
         {:error, :bcr_e008}
 
-      Map.get(token, :target) != Map.get(delivery, :target) ->
+      not valid_warm_intro_target?(token, delivery) ->
         {:error, :bcr_e008}
 
       not is_integer(now) or not is_integer(Map.get(token, :expires_at)) or now >= Map.get(token, :expires_at) ->
@@ -198,12 +198,15 @@ defmodule AshA2A.BCR.Airlock do
     end
   end
 
-  # A present :token_ni must decode as a canonical 86-char unpadded
-  # Base64url ni:///sha-512; digest (RFC 6920) via DigestCanon.
+  # :token_ni must be present as a binary and decode as a canonical 86-char
+  # unpadded Base64url ni:///sha-512; digest (RFC 6920) via DigestCanon.
   defp malformed_token_digest?(token) do
     case Map.get(token, :token_ni) do
-      nil -> false
-      ni -> not match?({:ok, <<_::size(512)>>}, DigestCanon.decode(ni))
+      ni when is_binary(ni) ->
+        not match?({:ok, <<_::size(512)>>}, DigestCanon.decode(ni))
+
+      _other ->
+        true
     end
   end
 
@@ -235,7 +238,7 @@ defmodule AshA2A.BCR.Airlock do
       ReceiptSeal.contains_float?(delta) ->
         {:error, :bcr_e012}
 
-      Map.get(delta, :assurance_tier) == @shadow_tier or Map.get(delta, :sovereign_authority) == false ->
+      Map.get(delta, :assurance_tier) == @shadow_tier or Map.get(delta, :sovereign_authority) !== true ->
         {:error, :bcr_e025}
 
       true ->
@@ -302,6 +305,18 @@ defmodule AshA2A.BCR.Airlock do
   # ----------------------------------------------------------------------------
 
   defp already_parked?(park_state, request) do
-    Map.has_key?(park_state, Map.get(request, :counterparty))
+    key = Map.get(request, :counterparty)
+    non_empty_binary?(key) and Map.has_key?(park_state, key)
   end
+
+  defp valid_warm_intro_target?(token, delivery) do
+    token_target = Map.get(token, :target)
+    delivery_target = Map.get(delivery, :target)
+
+    non_empty_binary?(token_target) and non_empty_binary?(delivery_target) and
+      token_target == delivery_target
+  end
+
+  defp non_empty_binary?(value) when is_binary(value) and byte_size(value) > 0, do: true
+  defp non_empty_binary?(_value), do: false
 end

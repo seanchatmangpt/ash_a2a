@@ -4,11 +4,13 @@
 
 defmodule AshA2A.ConsequenceKernel.PreparedEffectStore.AuthenticatedRecord do
   alias AshA2A.ConsequenceKernel.{KeyCustody, PreparedRecordCodec}
+  alias AshA2A.ConsequenceKernel.Runtime.PreparedDigest
 
   def seal(prepared, provider, opts) do
-    with {:ok, bytes} <- PreparedRecordCodec.encode(prepared),
+    with {:ok, digest} <- PreparedDigest.fetch(prepared),
+         {:ok, bytes} <- PreparedRecordCodec.encode(prepared),
          {:ok, tag} <- KeyCustody.mac(provider, bytes, opts) do
-      {:ok, %{bytes: bytes, tag: tag, digest: prepared.prepared_digest, state: :prepared}}
+      {:ok, %{bytes: bytes, tag: tag, digest: digest, state: :prepared}}
     end
   end
 

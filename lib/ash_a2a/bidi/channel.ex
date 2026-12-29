@@ -110,23 +110,12 @@ defmodule AshA2A.Bidi.Channel do
         result =
           try do
             case GenServer.call(pid, {:bidi_cancel, req}) do
-              :cancelled ->
-                :timeout
-
-              :not_waiting ->
-                receive do
-                  {:bidi_input, ^req, msg} -> msg
-                after
-                  0 -> :timeout
-                end
+              :cancelled -> :timeout
+              :not_waiting -> drain_pull_reply(req, :timeout)
             end
           catch
-            :exit, _reason ->
-              receive do
-                {:bidi_input, ^req, msg} -> msg
-              after
-                0 -> :eof
-              end
+            :exit, {:timeout, _} -> drain_pull_reply(req, :timeout)
+            :exit, _reason -> drain_pull_reply(req, :eof)
           end
 
         Process.demonitor(mref, [:flush])
@@ -284,4 +273,12 @@ defmodule AshA2A.Bidi.Channel do
 
   defp demonitor_waiter(nil), do: :ok
   defp demonitor_waiter(mref), do: Process.demonitor(mref, [:flush])
+
+  defp drain_pull_reply(req, default) do
+    receive do
+      {:bidi_input, ^req, msg} -> msg
+    after
+      0 -> default
+    end
+  end
 end

@@ -98,10 +98,16 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.Memory do
   def fetch_effect(pid, id),
     do:
       Agent.get(pid, fn s ->
-        with {:ok, cid} <- Map.fetch(s.effects, id),
-             {:ok, c} <- Map.fetch(s.claims, cid),
-             do: {:ok, c},
-             else: (_ -> :not_found)
+        case Map.fetch(s.effects, id) do
+          {:ok, cid} ->
+            case Map.fetch(s.claims, cid) do
+              {:ok, c} -> {:ok, c}
+              :error -> :not_found
+            end
+
+          :error ->
+            :not_found
+        end
       end)
 
   @doc false
@@ -110,12 +116,22 @@ defmodule AshA2A.ConsequenceKernel.EffectClaimStore.Memory do
   def transition(pid, id, from, to),
     do:
       Agent.get_and_update(pid, fn s ->
-        with {:ok, c} <- Map.fetch(s.claims, id),
-             true <- c.state == from,
-             :ok <- ClaimTransition.admit(from, to) do
-          {:ok, put_in(s, [:claims, id], %{c | state: to})}
-        else
-          _ -> {{:error, :effect_claim_transition_refused}, s}
+        case Map.fetch(s.claims, id) do
+          {:ok, c} ->
+            if c.state == from do
+              case ClaimTransition.admit(from, to) do
+                :ok ->
+                  {:ok, put_in(s, [:claims, id], %{c | state: to})}
+
+                {:error, :effect_claim_transition_refused} ->
+                  {{:error, :effect_claim_transition_refused}, s}
+              end
+            else
+              {{:error, :effect_claim_transition_refused}, s}
+            end
+
+          :error ->
+            {{:error, :effect_claim_transition_refused}, s}
         end
       end)
 

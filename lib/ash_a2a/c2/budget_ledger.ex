@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.C2.BudgetLedger do
-  def allocate(%{remaining: r} = b, n) when is_number(n) and n >= 0 and n <= r,
+  def allocate(%{remaining: r} = b, n) when is_integer(n) and n >= 0 and n <= r,
     do: {:ok, %{b | remaining: r - n}, %{limit: n, remaining: n}}
 
   def allocate(_, _), do: {:error, :budget_exceeded}

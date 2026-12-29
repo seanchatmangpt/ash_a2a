@@ -139,16 +139,46 @@ defmodule AshA2A.Email.Dkim do
   defp from_domain(headers) do
     case Enum.filter(headers, fn {n, _} -> String.downcase(n) == "from" end) do
       [{_, value}] ->
-        case Regex.scan(~r/@([A-Za-z0-9.\-]+)/, value) do
-          [] -> {:error, :from_misaligned}
-          matches -> {:ok, matches |> List.last() |> List.last() |> String.downcase()}
-        end
+        extract_single_from_domain(value)
 
       [] ->
         {:error, :from_not_signed}
 
       _ ->
         {:error, :multiple_from}
+    end
+  end
+
+  defp extract_single_from_domain(value) do
+    angle_addrs = Regex.scan(~r/<([^<>\s]+@[^<>\s]+)>/, value)
+    bare_addrs = Regex.scan(~r/([^\s<>,;"]+@[^\s<>,;"]+)/, value)
+    domains = Regex.scan(~r/@([A-Za-z0-9.\-]+)/, value)
+
+    case {angle_addrs, bare_addrs, domains} do
+      {[[_, addr]], [[_, addr]], [[_, domain]]} ->
+        verify_single_domain(addr, domain)
+
+      {[[_, addr]], [], [[_, domain]]} ->
+        verify_single_domain(addr, domain)
+
+      {[], [[_, addr]], [[_, domain]]} ->
+        verify_single_domain(addr, domain)
+
+      {a, b, []} when length(a) <= 1 and length(b) <= 1 ->
+        {:error, :from_misaligned}
+
+      {[], [], [[_, _domain]]} ->
+        {:error, :from_misaligned}
+
+      _ ->
+        {:error, :multiple_from}
+    end
+  end
+
+  defp verify_single_domain(addr, domain) do
+    case String.split(addr, "@") do
+      [_local, ^domain] -> {:ok, String.downcase(domain)}
+      _ -> {:error, :from_misaligned}
     end
   end
 
@@ -345,7 +375,7 @@ defmodule AshA2A.Email.Dkim do
              {:ok, key} <- der_to_rsa(der) do
           check_size(key)
         else
-          _ -> {:error, :bad_key}
+          :error -> {:error, :bad_key}
         end
     end
   end

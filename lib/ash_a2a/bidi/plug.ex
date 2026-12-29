@@ -121,8 +121,8 @@ defmodule AshA2A.Bidi.Plug do
                   send_json(conn, id, Response.error(id, bidi_closed_error()))
               end
 
-            {:error, reason} ->
-              send_json(conn, id, Response.error(id, Error.invalid_params(inspect(reason))))
+            {:error, _reason} ->
+              send_json(conn, id, Response.error(id, Error.invalid_params("invalid message")))
           end
       end
     else
@@ -237,8 +237,8 @@ defmodule AshA2A.Bidi.Plug do
       {:more, _partial, conn} ->
         {:error, Error.parse_error("Body too large"), conn}
 
-      {:error, reason} ->
-        {:error, Error.internal_error(inspect(reason)), conn}
+      {:error, _reason} ->
+        {:error, Error.internal_error("failed to read request body"), conn}
     end
   end
 

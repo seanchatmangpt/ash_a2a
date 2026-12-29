@@ -24,7 +24,7 @@ defmodule AshA2A.ConsequenceKernel.Receipt do
       "authority_epoch" => p.authority_epoch
     }
 
-    with {:ok, d} <- AshA2A.Identity.Canonical.digest(body),
+    with {:ok, d} <- AshA2A.Identity.Canonical.digest_sha512(body),
          do:
            {:ok,
             struct!(__MODULE__,

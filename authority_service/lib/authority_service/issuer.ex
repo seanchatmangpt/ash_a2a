@@ -4,7 +4,7 @@ defmodule AuthorityService.Issuer do
 
   `issue/3` takes a decoded wire request (string keys):
 
-      %{"effect" => b64url canonical bytes, "effect_digest" => "sha256:..", "audience" =>
+      %{"effect" => b64url canonical bytes, "effect_digest" => "sha512:..", "audience" =>
         actuator id, "generation" => n, "approvals" => [%{"envelope" => map, "message" => b64url}]}
 
   and returns `{:ok, %{"envelope", "message"}}` (an ActuationCertificate in the SA2A signed
@@ -25,6 +25,43 @@ defmodule AuthorityService.Issuer do
   alias Sa2aCrypto.{Envelope, SignedMessage}
 
   @max_effect_bytes 16_384
+
+  @channel_error_codes %{
+    no_response: :channel_no_response,
+    timeout: :channel_timeout,
+    unavailable: :channel_unavailable,
+    rejected: :channel_rejected,
+    declined: :channel_declined,
+    denied: :channel_denied,
+    error: :channel_error
+  }
+
+  @approval_standing_errors %{
+    malformed_envelope: :approval_malformed_envelope,
+    unsupported_algorithm: :approval_unsupported_algorithm,
+    unsupported_suite: :approval_unsupported_suite,
+    profile_mismatch: :approval_profile_mismatch,
+    profile_downgrade: :approval_profile_downgrade,
+    unknown_kid: :approval_unknown_kid,
+    key_pre_activation: :approval_key_pre_activation,
+    key_suspended: :approval_key_suspended,
+    key_deactivated: :approval_key_deactivated,
+    key_compromised: :approval_key_compromised,
+    key_destroyed: :approval_key_destroyed,
+    key_expired: :approval_key_expired,
+    alg_mismatch: :approval_alg_mismatch,
+    kid_key_mismatch: :approval_kid_key_mismatch,
+    bad_key: :approval_bad_key,
+    audience_required: :approval_audience_required,
+    wrong_audience: :approval_wrong_audience,
+    not_yet_valid: :approval_not_yet_valid,
+    expired: :approval_expired,
+    bad_domain: :approval_bad_domain,
+    malformed_message: :approval_malformed_message,
+    message_envelope_mismatch: :approval_message_envelope_mismatch,
+    digest_mismatch: :approval_digest_mismatch,
+    bad_signature: :approval_bad_signature
+  }
 
   def start_link(opts) do
     config = Keyword.fetch!(opts, :config)
@@ -53,7 +90,9 @@ defmodule AuthorityService.Issuer do
   actuator's key set is not widened. Returns `{:error, :malformed_certificate}` or
   `{:error, :envelope_message_mismatch}` on any inconsistency.
   """
-  @spec to_actuator_certificate(map()) :: {:ok, map()} | {:error, atom()}
+  @spec to_actuator_certificate(map()) ::
+          {:ok, map()}
+          | {:error, atom() | {:malformed_certificate_exception, module(), String.t()}}
   def to_actuator_certificate(%{"envelope" => env, "message" => msg})
       when is_map(env) and is_binary(msg) do
     with {:ok, envelope} <- Envelope.decode(Jcs.encode(env)) |> tag(:malformed_certificate),
@@ -85,7 +124,11 @@ defmodule AuthorityService.Issuer do
        }}
     end
   rescue
-    _ -> {:error, :malformed_certificate}
+    _e in [ArgumentError, UnicodeConversionError] ->
+      {:error, :malformed_certificate}
+
+    e ->
+      {:error, {:malformed_certificate_exception, e.__struct__, Exception.message(e)}}
   end
 
   def to_actuator_certificate(_), do: {:error, :malformed_certificate}
@@ -202,12 +245,6 @@ defmodule AuthorityService.Issuer do
          approvals: approvals,
          window: window
        }}
-    else
-      {:error, code} when code in [:audience_not_registered, :audience_unconfigured] ->
-        {:error, code}
-
-      _ ->
-        {:error, :malformed_request}
     end
   end
 
@@ -372,7 +409,8 @@ defmodule AuthorityService.Issuer do
             {:cont, take({:ok, %{envelope: env, message: bytes}}, acc, ctx)}
 
           {:error, code} ->
-            {:cont, %{acc | detail: [:"channel_#{code}" | acc.detail]}}
+            {:cont,
+             %{acc | detail: [Map.get(@channel_error_codes, code, :channel_error) | acc.detail]}}
         end
       end
     end)
@@ -420,7 +458,7 @@ defmodule AuthorityService.Issuer do
 
     case result do
       {:valid, s} -> {:ok, s}
-      {:invalid, code} -> {:error, :"approval_#{code}"}
+      {:invalid, code} -> {:error, Map.get(@approval_standing_errors, code, :approval_invalid)}
     end
   end
 

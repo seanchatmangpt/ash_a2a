@@ -89,9 +89,11 @@ defmodule AshA2A.Semantic.LogicClosure do
   @setup_fuel 50_000_000_000
 
   @hook_namespaces [
-    "http://seanchatmangpt.github.io/praxis/kh#",
-    "http://seanchatmangpt.github.io/praxis/hook#"
+    "urn:praxis:kh:",
+    "urn:praxis:hook:"
   ]
+
+  @witness_injection_tokens ["=>", "<=", "{", "}"]
 
   defmodule Program do
     @moduledoc "A fact graph (plain Turtle) plus the N3 rule document to close it under."
@@ -137,6 +139,7 @@ defmodule AshA2A.Semantic.LogicClosure do
     refused_rule_not_function_free: :refused_rule,
     refused_unadmitted_builtin: :refused_namespace,
     refused_hook_in_rule_document: :refused_namespace,
+    refused_invalid_rule_document: :refused_structure,
     refused_engine_unavailable: :blocked_resource,
     refused_engine_import_surface: :refused_meta_rigor,
     refused_closure_bound_exceeded: :refused_bounds,
@@ -152,6 +155,14 @@ defmodule AshA2A.Semantic.LogicClosure do
 
   @doc false
   def __sa2a_refusal_codes__, do: @refusal_codes
+
+  @rule_shape_refusal_codes %{
+    rule_document_unclassifiable: :refused_rule_document_unclassifiable,
+    rule_not_range_restricted: :refused_rule_not_range_restricted,
+    rule_not_function_free: :refused_rule_not_function_free,
+    unadmitted_builtin: :refused_unadmitted_builtin,
+    hook_in_rule_document: :refused_hook_in_rule_document
+  }
 
   @doc "sha256 hex of the exact rule-document bytes: the rule identity admission is keyed on."
   @spec rules_digest(String.t()) :: String.t()
@@ -216,10 +227,8 @@ defmodule AshA2A.Semantic.LogicClosure do
         facts_digest: closure.facts_digest
       }
 
-      query = program.rules <> "\n{ " <> witness <> " } => false .\n"
-
       result =
-        with :ok <- witness_shape(witness, query),
+        with {:ok, query} <- witness_shape(program.rules, witness),
              {:ok, run} <- engine(program.facts <> "\n" <> query, program.facts, opts, base) do
           {:ok, run.denial_count > closure.denial_count}
         end
@@ -306,9 +315,9 @@ defmodule AshA2A.Semantic.LogicClosure do
   end
 
   defp rule_identity(digest, opts, base) do
-    admitted = opts |> Keyword.get(:admitted_rules, []) |> MapSet.new()
+    admitted = Keyword.get(opts, :admitted_rules, [])
 
-    if MapSet.member?(admitted, digest) do
+    if admitted_rule?(admitted, digest) do
       decision(:rule_identity, :admitted, nil, base)
       :ok
     else
@@ -318,6 +327,10 @@ defmodule AshA2A.Semantic.LogicClosure do
     end
   end
 
+  defp admitted_rule?(%MapSet{} = set, digest), do: MapSet.member?(set, digest)
+  defp admitted_rule?(rules, digest) when is_list(rules), do: digest in rules
+  defp admitted_rule?(_non_list, _digest), do: false
+
   defp rule_shape(rules, base) do
     case RuleDocument.check(rules) do
       {:ok, analysis} ->
@@ -325,11 +338,34 @@ defmodule AshA2A.Semantic.LogicClosure do
         {:ok, analysis}
 
       {:error, %{code: code, reason: reason}} ->
-        refuse(:rule_shape, :"refused_#{code}", base, reason: reason)
+        refuse_code = Map.get(@rule_shape_refusal_codes, code, :refused_invalid_rule_document)
+        refuse(:rule_shape, refuse_code, base, reason: reason)
     end
   end
 
-  defp witness_shape(witness, query) do
+  defp witness_shape(rules, witness) do
+    with :ok <- check_witness_tokens(witness),
+         query = rules <> "\n{ " <> witness <> " } => false .\n",
+         :ok <- check_witness_rule_shape(witness, query) do
+      {:ok, query}
+    end
+  end
+
+  defp check_witness_tokens(witness) do
+    case Enum.find(@witness_injection_tokens, &String.contains?(witness, &1)) do
+      nil ->
+        :ok
+
+      token ->
+        {:error,
+         %{
+           code: :refused_entailment_witness,
+           reason: "witness contains rule-injection token #{diag_inspect(token)}"
+         }}
+    end
+  end
+
+  defp check_witness_rule_shape(witness, query) do
     with {:ok, _} <- RuleDocument.check(query),
          true <- String.contains?(witness, "?") do
       :ok
@@ -344,11 +380,14 @@ defmodule AshA2A.Semantic.LogicClosure do
   end
 
   defp replay_subject(%Closure{} = closure, %Program{} = program) do
+    facts_hash = canonical_hash(program.facts)
+
     cond do
       rules_digest(program.rules) != closure.rules_digest ->
         {:error, %{code: :refused_replay_subject_mismatch, field: :rules_digest}}
 
-      canonical_hash(program.facts) != closure.facts_canonical_hash ->
+      not is_binary(closure.facts_canonical_hash) or not is_binary(facts_hash) or
+        byte_size(facts_hash) == 0 or facts_hash != closure.facts_canonical_hash ->
         {:error, %{code: :refused_replay_subject_mismatch, field: :facts_canonical_hash}}
 
       true ->
@@ -359,33 +398,58 @@ defmodule AshA2A.Semantic.LogicClosure do
   # --- engine ---------------------------------------------------------------
 
   defp engine(document, facts, opts, base) do
-    budget = Keyword.get(opts, :fuel, @default_fuel)
+    case validate_bounds(opts) do
+      {:error, bound, reason, metrics} ->
+        refuse_engine(:bound_exceeded, :refused_closure_bound_exceeded, metrics, base,
+          bound: bound,
+          reason: reason
+        )
 
-    session_opts = [
-      wasm_path: Keyword.get(opts, :wasm_path, GraphLaw.wasm_path()),
-      fuel: @setup_fuel,
-      memory_limit_bytes: Keyword.get(opts, :memory_limit_bytes, @default_memory_limit),
-      call_timeout_ms: Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+      {:ok, bounds, metrics} ->
+        session_opts = [
+          wasm_path: Keyword.get(opts, :wasm_path, GraphLaw.wasm_path()),
+          fuel: @setup_fuel,
+          memory_limit_bytes: bounds.memory_limit_bytes,
+          call_timeout_ms: bounds.timeout_ms
+        ]
+
+        case WasmexSession.open(session_opts) do
+          {:ok, %{session: session, wasm_digest: wasm_digest}} ->
+            try do
+              metrics = Map.merge(metrics, %{wasm_digest: wasm_digest})
+              run_session(session, document, facts, bounds.fuel, metrics, base)
+            after
+              WasmexSession.close(session)
+            end
+
+          {:error, reason} ->
+            refuse_engine(:unavailable, :refused_engine_unavailable, metrics, base,
+              reason: diag_inspect(reason)
+            )
+        end
+    end
+  end
+
+  defp validate_bounds(opts) do
+    budget = Keyword.get(opts, :fuel, @default_fuel)
+    memory_limit = Keyword.get(opts, :memory_limit_bytes, @default_memory_limit)
+    timeout_ms = Keyword.get(opts, :timeout_ms, @default_timeout_ms)
+
+    bounds = [
+      {:fuel, budget, :fuel},
+      {:memory_limit_bytes, memory_limit, :memory},
+      {:timeout_ms, timeout_ms, :wall_clock}
     ]
 
-    metrics = %{
-      fuel_budget: budget,
-      memory_limit_bytes: Keyword.fetch!(session_opts, :memory_limit_bytes)
-    }
+    metrics = %{fuel_budget: budget, memory_limit_bytes: memory_limit}
 
-    case WasmexSession.open(session_opts) do
-      {:ok, %{session: session, wasm_digest: wasm_digest}} ->
-        try do
-          metrics = Map.merge(metrics, %{wasm_digest: wasm_digest})
-          run_session(session, document, facts, budget, metrics, base)
-        after
-          WasmexSession.close(session)
-        end
+    case Enum.find(bounds, fn {_key, val, _bound} -> not (is_integer(val) and val > 0) end) do
+      nil ->
+        {:ok, %{fuel: budget, memory_limit_bytes: memory_limit, timeout_ms: timeout_ms}, metrics}
 
-      {:error, reason} ->
-        refuse_engine(:unavailable, :refused_engine_unavailable, metrics, base,
-          reason: inspect(reason)
-        )
+      {key, val, bound} ->
+        {:error, bound, "invalid #{key} bound #{diag_inspect(val)}; expected a positive integer",
+         metrics}
     end
   end
 
@@ -418,7 +482,8 @@ defmodule AshA2A.Semantic.LogicClosure do
 
   defp pinned_surface(:unpinned, session, metrics, base) do
     refuse_engine(:refused, :refused_engine_import_surface, metrics, base,
-      reason: "module imports #{inspect(session.module_imports)} are not the pinned host surface"
+      reason:
+        "module imports #{diag_inspect(session.module_imports)} are not the pinned host surface"
     )
   end
 
@@ -428,7 +493,7 @@ defmodule AshA2A.Semantic.LogicClosure do
         {:ok, hash}
 
       other ->
-        refuse_engine(:trapped, :refused_engine_trap, metrics, base, reason: inspect(other))
+        refuse_engine(:trapped, :refused_engine_trap, metrics, base, reason: diag_inspect(other))
     end
   end
 
@@ -436,7 +501,7 @@ defmodule AshA2A.Semantic.LogicClosure do
   # of the ABI setup calls that share its fuel (`:error`, a MatchError text).
   defp interpret({:error, %{} = error}, _facts_hash, remaining, metrics, base)
        when is_map_key(error, :reason) or is_map_key(error, :error) do
-    text = to_string(Map.get(error, :reason) || Map.get(error, :error))
+    text = format_reason(Map.get(error, :reason) || Map.get(error, :error))
 
     cond do
       remaining == 0 or text =~ "fuel" ->
@@ -461,12 +526,12 @@ defmodule AshA2A.Semantic.LogicClosure do
         )
 
       true ->
-        refuse_engine(:trapped, :refused_engine_trap, metrics, base, reason: inspect(error))
+        refuse_engine(:trapped, :refused_engine_trap, metrics, base, reason: diag_inspect(error))
     end
   end
 
   defp interpret({:error, error}, _facts_hash, _remaining, metrics, base),
-    do: refuse_engine(:trapped, :refused_engine_trap, metrics, base, reason: inspect(error))
+    do: refuse_engine(:trapped, :refused_engine_trap, metrics, base, reason: diag_inspect(error))
 
   defp interpret({:ok, raw}, facts_hash, _remaining, metrics, base) do
     with {:ok, report} <- decode(raw, metrics, base) do
@@ -483,6 +548,9 @@ defmodule AshA2A.Semantic.LogicClosure do
           replay_status: replay["status"]
         })
 
+      first = replay["first_hash"]
+      second = replay["second_hash"]
+
       cond do
         report["graph_hash"] != facts_hash ->
           refuse_engine(:refused, :refused_engine_fidelity, metrics, base,
@@ -490,16 +558,21 @@ defmodule AshA2A.Semantic.LogicClosure do
               "engine read the program's facts as #{report["graph_hash"]}, the fact graph alone as #{facts_hash}"
           )
 
-        replay["status"] != "ADMITTED" or replay["first_hash"] != replay["second_hash"] ->
+        replay["status"] != "ADMITTED" or
+            not (is_binary(first) and byte_size(first) > 0 and first == second) ->
           refuse_engine(:refused, :refused_closure_replay_divergence, metrics, base,
-            reason: "engine replay #{inspect(replay)}"
+            reason: "engine replay #{diag_inspect(replay)}"
           )
 
         datalog["status"] != "ADMITTED" or not is_integer(datalog["triples_out"]) ->
-          refuse_engine(:refused, :refused_rule_closure, metrics, base, reason: inspect(datalog))
+          refuse_engine(:refused, :refused_rule_closure, metrics, base,
+            reason: diag_inspect(datalog)
+          )
 
         not is_integer(denial["triples_out"]) or denial["status"] not in ["ADMITTED", "REFUSED"] ->
-          refuse_engine(:refused, :refused_rule_closure, metrics, base, reason: inspect(denial))
+          refuse_engine(:refused, :refused_rule_closure, metrics, base,
+            reason: diag_inspect(denial)
+          )
 
         true ->
           emit(:engine, Map.merge(base, Map.merge(metrics, %{outcome: :completed, code: nil})))
@@ -517,7 +590,7 @@ defmodule AshA2A.Semantic.LogicClosure do
         {:ok, report}
 
       other ->
-        refuse_engine(:trapped, :refused_engine_trap, metrics, base, reason: inspect(other))
+        refuse_engine(:trapped, :refused_engine_trap, metrics, base, reason: diag_inspect(other))
     end
   end
 
@@ -631,6 +704,11 @@ defmodule AshA2A.Semantic.LogicClosure do
 
   defp error_code({:error, %{code: code}}), do: code
   defp error_code(_), do: nil
+
+  defp format_reason(reason) when is_binary(reason), do: reason
+  defp format_reason(reason), do: diag_inspect(reason)
+
+  defp diag_inspect(term), do: inspect(term, limit: 10, printable_limit: 256)
 
   defp new_id(prefix),
     do: prefix <> "-" <> (:crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower))

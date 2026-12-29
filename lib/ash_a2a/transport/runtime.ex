@@ -124,8 +124,11 @@ defmodule AshA2A.Transport.Runtime do
   @spec owner(AshA2A.Protocol.Task.t()) :: Principal.key()
   def owner(%AshA2A.Protocol.Task{metadata: metadata}) when is_map(metadata) do
     case Map.get(metadata, @owner_key) do
-      key when is_binary(key) -> key
-      _ -> Principal.from_metadata(metadata)
+      key when is_binary(key) ->
+        if String.trim(key) == "", do: :anonymous, else: key
+
+      _ ->
+        :anonymous
     end
   end
 
@@ -229,7 +232,7 @@ defmodule AshA2A.Transport.Runtime do
   end
 
   defp message_only?(module, message, false = _continuing?, [] = _updates) do
-    function_exported?(module, :reply_mode, 1) and module.reply_mode(message) == :message
+    exports?(module, :reply_mode, 1) and module.reply_mode(message) == :message
   end
 
   defp message_only?(_module, _message, _continuing?, _updates), do: false
@@ -321,7 +324,7 @@ defmodule AshA2A.Transport.Runtime do
   defp admit_artifact_updates(module, opts) do
     with {:ok, decoded} <- decode_artifact_updates(Keyword.get(opts, :artifact_updates)) do
       card =
-        if function_exported?(module, :agent_card, 0), do: module.agent_card(), else: nil
+        if exports?(module, :agent_card, 0), do: module.agent_card(), else: nil
 
       case AshA2A.Protocol.ClientArtifacts.check_user_artifacts(card, decoded) do
         :ok -> {:ok, decoded}
@@ -425,12 +428,21 @@ defmodule AshA2A.Transport.Runtime do
   # `validate_input_modes: false` per call or in the agent's `execution:` opts).
   defp validate_input_modes(module, message, opts, config) do
     card =
-      if function_exported?(module, :agent_card, 0), do: module.agent_card(), else: nil
+      if exports?(module, :agent_card, 0), do: module.agent_card(), else: nil
 
     vopts =
       case Keyword.fetch(opts, :validate_input_modes) do
-        {:ok, v} -> [validate_input_modes: v, skill_id: Keyword.get(opts, :skill_id)]
-        :error -> [validate_input_modes: Keyword.get(config, :validate_input_modes, true)]
+        {:ok, v} ->
+          [validate_input_modes: v, skill_id: Keyword.get(opts, :skill_id)]
+
+        :error ->
+          validate? =
+            case Keyword.fetch(config, :validate_input_modes) do
+              {:ok, v} -> v
+              :error -> true
+            end
+
+          [validate_input_modes: validate?]
       end
 
     AshA2A.Protocol.InputModeValidator.validate_input(message, card, vopts)
@@ -476,7 +488,8 @@ defmodule AshA2A.Transport.Runtime do
            true <- owned_by?(ref, principal) do
         {:cont, {:ok, inherited || ref.context_id}}
       else
-        _ -> {:halt, {:error, :not_found}}
+        false -> {:halt, {:error, :not_found}}
+        {:error, _reason} -> {:halt, {:error, :not_found}}
       end
     end)
   end
@@ -601,9 +614,13 @@ defmodule AshA2A.Transport.Runtime do
   # -- admission limits ------------------------------------------------------
 
   defp check_capacity(config) do
-    max = Keyword.get(config, :max_in_flight)
+    max =
+      case Keyword.get(config, :max_in_flight) do
+        n when is_integer(n) -> n
+        _ -> @defaults[:max_in_flight]
+      end
 
-    if is_integer(max) and map_size(in_flight()) >= max,
+    if map_size(in_flight()) >= max,
       do: {:error, %{code: :server_busy}},
       else: :ok
   end
@@ -638,9 +655,24 @@ defmodule AshA2A.Transport.Runtime do
   end
 
   defp prune(buckets, capacity, per_ms, now) do
-    Map.reject(buckets, fn {_k, {tokens, last}} ->
-      tokens + (now - last) * capacity / per_ms >= capacity
-    end)
+    pruned =
+      Map.reject(buckets, fn {_k, {tokens, last}} ->
+        tokens + (now - last) * capacity / per_ms >= capacity
+      end)
+
+    if map_size(pruned) > @max_buckets do
+      excess = map_size(pruned) - @max_buckets
+
+      oldest_keys =
+        pruned
+        |> Enum.sort_by(fn {_k, {_tokens, last}} -> last end)
+        |> Enum.take(excess)
+        |> Enum.map(&elem(&1, 0))
+
+      Map.drop(pruned, oldest_keys)
+    else
+      pruned
+    end
   end
 
   # -- worker ----------------------------------------------------------------
@@ -925,7 +957,9 @@ defmodule AshA2A.Transport.Runtime do
           {:reply, {:error, reason}, state}
       end
     else
-      _ -> :not_in_flight
+      nil -> :not_in_flight
+      true -> :not_in_flight
+      {:error, _reason} -> :not_in_flight
     end
   end
 
@@ -1116,7 +1150,7 @@ defmodule AshA2A.Transport.Runtime do
   def unexpected_info(module, msg, state) do
     Logger.error(
       "#{inspect(module)} received unexpected message in handle_info/2: " <>
-        inspect(msg, limit: 20)
+        msg_shape(msg)
     )
 
     {:noreply, state}
@@ -1174,12 +1208,17 @@ defmodule AshA2A.Transport.Runtime do
          {:ok, skill} <- AshA2A.Info.skill(domain, name) do
       Keyword.put(config, :pplan, Keyword.put(pplan, :skill, skill))
     else
-      _ -> config
+      false -> config
+      true -> config
+      nil -> config
+      :error -> config
+      {:error, _reason} -> config
+      other when not is_atom(other) -> config
     end
   end
 
   defp agent_domain(module) do
-    if Code.ensure_loaded?(module) and function_exported?(module, :__ash_a2a_resource_or_domain__, 0),
+    if exports?(module, :__ash_a2a_resource_or_domain__, 0),
       do: module.__ash_a2a_resource_or_domain__(),
       else: nil
   end
@@ -1597,12 +1636,32 @@ defmodule AshA2A.Transport.Runtime do
   defp drain_detached_stream(%{metadata: %{stream: stream}}, :detached) do
     callers = [self() | Process.get(:"$callers", [])]
 
-    spawn(fn ->
-      Process.put(:"$callers", callers)
-      run_drainer(stream)
-    end)
+    case Task.Supervisor.start_child(worker_supervisor(), fn ->
+           Process.put(:"$callers", callers)
+           run_drainer(stream)
+         end) do
+      {:ok, _pid} ->
+        :ok
 
-    :ok
+      {:error, :max_children} ->
+        Logger.warning("A2A detached stream drainer not started: max_children reached")
+        :ok
+
+      {:error, reason} ->
+        Logger.warning("A2A detached stream drainer not started: #{msg_shape(reason)}")
+        :ok
+
+      other ->
+        Logger.warning("A2A detached stream drainer unexpected start result: #{msg_shape(other)}")
+        :ok
+    end
+  catch
+    :exit, reason ->
+      Logger.warning(
+        "A2A detached stream drainer supervisor unavailable: #{drainer_exit_kind(reason)}"
+      )
+
+      :ok
   end
 
   defp drain_detached_stream(_task, _from), do: :ok
@@ -1639,6 +1698,28 @@ defmodule AshA2A.Transport.Runtime do
   defp drainer_exit_kind({{:shutdown, _}, _}), do: "agent_shutdown"
   defp drainer_exit_kind({_, {GenServer, :call, _}}), do: "agent_exit"
   defp drainer_exit_kind(_), do: "other"
+
+  defp msg_shape(msg) when is_atom(msg), do: inspect(msg)
+  defp msg_shape(%mod{}), do: "%#{inspect(mod)}{}"
+
+  defp msg_shape(msg) when is_tuple(msg) do
+    arity = tuple_size(msg)
+
+    if arity > 0 and is_atom(elem(msg, 0)),
+      do: "tuple(#{inspect(elem(msg, 0))}/#{arity})",
+      else: "tuple/#{arity}"
+  end
+
+  defp msg_shape(msg) when is_map(msg), do: "map"
+  defp msg_shape(msg) when is_list(msg), do: "list"
+  defp msg_shape(msg) when is_binary(msg), do: "binary"
+  defp msg_shape(msg) when is_bitstring(msg), do: "bitstring"
+  defp msg_shape(msg) when is_integer(msg), do: "integer"
+  defp msg_shape(msg) when is_float(msg), do: "float"
+  defp msg_shape(msg) when is_pid(msg), do: "pid"
+  defp msg_shape(msg) when is_reference(msg), do: "reference"
+  defp msg_shape(msg) when is_port(msg), do: "port"
+  defp msg_shape(msg) when is_function(msg), do: "function"
 
   # A terminal task never runs again, so it no longer needs the verified
   # credential; keeping it would only widen what a task store persists.
@@ -1777,7 +1858,8 @@ defmodule AshA2A.Transport.Runtime do
          true <- owned_by?(task, principal) do
       {:ok, task}
     else
-      _ -> {:error, :not_found}
+      false -> {:error, :not_found}
+      {:error, _reason} -> {:error, :not_found}
     end
   end
 
@@ -1841,7 +1923,7 @@ defmodule AshA2A.Transport.Runtime do
   @spec store_tasks(State.t(), term()) ::
           {:ok, %{tasks: [AshA2A.Protocol.Task.t()]}} | {:error, term()}
   defp store_tasks(%{task_store: {mod, ref}}, principal) do
-    if store_exports?(mod, :list_all, 2) do
+    if exports?(mod, :list_all, 2) do
       # `owner:` lets stores that understand it scope at the query; stores that
       # ignore it are still gated by `owned_by?/2` at the caller.
       # A `{key, tenant}` principal stores the bare `key` as owner (the tenant
@@ -1863,9 +1945,9 @@ defmodule AshA2A.Transport.Runtime do
   defp scan_page_size, do: [page_size: @store_scan_page_size]
 
   # See the note on `AshA2A.Protocol.JSONRPC.exports?/3` (via
-  # `AshA2A.Protocol.Agent.State.exports?/3`): an unloaded store module would
+  # `AshA2A.Protocol.Agent.State.exports?/3`): an unloaded module would
   # otherwise read as one that implements no optional callbacks.
-  defp store_exports?(mod, fun, arity) do
-    Code.ensure_loaded?(mod) and function_exported?(mod, fun, arity)
+  defp exports?(mod, fun, arity) do
+    is_atom(mod) and Code.ensure_loaded?(mod) and function_exported?(mod, fun, arity)
   end
 end

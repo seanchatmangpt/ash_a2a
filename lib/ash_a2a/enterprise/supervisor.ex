@@ -92,19 +92,19 @@ defmodule AshA2A.Enterprise.Supervisor do
   @typedoc "Why a gated-on child is not started (logged, never silent)."
   @type skip_reason :: {:module_unavailable | :not_startable, module()}
 
+  @gates [
+    %{key: :spiffe_socket, module: AshA2A.SPIFFE.WorkloadWatcher, mode: :spiffe},
+    %{key: :authzen_pdp_url, module: AshA2A.AuthZEN.DecisionPool, mode: :authzen},
+    %{key: :kms, module: AshA2A.Security.KeyManager, mode: :presence},
+    %{key: :finops, module: AshA2A.FinOps.BudgetStore, mode: :value_opts},
+    %{key: :drain, module: AshA2A.Cluster.DrainManager, mode: :drain},
+    %{key: :affidavit, module: AshA2A.Evidence.AffidavitPool, mode: :value_opts},
+    %{key: :siem, module: AshA2A.Telemetry.OcelBroadcaster, mode: :value_opts}
+  ]
+
   @doc "The enterprise gate keys, in child order."
   @spec gates() :: [gate_key()]
-  def gates do
-    [
-      :spiffe_socket,
-      :authzen_pdp_url,
-      :kms,
-      :finops,
-      :drain,
-      :affidavit,
-      :siem
-    ]
-  end
+  def gates, do: Enum.map(@gates, & &1.key)
 
   @doc """
   Starts the enterprise subtree for the current config. Returns `:ignore`
@@ -128,21 +128,15 @@ defmodule AshA2A.Enterprise.Supervisor do
         }
   def resolve(overrides \\ []) do
     acc =
-      %{children: [], skipped: []}
-      |> add_spiffe(overrides)
-      |> add_authzen(overrides)
-      |> add_kms(overrides)
-      |> add_finops(overrides)
-      |> add_drain(overrides)
-      |> add_affidavit(overrides)
-      |> add_siem(overrides)
+      Enum.reduce(@gates, %{children: [], skipped: []}, fn spec, acc ->
+        apply_gate(acc, spec, overrides)
+      end)
 
-    %{acc | children: Enum.reverse(acc.children)}
+    %{acc | children: Enum.reverse(acc.children), skipped: Enum.reverse(acc.skipped)}
   end
 
   @impl true
   def init(opts) do
-    :ok = apply_kms_binding()
     resolution = resolve(Keyword.get(opts, :overrides, []))
 
     Enum.each(resolution.skipped, fn {key, module, reason} ->
@@ -154,8 +148,12 @@ defmodule AshA2A.Enterprise.Supervisor do
     end)
 
     case resolution.children do
-      [] -> :ignore
-      children -> Supervisor.init(children, strategy: :one_for_one)
+      [] ->
+        :ignore
+
+      children ->
+        :ok = apply_kms_binding()
+        Supervisor.init(children, strategy: :one_for_one, max_restarts: 20, max_seconds: 30)
     end
   end
 
@@ -163,116 +161,98 @@ defmodule AshA2A.Enterprise.Supervisor do
   # Gate builders (declaration order = child order under the supervisor)
   # ------------------------------------------------------------------
 
-  defp add_spiffe(acc, overrides) do
-    case gate(:spiffe_socket) do
-      :off ->
-        acc
-
-      {:on, socket_path} ->
-        opts =
-          [
-            name: AshA2A.SPIFFE.WorkloadWatcher,
-            socket_path: socket_path,
-            trust_domain: Application.get_env(:ash_a2a, :spiffe_trust_domain)
-          ]
-          |> Keyword.merge(override(overrides, AshA2A.SPIFFE.WorkloadWatcher))
-
-        put_child(acc, :spiffe_socket, AshA2A.SPIFFE.WorkloadWatcher, opts)
+  defp apply_gate(acc, spec, overrides) do
+    case gate(spec.key) do
+      :off -> acc
+      {:on, value} -> build_gate_children(acc, spec, value, overrides)
     end
   end
 
-  defp add_authzen(acc, overrides) do
-    case gate(:authzen_pdp_url) do
-      :off ->
-        acc
-
-      {:on, _url} ->
-        opts = override(overrides, AshA2A.AuthZEN.DecisionPool)
-        put_child(acc, :authzen_pdp_url, AshA2A.AuthZEN.DecisionPool, opts)
-    end
+  defp build_gate_children(acc, %{key: key, module: module, mode: :presence}, _value, overrides) do
+    opts = override(overrides, module)
+    put_child(acc, key, module, opts)
   end
 
-  defp add_kms(acc, overrides) do
-    case gate(:kms) do
-      :off ->
-        acc
-
-      {:on, _binding} ->
-        opts = override(overrides, AshA2A.Security.KeyManager)
-        put_child(acc, :kms, AshA2A.Security.KeyManager, opts)
+  defp build_gate_children(acc, %{key: key, module: module, mode: :authzen}, value, overrides) do
+    unless valid_authzen_pdp_url?(value) do
+      raise ArgumentError,
+            "enterprise gate #{inspect(key)} must be a non-empty binary, boolean, or keyword list, got: #{describe_value_shape(value)}"
     end
+
+    base_opts = if is_list(value), do: value, else: []
+    opts = Keyword.merge(base_opts, override(overrides, module))
+    put_child(acc, key, module, opts)
   end
 
-  defp add_finops(acc, overrides) do
-    case gate(:finops) do
-      :off ->
-        acc
+  defp build_gate_children(acc, %{key: key, module: module, mode: :value_opts}, value, overrides) do
+    opts =
+      value_opts(value)
+      |> Keyword.merge(override(overrides, module))
 
-      {:on, value} ->
-        opts =
-          value_opts(value)
-          |> Keyword.merge(override(overrides, AshA2A.FinOps.BudgetStore))
-
-        put_child(acc, :finops, AshA2A.FinOps.BudgetStore, opts)
-    end
+    put_child(acc, key, module, opts)
   end
 
-  defp add_drain(acc, overrides) do
-    case gate(:drain) do
-      :off ->
-        acc
+  defp build_gate_children(
+         acc,
+         %{key: key, module: module, mode: :spiffe},
+         socket_path,
+         overrides
+       ) do
+    unless is_binary(socket_path) and socket_path != "" do
+      raise ArgumentError,
+            "enterprise gate #{inspect(key)} must be a non-empty binary, got: #{describe_value_shape(socket_path)}"
+    end
 
-      {:on, value} ->
-        drain_opts = value_opts(value)
+    opts =
+      [
+        name: module,
+        socket_path: socket_path,
+        trust_domain: Application.get_env(:ash_a2a, :spiffe_trust_domain)
+      ]
+      |> Keyword.merge(override(overrides, module))
 
-        task_supervisor_name =
-          overrides
-          |> override(AshA2A.TaskSupervisor)
-          |> Keyword.get(:name, AshA2A.TaskSupervisor)
+    put_child(acc, key, module, opts)
+  end
+
+  defp build_gate_children(acc, %{key: key, module: module, mode: :drain}, value, overrides) do
+    drain_opts = if value == true, do: [], else: value_opts(value)
+
+    case check_startable(module) do
+      :ok ->
+        ts_overrides = override(overrides, AshA2A.TaskSupervisor)
+        default_ts_name = Keyword.get(ts_overrides, :name, AshA2A.TaskSupervisor)
 
         ts_opts =
-          [name: task_supervisor_name]
-          |> Keyword.merge(override(overrides, AshA2A.TaskSupervisor))
+          [name: default_ts_name]
+          |> Keyword.merge(ts_overrides)
+
+        task_supervisor_name = Keyword.fetch!(ts_opts, :name)
 
         dm_opts =
           [
-            name: AshA2A.Cluster.DrainManager,
+            name: module,
             task_supervisor: task_supervisor_name
           ]
           |> Keyword.merge(drain_opts)
-          |> Keyword.merge(override(overrides, AshA2A.Cluster.DrainManager))
+          |> Keyword.merge(override(overrides, module))
 
-        acc
-        |> put_child(:drain, Task.Supervisor, ts_opts, AshA2A.TaskSupervisor)
-        |> put_child(:drain, AshA2A.Cluster.DrainManager, dm_opts)
-    end
-  end
+        ts_spec = Supervisor.child_spec({Task.Supervisor, ts_opts}, id: task_supervisor_name)
+        dm_spec = Supervisor.child_spec({module, dm_opts}, [])
 
-  defp add_affidavit(acc, overrides) do
-    case gate(:affidavit) do
-      :off ->
-        acc
+        drain_sup_spec =
+          Supervisor.child_spec(
+            %{
+              id: {module, :drain_supervisor},
+              start: {Supervisor, :start_link, [[ts_spec, dm_spec], [strategy: :rest_for_one]]},
+              type: :supervisor
+            },
+            []
+          )
 
-      {:on, value} ->
-        opts =
-          value_opts(value)
-          |> Keyword.merge(override(overrides, AshA2A.Evidence.AffidavitPool))
+        %{acc | children: [drain_sup_spec | acc.children]}
 
-        put_child(acc, :affidavit, AshA2A.Evidence.AffidavitPool, opts)
-    end
-  end
-
-  defp add_siem(acc, overrides) do
-    case gate(:siem) do
-      :off ->
-        acc
-
-      {:on, value} ->
-        opts =
-          value_opts(value)
-          |> Keyword.merge(override(overrides, AshA2A.Telemetry.OcelBroadcaster))
-
-        put_child(acc, :siem, AshA2A.Telemetry.OcelBroadcaster, opts)
+      {:error, reason} ->
+        skip(acc, key, module, reason)
     end
   end
 
@@ -289,55 +269,119 @@ defmodule AshA2A.Enterprise.Supervisor do
 
   defp override(overrides, module), do: Keyword.get(overrides, module, [])
 
-  defp value_opts(value) when is_list(value), do: value
-  defp value_opts(_other), do: []
+  defp valid_authzen_pdp_url?(value) when is_boolean(value), do: true
+  defp valid_authzen_pdp_url?(value) when is_binary(value), do: value != ""
+  defp valid_authzen_pdp_url?(value) when is_list(value), do: Keyword.keyword?(value)
+  defp valid_authzen_pdp_url?(_value), do: false
 
-  defp put_child(acc, key, module, opts) do
-    cond do
-      not Code.ensure_loaded?(module) ->
-        skip(acc, key, module, {:module_unavailable, module})
-
-      not function_exported?(module, :child_spec, 1) ->
-        skip(acc, key, module, {:not_startable, module})
-
-      true ->
-        spec = Supervisor.child_spec({module, opts}, [])
-        %{acc | children: [spec | acc.children]}
+  defp value_opts(value) when is_list(value) do
+    if Keyword.keyword?(value) do
+      value
+    else
+      raise ArgumentError,
+            "enterprise gate config must be a keyword list or map with atom keys, got: #{describe_value_shape(value)}"
     end
   end
 
-  # `AshA2A.TaskSupervisor` is a registered name over the real
-  # `Task.Supervisor`, not a module, so its spec is built with an explicit `:id`
-  # while preserving `type: :supervisor` and `shutdown: :infinity`.
-  defp put_child(acc, _key, Task.Supervisor, opts, id) do
-    spec = Supervisor.child_spec({Task.Supervisor, opts}, id: id)
-    %{acc | children: [spec | acc.children]}
+  defp value_opts(value) when is_map(value) and not is_struct(value) do
+    if value |> Map.keys() |> Enum.all?(&is_atom/1) do
+      Map.to_list(value)
+    else
+      raise ArgumentError,
+            "enterprise gate config must be a keyword list or map with atom keys, got: #{describe_value_shape(value)}"
+    end
+  end
+
+  defp value_opts(other) do
+    raise ArgumentError,
+          "enterprise gate config must be a keyword list or map with atom keys, got: #{describe_value_shape(other)}"
+  end
+
+  defp describe_value_shape(%mod{}), do: "struct #{inspect(mod)}"
+
+  defp describe_value_shape(value) when is_map(value) do
+    if value |> Map.keys() |> Enum.all?(&is_atom/1) do
+      "map with atom keys (size #{map_size(value)})"
+    else
+      "map with non-atom keys (size #{map_size(value)})"
+    end
+  end
+
+  defp describe_value_shape(value) when is_list(value) do
+    cond do
+      Keyword.keyword?(value) -> "keyword list"
+      proper_list?(value) -> "non-keyword list"
+      true -> "improper list"
+    end
+  end
+
+  defp describe_value_shape(value) when is_binary(value),
+    do: "binary (byte_size #{byte_size(value)})"
+
+  defp describe_value_shape(value) when is_bitstring(value),
+    do: "bitstring (bit_size #{bit_size(value)})"
+
+  defp describe_value_shape(value) when is_tuple(value),
+    do: "tuple (size #{tuple_size(value)})"
+
+  defp describe_value_shape(value) when is_boolean(value), do: "boolean"
+  defp describe_value_shape(value) when is_atom(value), do: "atom"
+  defp describe_value_shape(value) when is_integer(value), do: "integer"
+  defp describe_value_shape(value) when is_float(value), do: "float"
+  defp describe_value_shape(value) when is_pid(value), do: "pid"
+  defp describe_value_shape(value) when is_port(value), do: "port"
+  defp describe_value_shape(value) when is_reference(value), do: "reference"
+  defp describe_value_shape(value) when is_function(value), do: "function"
+  defp describe_value_shape(_value), do: "term"
+
+  defp proper_list?([]), do: true
+  defp proper_list?([_ | rest]), do: proper_list?(rest)
+  defp proper_list?(_), do: false
+
+  defp check_startable(module) do
+    cond do
+      not Code.ensure_loaded?(module) -> {:error, {:module_unavailable, module}}
+      not function_exported?(module, :child_spec, 1) -> {:error, {:not_startable, module}}
+      true -> :ok
+    end
+  end
+
+  defp put_child(acc, key, module, opts) do
+    case check_startable(module) do
+      :ok ->
+        spec = Supervisor.child_spec({module, opts}, [])
+        %{acc | children: [spec | acc.children]}
+
+      {:error, reason} ->
+        skip(acc, key, module, reason)
+    end
   end
 
   defp skip(acc, key, module, reason) do
-    Logger.warning(
-      "AshA2A.Enterprise.Supervisor: config :ash_a2a, #{inspect(key)} is set but " <>
-        "#{inspect(module)} is not startable (#{inspect(reason)}); " <>
-        "the capability stays ABSENT and its enforcement points refuse fail-closed"
-    )
-
     %{acc | skipped: [{key, module, reason} | acc.skipped]}
   end
 
   defp apply_kms_binding do
-    case Application.get_env(:ash_a2a, :kms) do
-      binding when is_list(binding) ->
-        client = Keyword.get(binding, :client)
+    binding = Application.get_env(:ash_a2a, :kms)
 
-        if is_atom(client) and client != nil and
-             Application.get_env(:ash_a2a, :cmek_kms_client) in [nil, false] do
-          Application.put_env(:ash_a2a, :cmek_kms_client, client)
-        end
+    if check_startable(AshA2A.Security.KeyManager) == :ok and
+         is_list(binding) and Keyword.keyword?(binding) do
+      client = Keyword.get(binding, :client)
 
-        :ok
+      if is_atom(client) and not is_nil(client) and not is_boolean(client) and
+           Code.ensure_loaded?(client) and
+           Application.get_env(:ash_a2a, :cmek_kms_client) in [nil, false] do
+        Application.put_env(:ash_a2a, :cmek_kms_client, client)
+      end
 
-      _other ->
-        :ok
+      kek_id = Keyword.get(binding, :kek_id)
+
+      if is_binary(kek_id) and kek_id != "" and
+           Application.get_env(:ash_a2a, :cmek_kek_id) in [nil, false, ""] do
+        Application.put_env(:ash_a2a, :cmek_kek_id, kek_id)
+      end
     end
+
+    :ok
   end
 end

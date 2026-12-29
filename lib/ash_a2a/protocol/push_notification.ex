@@ -1,6 +1,8 @@
 defmodule AshA2A.Protocol.PushNotification do
   @moduledoc false
 
+  require Logger
+
   # Fans a task state change out to every webhook registered for that task.
   #
   # Delivery runs in a spawned process, never the agent's. A webhook that
@@ -24,6 +26,14 @@ defmodule AshA2A.Protocol.PushNotification do
       {:ok, configs} ->
         payload = status_payload(task)
         Enum.each(configs, &spawn_delivery(module, opts, &1, payload, task))
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "ash_a2a push notification skipped for task #{inspect(task.id)}: " <>
+            "list_push_configs failed: #{inspect(reason, limit: 5)}"
+        )
+
         :ok
     end
   end

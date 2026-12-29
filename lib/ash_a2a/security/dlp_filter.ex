@@ -81,8 +81,9 @@ defmodule AshA2A.Security.DLPFilter do
 
   @pan ~r/(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)/
   @ssn ~r/(?<![\d-])(?!000|666|9\d\d)\d{3}-\d{2}-\d{4}(?![\d-])/
-  @entropy_candidate ~r/[A-Za-z][A-Za-z0-9_\-+=\/]{19,}/
+  @entropy_candidate ~r/[A-Za-z0-9][A-Za-z0-9_\-+=\/]{19,}/
   @token_scan ~r/dlt1_[A-Za-z0-9_\-]+/
+  @opaque_structs [Date, Time, DateTime, NaiveDateTime, Regex]
 
   @doc """
   Redacts every sensitive span in `term` (map/list/tuple/binary tree).
@@ -115,8 +116,10 @@ defmodule AshA2A.Security.DLPFilter do
   @doc """
   Redacts a single binary. Returns `{redacted, findings}`.
   """
-  @spec redact_string(String.t(), keyword) :: {String.t(), [finding]}
-  def redact_string(binary, opts \\ []) when is_binary(binary) do
+  @spec redact_string(term, keyword) :: {term, [finding]}
+  def redact_string(value, opts \\ [])
+
+  def redact_string(binary, opts) when is_binary(binary) do
     cfg = config(opts)
 
     if cfg.enabled do
@@ -125,6 +128,8 @@ defmodule AshA2A.Security.DLPFilter do
       {binary, []}
     end
   end
+
+  def redact_string(other, _opts), do: {other, []}
 
   @doc """
   Reverses `redact/2` (and `redact_string/2`) with the same key. Tokens that
@@ -139,11 +144,15 @@ defmodule AshA2A.Security.DLPFilter do
   @doc """
   Reverses a single redacted binary with the key from `opts`.
   """
-  @spec restore_string(String.t(), keyword) :: String.t()
-  def restore_string(binary, opts \\ []) when is_binary(binary) do
+  @spec restore_string(term, keyword) :: term
+  def restore_string(value, opts \\ [])
+
+  def restore_string(binary, opts) when is_binary(binary) do
     cfg = config(opts)
     if cfg.enabled, do: restore_binary(binary, cfg), else: binary
   end
+
+  def restore_string(other, _opts), do: other
 
   @doc """
   The default PHI pattern set (MRN, patient/member id).
@@ -156,6 +165,14 @@ defmodule AshA2A.Security.DLPFilter do
   defp walk_redact(binary, cfg, findings) when is_binary(binary) do
     {redacted, found} = redact_binary(binary, cfg)
     {redacted, [found | findings]}
+  end
+
+  defp walk_redact(%mod{} = s, _cfg, findings) when is_struct(s) and mod in @opaque_structs,
+    do: {s, findings}
+
+  defp walk_redact(%mod{} = s, cfg, findings) when is_struct(s) do
+    {fields, findings} = walk_redact(Map.from_struct(s), cfg, findings)
+    {struct(mod, fields), findings}
   end
 
   defp walk_redact(map, cfg, findings) when is_map(map) do
@@ -226,6 +243,13 @@ defmodule AshA2A.Security.DLPFilter do
   # -- restoration ----------------------------------------------------------
 
   defp walk_restore(binary, cfg) when is_binary(binary), do: restore_binary(binary, cfg)
+
+  defp walk_restore(%mod{} = s, _cfg) when is_struct(s) and mod in @opaque_structs, do: s
+
+  defp walk_restore(%mod{} = s, cfg) when is_struct(s) do
+    fields = walk_restore(Map.from_struct(s), cfg)
+    struct(mod, fields)
+  end
 
   defp walk_restore(map, cfg) when is_map(map),
     do: Map.new(map, fn {k, v} -> {k, walk_restore(v, cfg)} end)
@@ -421,20 +445,59 @@ defmodule AshA2A.Security.DLPFilter do
 
   # Detector priority is list order: PAN > SSN > PHI > API key, so a digit
   # run claimed as a PAN is never double-claimed as something else.
+  # On partial overlap (neither encloses the other), expand the kept span to
+  # the union so no leading or trailing secret bytes escape redaction.
   defp claim_non_overlapping([first | rest]) do
-    {kept, _claimed} =
-      Enum.reduce(rest, {first, Enum.map(first, & &1.span)}, fn spans, {kept, claimed} ->
-        new =
-          Enum.reject(spans, fn %{span: {start, len}} ->
-            Enum.any?(claimed, fn {cstart, clen} ->
-              start < cstart + clen and cstart < start + len
-            end)
-          end)
+    Enum.reduce(rest, first, fn spans, kept ->
+      {surviving, rev_new} =
+        Enum.reduce(spans, {kept, []}, fn %{span: b} = candidate, {acc_kept, acc_new} ->
+          if Enum.any?(acc_kept, fn %{span: a} ->
+               spans_overlap?(a, b) and not strictly_encloses?(b, a)
+             end) do
+            updated_kept =
+              acc_kept
+              |> Enum.reject(fn %{span: a} -> strictly_encloses?(b, a) end)
+              |> Enum.map(fn %{span: a} = existing ->
+                if partial_overlap?(a, b) do
+                  %{existing | span: union_span(a, b)}
+                else
+                  existing
+                end
+              end)
 
-        {kept ++ new, Enum.map(new, & &1.span) ++ claimed}
-      end)
+            {updated_kept, acc_new}
+          else
+            remaining_kept =
+              Enum.reject(acc_kept, fn %{span: a} -> strictly_encloses?(b, a) end)
 
-    kept
+            {remaining_kept, [candidate | acc_new]}
+          end
+        end)
+
+      surviving ++ Enum.reverse(rev_new)
+    end)
+  end
+
+  defp spans_overlap?({a_start, a_len}, {b_start, b_len}) do
+    b_start < a_start + a_len and a_start < b_start + b_len
+  end
+
+  defp strictly_encloses?({b_start, b_len}, {a_start, a_len}) do
+    encloses?({b_start, b_len}, {a_start, a_len}) and b_len > a_len
+  end
+
+  defp encloses?({outer_start, outer_len}, {inner_start, inner_len}) do
+    outer_start <= inner_start and inner_start + inner_len <= outer_start + outer_len
+  end
+
+  defp partial_overlap?(a, b) do
+    spans_overlap?(a, b) and not encloses?(a, b) and not encloses?(b, a)
+  end
+
+  defp union_span({a_start, a_len}, {b_start, b_len}) do
+    start = min(a_start, b_start)
+    finish = max(a_start + a_len, b_start + b_len)
+    {start, finish - start}
   end
 
   defp type_counts(findings) do
@@ -445,17 +508,47 @@ defmodule AshA2A.Security.DLPFilter do
   # -- configuration --------------------------------------------------------
 
   defp config(opts) do
+    unless Keyword.keyword?(opts) do
+      raise ArgumentError,
+            "AshA2A.Security.DLPFilter opts must be a keyword list (got #{term_type(opts)})"
+    end
+
     env = Application.get_env(:ash_a2a, __MODULE__, [])
 
+    unless Keyword.keyword?(env) do
+      raise ArgumentError,
+            "AshA2A.Security.DLPFilter application env must be a keyword list (got #{term_type(env)})"
+    end
+
+    enabled = Keyword.get(opts, :enabled, Keyword.get(env, :enabled, true))
+
+    unless is_boolean(enabled) do
+      raise ArgumentError,
+            "AshA2A.Security.DLPFilter :enabled must be a boolean (got #{inspect(enabled)})"
+    end
+
+    raw_key =
+      case Keyword.get(opts, :key) do
+        nil -> Keyword.get(env, :key)
+        value -> value
+      end
+
+    entropy_floor =
+      Keyword.get(
+        opts,
+        :entropy_floor,
+        Keyword.get(env, :entropy_floor, @default_entropy_floor)
+      )
+
+    unless is_number(entropy_floor) and entropy_floor > 0 and entropy_floor <= 8.0 do
+      raise ArgumentError,
+            "AshA2A.Security.DLPFilter :entropy_floor must be a number in (0, 8.0] (got #{inspect(entropy_floor)})"
+    end
+
     %{
-      enabled: Keyword.get(opts, :enabled, Keyword.get(env, :enabled, true)),
-      key: key(Keyword.get(opts, :key, Keyword.get(env, :key))),
-      entropy_floor:
-        Keyword.get(
-          opts,
-          :entropy_floor,
-          Keyword.get(env, :entropy_floor, @default_entropy_floor)
-        ),
+      enabled: enabled,
+      key: key(raw_key),
+      entropy_floor: entropy_floor,
       phi_patterns:
         compile_phi(
           Keyword.get(opts, :phi_patterns, Keyword.get(env, :phi_patterns, @default_phi_patterns))
@@ -489,11 +582,34 @@ defmodule AshA2A.Security.DLPFilter do
   end
 
   defp key(key) do
-    raise ArgumentError, "AshA2A.Security.DLPFilter :key must be a binary (got #{inspect(key)})"
+    raise ArgumentError, "AshA2A.Security.DLPFilter :key must be a binary (got #{term_type(key)})"
+  end
+
+  defp term_type(term) when is_boolean(term), do: "boolean"
+  defp term_type(nil), do: "nil"
+  defp term_type(term) when is_atom(term), do: "atom"
+  defp term_type(term) when is_binary(term), do: "binary"
+  defp term_type(term) when is_bitstring(term), do: "bitstring"
+  defp term_type(term) when is_integer(term), do: "integer"
+  defp term_type(term) when is_float(term), do: "float"
+  defp term_type(term) when is_list(term), do: "list"
+  defp term_type(term) when is_struct(term), do: "struct"
+  defp term_type(term) when is_map(term), do: "map"
+  defp term_type(term) when is_tuple(term), do: "tuple"
+  defp term_type(term) when is_function(term), do: "function"
+  defp term_type(term) when is_pid(term), do: "pid"
+  defp term_type(term) when is_port(term), do: "port"
+  defp term_type(term) when is_reference(term), do: "reference"
+  defp term_type(_term), do: "term"
+
+  defp compile_phi(patterns) when not is_list(patterns) do
+    raise ArgumentError,
+          "AshA2A.Security.DLPFilter :phi_patterns must be a list (got #{inspect(patterns)})"
   end
 
   defp compile_phi(patterns) do
-    cache_key = {__MODULE__, :phi, :erlang.md5(:erlang.term_to_binary(patterns))}
+    cache_key =
+      {__MODULE__, :phi, :crypto.hash(:sha512, :erlang.term_to_binary(patterns, [:deterministic]))}
 
     case :persistent_term.get(cache_key, :missing) do
       :missing ->

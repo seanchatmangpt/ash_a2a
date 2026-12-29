@@ -280,7 +280,8 @@ defmodule AshA2A.Chicago.Courts.MutationCourt do
         {baseline, cache} = Mutation.cached_baseline(courts, root, cache)
         {[baseline: baseline], cache}
       else
-        _ -> {[], cache}
+        {:error, _reason} -> {[], cache}
+        :error -> {[], cache}
       end
 
     opts = [courts: extra, evidence_dir: Path.join(root, m.id)] ++ baseline_opts

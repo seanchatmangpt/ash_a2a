@@ -273,7 +273,7 @@ defmodule AshA2A.Protocol.CardSigning do
         # key — content unchanged, digest matching — reports as
         # :bad_signature. The signature still covers the exact JCS bytes, so a
         # tamper-plus-header-rewrite falls through to :bad_signature.
-        protected[@digest_member] != digest ->
+        not secure_equal?(protected[@digest_member], digest) ->
           {:error,
            {:digest_mismatch,
             %{index: index, expected: protected[@digest_member], actual: digest}}}
@@ -758,7 +758,7 @@ defmodule AshA2A.Protocol.CardSigning do
     end
   end
 
-  defp secure_equal?(a, b) when byte_size(a) == byte_size(b),
+  defp secure_equal?(a, b) when is_binary(a) and is_binary(b) and byte_size(a) == byte_size(b),
     do: :crypto.hash_equals(a, b)
 
   defp secure_equal?(_, _), do: false

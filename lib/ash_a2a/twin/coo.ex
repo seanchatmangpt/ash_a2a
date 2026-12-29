@@ -157,7 +157,7 @@ defmodule AshA2A.Twin.COO do
          :ok <- coi_ok?(ticket) do
       true
     else
-      _ -> false
+      :error -> false
     end
   end
 

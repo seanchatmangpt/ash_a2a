@@ -38,7 +38,7 @@ defmodule AshA2A.PreparedEffect do
         }
         |> maybe_put_semantic_evidence(semantic_evidence)
 
-      with {:ok, digest} <- AshA2A.Identity.Canonical.digest(body) do
+      with {:ok, digest} <- AshA2A.Identity.Canonical.digest_sha512(body) do
         {:ok,
          struct!(__MODULE__,
            instance: instance,

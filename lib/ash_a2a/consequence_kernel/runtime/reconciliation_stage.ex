@@ -3,10 +3,13 @@
 # SPDX-License-Identifier: MIT
 
 defmodule AshA2A.ConsequenceKernel.Runtime.ReconciliationStage do
-  alias AshA2A.ConsequenceKernel.Runtime.StoreHandle
+  alias AshA2A.ConsequenceKernel.Runtime.{PreparedDigest, StoreHandle}
 
-  def reconcile(s, d, x) when x in [:reconciled, :compensated],
-    do: StoreHandle.call(s, :transition, [d, :unknown_outcome, x])
+  def reconcile(s, d, x) when x in [:reconciled, :compensated] do
+    if PreparedDigest.valid?(d),
+      do: StoreHandle.call(s, :transition, [d, :unknown_outcome, x]),
+      else: {:error, :invalid_prepared_digest}
+  end
 
   def reconcile(_, _, x), do: {:error, {:invalid_reconciliation, x}}
 end

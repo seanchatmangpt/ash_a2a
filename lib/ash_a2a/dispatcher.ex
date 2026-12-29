@@ -350,13 +350,13 @@ defmodule AshA2A.Dispatcher do
          # `AshA2A.FinOps.BudgetEnforcer` enforcement point, invoked here so a
          # budget breach refuses typed (`:budget_exceeded` -> S42
          # `:refused_bounds`) BEFORE any execution side effect. Config-gated:
-         # an absent `config :ash_a2a, :finops` is a no-op passthrough, so
+         # an absent or false `config :ash_a2a, :finops` is a no-op passthrough, so
          # every consumer without FinOps wiring keeps its exact prior
          # behavior.
-         :ok <- tag_stage(finops_gate(a2a_message, opts), :finops_gate),
+         {:ok, finops_ctx} <- tag_stage(finops_gate(a2a_message, opts), :finops_gate),
          :ok <-
            tag_stage(
-             declared_authority_gate(resource_or_domain, admitted_anchor),
+             declared_authority_gate(skill, resource_or_domain, admitted_anchor),
              :authority_gate
            ),
          :ok <-
@@ -367,7 +367,11 @@ defmodule AshA2A.Dispatcher do
       :ok = AshA2A.BrceAnchor.actuating(skill, admitted_anchor)
       {reply, object_id} = run_skill(skill, action, input, exec_context)
       run_post_hooks(resource_or_domain, skill, a2a_message, reply)
-      {tag_stage(reply, :execution), object_id}
+
+      case settle_finops(finops_ctx, reply) do
+        :ok -> {tag_stage(reply, :execution), object_id}
+        {:error, _refusal} = refusal -> {tag_stage(refusal, :finops_gate), object_id}
+      end
     else
       {:error, _reason} = error -> {error, nil}
     end
@@ -375,10 +379,14 @@ defmodule AshA2A.Dispatcher do
 
   # DSL `authority gate`: `:disabled` refuses every consequence-bearing (anchored) skill,
   # fail closed; `:two_port` / `:open` leave the sole-DO anchor + kernel fence as the gate.
-  defp declared_authority_gate(resource_or_domain, anchor) do
-    case {AshA2A.Info.authority_gate(resource_or_domain), anchor} do
-      {:disabled, anchor} when not is_nil(anchor) -> {:error, :authority_gate_disabled}
-      _ -> :ok
+  defp declared_authority_gate(_skill, _resource_or_domain, nil), do: :ok
+
+  defp declared_authority_gate(skill, resource_or_domain, _anchor) do
+    if AshA2A.Info.authority_gate(skill.resource) == :disabled or
+         AshA2A.Info.authority_gate(resource_or_domain) == :disabled do
+      {:error, :authority_gate_disabled}
+    else
+      :ok
     end
   end
 
@@ -394,7 +402,7 @@ defmodule AshA2A.Dispatcher do
   # %{hook_id => {Module, :fun}}`; the function receives `%{phase, skill_id, message, reply}`
   # and returns `:ok | {:error, reason}`. An unresolvable id fails closed (pre) / is logged (post).
   defp run_hooks(resource_or_domain, phase, skill, message, reply \\ nil) do
-    ids = Map.get(AshA2A.Info.hooks(resource_or_domain), phase, [])
+    ids = collect_hook_ids(resource_or_domain, skill, phase)
     table = dispatch_hooks()
     event = %{phase: phase, skill_id: skill.id, message: message, reply: reply}
 
@@ -417,14 +425,35 @@ defmodule AshA2A.Dispatcher do
     end)
   end
 
+  defp collect_hook_ids(resource_or_domain, skill, phase) do
+    skill_ids = hook_ids_for(skill.resource, phase)
+
+    owner_ids =
+      if resource_or_domain == skill.resource do
+        []
+      else
+        hook_ids_for(resource_or_domain, phase)
+      end
+
+    Enum.uniq(skill_ids ++ owner_ids)
+  end
+
+  defp hook_ids_for(target, phase) do
+    target
+    |> AshA2A.Info.hooks()
+    |> Map.get(phase, [])
+    |> List.wrap()
+  end
+
   defp run_post_hooks(resource_or_domain, skill, message, reply) do
     case run_hooks(resource_or_domain, :post_dispatch, skill, message, reply) do
       :ok ->
         :ok
 
       {:error, reason} ->
-        require Logger
-        Logger.warning("ash_a2a post_dispatch hook failed: #{inspect(reason)}")
+        Logger.warning(
+          "ash_a2a post_dispatch hook failed: #{inspect(reason, limit: 20, printable_limit: 256)}"
+        )
     end
   end
 
@@ -441,9 +470,8 @@ defmodule AshA2A.Dispatcher do
   # FR-05 FinOps gate (PRD §4.5 / ARD §3.5): delegates the real
   # check-and-reserve to `AshA2A.FinOps.BudgetEnforcer.authorize/3` against
   # the configured ETS `AshA2A.FinOps.BudgetStore`. The store handle comes
-  # from `config :ash_a2a, :finops, budget_store: pid_or_name` (a missing
-  # `:budget_store` key while FinOps is configured is programmer error and
-  # raises, the same convention `BudgetStore.set_budget/4` uses). Attribution
+  # from `config :ash_a2a, :finops, budget_store: pid_or_name`, defaulting to
+  # `AshA2A.FinOps.BudgetStore` (matching `AshA2A.Enterprise.Supervisor`). Attribution
   # (FR-05.1) resolves from the A2A message's own metadata map -- the same
   # `:cost_center` / `"cost_center"` / `"x-cost-center"` (and
   # `budget_account_id` / `"x-budget-account-id"`) field shapes
@@ -452,13 +480,14 @@ defmodule AshA2A.Dispatcher do
   # estimate comes from the request metadata's `estimated_tokens` / `tokens`
   # field, falling back to the dispatcher `opts`' `:estimated_tokens`.
   #
-  # Config-gated passthrough: when `config :ash_a2a, :finops` is absent
-  # (`Application.get_env/3` -> nil) the gate returns `:ok` without touching
-  # the enforcer, so dispatch is byte-for-byte the behavior without the gate.
+  # Config-gated passthrough: when `config :ash_a2a, :finops` is absent or
+  # disabled (`nil` or `false`, matching `AshA2A.Enterprise.Supervisor`), the
+  # gate returns `{:ok, nil}` without touching the enforcer, so dispatch is
+  # byte-for-byte the behavior without the gate.
   defp finops_gate(%Message{metadata: metadata}, opts) do
     case Application.get_env(:ash_a2a, :finops) do
-      nil ->
-        :ok
+      v when v in [nil, false] ->
+        {:ok, nil}
 
       conf ->
         store = finops_store(conf)
@@ -468,15 +497,72 @@ defmodule AshA2A.Dispatcher do
         request = metadata
         estimate = Keyword.get(opts, :estimated_tokens, 0)
 
-        case BudgetEnforcer.authorize(store, request, estimated_tokens: estimate) do
-          {:ok, _chargeback_tag} -> :ok
-          {:error, _refusal} = refusal -> refusal
+        try do
+          case BudgetEnforcer.authorize(store, request, estimated_tokens: estimate) do
+            {:ok, chargeback_tag} -> {:ok, {store, chargeback_tag}}
+            {:error, _refusal} = refusal -> refusal
+            _other -> {:error, :finops_unexpected_return}
+          end
+        rescue
+          error -> {:error, {:finops_unavailable, error.__struct__}}
+        catch
+          kind, _reason -> {:error, {:finops_unavailable, kind}}
         end
     end
   end
 
-  defp finops_store(conf) when is_list(conf), do: Keyword.fetch!(conf, :budget_store)
-  defp finops_store(conf) when is_map(conf), do: Map.fetch!(conf, :budget_store)
+  defp finops_store(conf) when is_list(conf),
+    do: Keyword.get(conf, :budget_store, AshA2A.FinOps.BudgetStore)
+
+  defp finops_store(conf) when is_map(conf),
+    do: Map.get(conf, :budget_store, AshA2A.FinOps.BudgetStore)
+
+  defp finops_store(_conf), do: AshA2A.FinOps.BudgetStore
+
+  defp settle_finops(nil, _reply), do: :ok
+
+  defp settle_finops({store, tag}, reply) do
+    case extract_actual_tokens(reply) do
+      n when is_integer(n) and n >= 0 ->
+        try do
+          case BudgetEnforcer.settle(store, tag, n) do
+            :ok -> :ok
+            {:ok, _reservation} -> :ok
+            {:error, _refusal} = refusal -> refusal
+            _other -> {:error, :finops_unexpected_return}
+          end
+        rescue
+          error -> {:error, {:finops_unavailable, error.__struct__}}
+        catch
+          kind, _reason -> {:error, {:finops_unavailable, kind}}
+        end
+
+      nil ->
+        :ok
+    end
+  end
+
+  defp extract_actual_tokens({:reply, parts}) when is_list(parts) do
+    Enum.find_value(parts, &part_actual_tokens/1)
+  end
+
+  defp extract_actual_tokens(_reply), do: nil
+
+  defp part_actual_tokens(%Part.Data{data: data, metadata: meta}) do
+    map_actual_tokens(data) || map_actual_tokens(meta)
+  end
+
+  defp part_actual_tokens(%{metadata: meta}), do: map_actual_tokens(meta)
+  defp part_actual_tokens(_part), do: nil
+
+  defp map_actual_tokens(map) when is_map(map) do
+    case AshA2A.MetadataKey.fetch(map, :actual_tokens) do
+      {:ok, n} when is_integer(n) and n >= 0 -> n
+      _ -> nil
+    end
+  end
+
+  defp map_actual_tokens(_other), do: nil
 
   # `fetch_skill/2` and `fetch_action/1` already return `{:ok, _} | {:error, reason}`;
   # this only annotates which pipeline stage an `{:error, reason}` came from,
@@ -1132,14 +1218,40 @@ defmodule AshA2A.Dispatcher do
   # message (`Splode.ErrorClass.error_messages/2`). That text reaches the
   # caller as the task's status message, so the traces (server file paths,
   # dependency versions, internal function names) are dropped first (SEC-08).
-  defp wire_message(%{errors: errors} = error) when is_list(errors) do
-    Exception.message(%{error | errors: Enum.map(errors, &drop_stacktrace/1)})
+  defp wire_message(error) do
+    error
+    |> drop_stacktrace()
+    |> Exception.message()
   end
 
-  defp wire_message(error), do: Exception.message(error)
+  defp drop_stacktrace(%mod{} = struct) do
+    struct
+    |> Map.from_struct()
+    |> drop_stacktrace()
+    |> Map.put(:__struct__, mod)
+  end
 
-  defp drop_stacktrace(%{stacktrace: _} = error), do: %{error | stacktrace: nil}
-  defp drop_stacktrace(error), do: error
+  defp drop_stacktrace(map) when is_map(map) do
+    Map.new(map, fn
+      {:stacktrace, _} -> {:stacktrace, nil}
+      {"stacktrace", _} -> {"stacktrace", nil}
+      {k, v} -> {k, drop_stacktrace(v)}
+    end)
+  end
+
+  defp drop_stacktrace([]), do: []
+  defp drop_stacktrace([head | tail]), do: [drop_stacktrace(head) | drop_stacktrace(tail)]
+  defp drop_stacktrace({:stacktrace, _}), do: {:stacktrace, nil}
+  defp drop_stacktrace({"stacktrace", _}), do: {"stacktrace", nil}
+
+  defp drop_stacktrace(tuple) when is_tuple(tuple) do
+    tuple
+    |> Tuple.to_list()
+    |> drop_stacktrace()
+    |> List.to_tuple()
+  end
+
+  defp drop_stacktrace(other), do: other
 
   defp class_message(class, message) when is_atom(class) and is_binary(message) do
     "#{class}: #{message}"

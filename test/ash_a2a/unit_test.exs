@@ -82,8 +82,7 @@ defmodule AshA2A.Session.ProjectionTest do
   @fixture Path.expand("../support/session_projection_fixture.ttl", __DIR__)
 
   setup do
-    host = :"sess4_host_#{System.unique_integer([:positive])}"
-    start_supervised!({AshGraphLaw.Host, name: host})
+    host = start_supervised!({AshGraphLaw.Host, name: nil})
     {:ok, host: host}
   end
 

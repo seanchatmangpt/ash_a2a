@@ -14,9 +14,9 @@ defmodule AshA2A.Courts.AffidavitReceiptCourtTest do
   RED WITNESS: flipping one byte of the sealed receipt body, or one hex digit of
   its stored digest, makes verification fail.
 
-  Digest length finding: `AshA2A.ReceiptSealer` emits SHA-256 (32 bytes, 64 hex
-  chars) or blake3 (also 32 bytes); it never emits SHA-512. The length asserted
-  here is the real one (64 hex chars), not a SHA-512 claim.
+  Digest length finding: `AshA2A.ReceiptSealer` defaults to SHA-512 (`"sha512:"`
+  prefix + 128 lowercase hex chars, 135 bytes total). Explicit
+  `digest_alg: :sha256` remains available only for legacy callers.
   """
 
   use ExUnit.Case, async: false
@@ -25,9 +25,14 @@ defmodule AshA2A.Courts.AffidavitReceiptCourtTest do
   alias AshA2A.ReceiptStore.Memory
 
   setup do
-    name = :"c09_receipt_store_#{System.unique_integer([:positive])}"
-    start_supervised!({Memory, name: name})
-    %{store: [name: name, claim_lease_ms: 3_600_000]}
+    pid =
+      start_supervised!(
+        Supervisor.child_spec({Memory, name: nil},
+          id: {:c09_receipt_store, System.unique_integer([:positive])}
+        )
+      )
+
+    %{store: [name: pid, claim_lease_ms: 3_600_000]}
   end
 
   defp command(id) do
@@ -42,12 +47,12 @@ defmodule AshA2A.Courts.AffidavitReceiptCourtTest do
   defp sealed_receipt(command, execution_id) do
     command
     |> Receipt.from_reply(execution_id, :observe, {:reply, %{ok: true}})
-    |> ReceiptSealer.seal(digest_alg: :sha256)
+    |> ReceiptSealer.seal()
   end
 
   # The sealer's verification contract: recomputed digest equals the stored one.
   defp verifies?(%Receipt{metadata: %{seal: %{"digest" => stored}}} = receipt) do
-    {_alg, recomputed} = ReceiptSealer.digest(receipt, digest_alg: :sha256)
+    {_alg, recomputed} = ReceiptSealer.digest(receipt)
     recomputed == stored
   end
 
@@ -62,16 +67,16 @@ defmodule AshA2A.Courts.AffidavitReceiptCourtTest do
     <<head::binary, replacement>>
   end
 
-  test "a real sealed receipt verifies and carries a 64-hex-char SHA-256 digest", %{store: store} do
+  test "a real sealed receipt verifies and carries a 128-hex-char SHA-512 digest", %{store: store} do
     cmd = command("c09-verify")
     {:execute, exec} = Memory.claim(cmd, store)
     receipt = sealed_receipt(cmd, exec)
 
     seal = receipt.metadata[:seal]
-    assert seal["alg"] == "sha256"
+    assert seal["alg"] == "sha512"
     assert seal["input_encoding"] == "hex"
-    assert byte_size(seal["digest"]) == 64
-    assert seal["digest"] =~ ~r/\A[0-9a-f]{64}\z/
+    assert byte_size(seal["digest"]) == 135
+    assert seal["digest"] =~ ~r/\Asha512:[0-9a-f]{128}\z/
     assert verifies?(receipt)
   end
 
@@ -297,7 +302,7 @@ defmodule AshA2A.Courts.AffidavitReceiptCourtTest do
   # ---------------------------------------------------------------------------
 
   test "a pool that was never started answers typed refusals, never a raise" do
-    down = :"c09_pool_down_#{System.unique_integer([:positive])}"
+    down = :c09_pool_down
     events = [%{"event_type" => "start", "objects" => ["task:1"], "payload" => "init"}]
 
     assert {:error, %Refusal{code: :host_not_started}} = AffidavitPool.info(down)
@@ -310,10 +315,13 @@ defmodule AshA2A.Courts.AffidavitReceiptCourtTest do
   end
 
   test "an unloadable engine starts supervised and refuses with wasm_not_vendored" do
-    name = :"c09_pool_nowasm_#{System.unique_integer([:positive])}"
+    name = :c09_pool_nowasm
     path = "/nonexistent/c09-affidavit-unavailable.wasm"
+    expected_sha256 = :crypto.hash(:sha256, path) |> Base.encode16(case: :lower)
 
-    start_supervised!({AffidavitPool, name: name, size: 1, wasm_path: path})
+    start_supervised!(
+      {AffidavitPool, name: name, size: 1, wasm_path: path, expected_sha256: expected_sha256}
+    )
 
     assert {:refused, %Refusal{code: :wasm_not_vendored} = refusal} =
              AffidavitPool.call(name, %{"op" => "capabilities"})
@@ -322,13 +330,13 @@ defmodule AshA2A.Courts.AffidavitReceiptCourtTest do
 
     events = [%{"event_type" => "start", "objects" => ["task:1"], "payload" => "init"}]
 
-    assert {:error, {:refused_affidavit, %Refusal{code: :wasm_not_vendored}}} =
+    assert {:error, {:refused_affidavit, %{code: :wasm_not_vendored, class: :blocked_resource}}} =
              AffidavitPool.assemble_receipt(name, events)
 
-    assert {:error, {:refused_affidavit, %Refusal{code: :wasm_not_vendored}}} =
+    assert {:error, {:refused_affidavit, %{code: :wasm_not_vendored, class: :blocked_resource}}} =
              AffidavitPool.verify_receipt(name, %{"format_version" => "core/v1"})
 
-    assert {:error, {:refused_affidavit, %Refusal{code: :wasm_not_vendored}}} =
+    assert {:error, {:refused_affidavit, %{code: :wasm_not_vendored, class: :blocked_resource}}} =
              AffidavitPool.conform_trace(name, [], %{})
 
     # State unchanged: still supervised, member listed unavailable, not routable.

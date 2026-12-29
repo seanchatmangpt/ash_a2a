@@ -84,31 +84,34 @@ defmodule ConferenceSim do
 
     # Real ETS-backed push-delivery recorder; owner = this (calling) process,
     # so the caller must keep the sim alive until teardown.
-    table = :"conference_sim_push_#{ref}"
-    ^table = :ets.new(table, [:bag, :public, :named_table, read_concurrency: true])
+    table = :ets.new(:conference_sim_push, [:bag, :public, read_concurrency: true])
 
     {:ok, sup} =
       AshA2A.Protocol.AgentSupervisor.start_link(
         agents: [ConferenceSim.BadgeAuthorityAgent, ConferenceSim.VenueAgent | exhibitor_modules],
-        name: sup_name(ref),
-        registry: registry_name(ref),
+        name: sup_name(),
+        registry: registry_name(),
         agent_opts: [push_sender: {ConferenceSim.PushRecorder, table: table}]
       )
 
     {:ok, attendee_sup} =
       Supervisor.start_link(attendee_children(n_attendees, ref), strategy: :one_for_one)
 
+    attendee_pids =
+      attendee_sup
+      |> Supervisor.which_children()
+      |> Map.new(fn {{:attendee, i}, pid, :worker, _mods} -> {i, pid} end)
+
     attendees =
       for i <- 1..n_attendees do
         tier = Enum.at(@tiers, rem(i - 1, length(@tiers)))
         id = "attendee-#{ref}-#{i}"
-        name = attendee_name(ref, i)
 
         %{
           id: id,
           tier: tier,
-          pid: GenServer.whereis(name),
-          name: name,
+          pid: Map.fetch!(attendee_pids, i),
+          name: id,
           badge: issue_badge(id, tier, venue_key)
         }
       end
@@ -155,7 +158,7 @@ defmodule ConferenceSim do
       if is_pid(pid) and Process.alive?(pid), do: Process.exit(pid, :kill)
     end)
 
-    if :ets.whereis(sim.push_table) != :undefined, do: :ets.delete(sim.push_table)
+    if :ets.info(sim.push_table) != :undefined, do: :ets.delete(sim.push_table)
 
     alive =
       sim.attendees
@@ -314,17 +317,13 @@ defmodule ConferenceSim do
     for i <- 1..n do
       %{
         id: {:attendee, i},
-        start:
-          {ConferenceSim.Attendee, :start_link,
-           [[name: attendee_name(ref, i), id: "attendee-#{ref}-#{i}"]]}
+        start: {ConferenceSim.Attendee, :start_link, [[id: "attendee-#{ref}-#{i}"]]}
       }
     end
   end
 
-  defp attendee_name(ref, i), do: :"conference_sim_attendee_#{ref}_#{i}"
-
-  defp sup_name(ref), do: :"conference_sim_sup_#{ref}"
-  defp registry_name(ref), do: :"conference_sim_registry_#{ref}"
+  defp sup_name, do: :conference_sim_sup
+  defp registry_name, do: :conference_sim_registry
 
   defp exhibitor_modules do
     [ConferenceSim.AcmeAIBooth, ConferenceSim.VertexLabsBooth, ConferenceSim.QuantalYTICSBooth]
@@ -361,7 +360,10 @@ defmodule ConferenceSim.Attendee do
   use GenServer
 
   def start_link(opts) do
-    GenServer.start_link(__MODULE__, Map.new(opts), name: Keyword.fetch!(opts, :name))
+    case Keyword.fetch(opts, :name) do
+      {:ok, name} when not is_nil(name) -> GenServer.start_link(__MODULE__, Map.new(opts), name: name)
+      _ -> GenServer.start_link(__MODULE__, Map.new(opts))
+    end
   end
 
   @impl GenServer

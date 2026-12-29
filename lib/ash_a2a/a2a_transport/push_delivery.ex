@@ -25,7 +25,7 @@ defmodule AshA2A.A2ATransport.PushDelivery do
       `"Bearer"` with string `credentials` adds `Authorization: Bearer ...`.
     * **Signing**: when `:signing_secret` is configured, each request carries
       `X-A2A-Timestamp: <unix seconds>` and
-      `X-A2A-Signature: v1=<hex HMAC-SHA256(secret, timestamp <> "." <> body)>`
+      `X-A2A-Signature: v1=<hex HMAC-SHA512(secret, timestamp <> "." <> body)>`
       so the receiver can authenticate the sender and reject replays.
       `verify_signature/4` is the receiver-side check.
 
@@ -43,6 +43,7 @@ defmodule AshA2A.A2ATransport.PushDelivery do
 
   alias AshA2A.A2ATransport
   alias AshA2A.A2ATransport.{TaskEvents, WebhookPolicy}
+  alias AshA2A.Transport.SafeError
 
   @max_response_bytes 65_536
 
@@ -200,7 +201,8 @@ defmodule AshA2A.A2ATransport.PushDelivery do
               max(diff, 0) * 1000
           end
         rescue
-          _ -> nil
+          _error in [ArgumentError, FunctionClauseError, CaseClauseError, MatchError, ErlangError] ->
+            nil
         end
     end
   end
@@ -249,7 +251,7 @@ defmodule AshA2A.A2ATransport.PushDelivery do
       into: AshA2A.Protocol.FetchPolicy.discard_collector(@max_response_bytes),
       receive_timeout: Keyword.get(opts, :receive_timeout, 5_000),
       connect_options: [
-        hostname: uri.host,
+        hostname: uri.host |> String.trim_leading("[") |> String.trim_trailing("]"),
         timeout: Keyword.get(opts, :connect_timeout, 5_000)
       ]
     ]
@@ -276,7 +278,7 @@ defmodule AshA2A.A2ATransport.PushDelivery do
         {{:transport_error, Exception.message(exception)}, nil}
 
       {:error, other} ->
-        {{:transport_error, inspect(other)}, nil}
+        {{:transport_error, SafeError.redact(other)}, nil}
     end
   end
 
@@ -392,10 +394,10 @@ defmodule AshA2A.A2ATransport.PushDelivery do
     [{"x-a2a-timestamp", ts}, {"x-a2a-signature", "v1=" <> sign(secret, ts, body)} | headers]
   end
 
-  @doc "HMAC-SHA256 signature over `timestamp <> \".\" <> body`, lowercase hex."
+  @doc "HMAC-SHA512 signature over `timestamp <> \".\" <> body`, lowercase hex."
   @spec sign(binary(), String.t(), binary()) :: String.t()
   def sign(secret, timestamp, body),
-    do: :crypto.mac(:hmac, :sha256, secret, [timestamp, ".", body]) |> Base.encode16(case: :lower)
+    do: :crypto.mac(:hmac, :sha512, secret, [timestamp, ".", body]) |> Base.encode16(case: :lower)
 
   @doc """
   Receiver-side verification of `X-A2A-Signature`. Refuses signatures older
@@ -406,14 +408,17 @@ defmodule AshA2A.A2ATransport.PushDelivery do
   def verify_signature(secret, timestamp, signature, body, tolerance_s \\ 300)
 
   def verify_signature(secret, timestamp, "v1=" <> sig, body, tolerance_s)
-      when is_binary(secret) and is_binary(timestamp) do
+      when is_binary(secret) and is_binary(timestamp) and is_binary(body) and
+             is_integer(tolerance_s) and tolerance_s >= 0 do
     with {ts, ""} <- Integer.parse(timestamp),
          true <- abs(System.system_time(:second) - ts) <= tolerance_s || :stale,
          true <- Plug.Crypto.secure_compare(sign(secret, timestamp, body), sig) do
       :ok
     else
       :stale -> {:error, :stale_timestamp}
-      _ -> {:error, :bad_signature}
+      :error -> {:error, :bad_signature}
+      {_ts, _rest} -> {:error, :bad_signature}
+      false -> {:error, :bad_signature}
     end
   end
 

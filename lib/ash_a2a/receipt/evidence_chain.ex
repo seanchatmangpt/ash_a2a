@@ -25,13 +25,13 @@ defmodule AshA2A.Receipt.EvidenceChain do
       reader that is not the actuator (`"command_id"`, `"receipt_id"`,
       `"actuation_id"`, `"reader"`, `"rows"`, ...).
 
-  Every link records the SHA-256 of its file, the digest of the previous link
+  Every link records the SHA-512 of its file, the digest of the previous link
   (`prev`, starting at `genesis/0`) and its own digest over
-  `[seq, kind, command_id, file, sha256, bytes, prev]` (`link_digest/2`). The
+  `[seq, kind, command_id, file, sha512, bytes, prev]` (`link_digest/2`). The
   manifest carries two roots:
 
     * `link_root` -- the digest of the last link (byte-level chain identity);
-    * `basis_root` -- the SHA-256 of the canonical reconstruction
+    * `basis_root` -- the SHA-512 of the canonical reconstruction
       `AshA2A.Receipt.OfflineReplay.reconstruct/1` derives from the link files
       as written (semantic chain identity).
 
@@ -49,7 +49,7 @@ defmodule AshA2A.Receipt.EvidenceChain do
 
   @schema "ash_a2a.replay_chain/1"
   @manifest "chain.json"
-  @genesis String.duplicate("0", 64)
+  @genesis String.duplicate("0", 128)
   @sealed_event [:ash_a2a, :replay, :chain_sealed]
   @journal_version 1
   @kinds ["prepared", "final", "post_state"]
@@ -163,14 +163,17 @@ defmodule AshA2A.Receipt.EvidenceChain do
   @atoms_loaded_key {__MODULE__, :receipt_atoms_loaded}
   defp ensure_receipt_atoms_loaded do
     if :persistent_term.get(@atoms_loaded_key, false) == false do
-      _ = Application.load(:ash_a2a)
+      case Application.load(:ash_a2a) do
+        :ok -> :ok
+        {:error, {:already_loaded, :ash_a2a}} -> :ok
+      end
 
       (Application.spec(:ash_a2a, :modules) || [])
       |> Enum.reject(&(&1 in @do_boundary))
       |> Enum.each(&Code.ensure_loaded/1)
 
       Enum.each(@do_boundary, fn module ->
-        _ = AshA2A.BeamFile.intern_atoms(module)
+        :ok = AshA2A.BeamFile.intern_atoms(module)
       end)
 
       :persistent_term.put(@atoms_loaded_key, true)
@@ -207,7 +210,7 @@ defmodule AshA2A.Receipt.EvidenceChain do
           "kind" => entry.kind,
           "command_id" => entry.command_id,
           "file" => file,
-          "sha256" => sha256(entry.bytes),
+          "sha512" => sha512(entry.bytes),
           "bytes" => byte_size(entry.bytes)
         }
       end)
@@ -221,32 +224,42 @@ defmodule AshA2A.Receipt.EvidenceChain do
       })
 
     reconstruction = OfflineReplay.reconstruct_dir(dir, manifest)
-    manifest = Map.put(manifest, "basis_root", reconstruction.basis_root)
-    File.write!(Path.join(dir, @manifest), canonical_json(manifest), [:binary, :sync])
 
-    seal = %{
-      "chain_id" => chain.chain_id,
-      "chain_ref" => chain_ref(dir),
-      "dir" => dir,
-      "length" => length(links),
-      "commands" => length(reconstruction.records),
-      "evidence_bytes" => evidence_bytes(dir, manifest),
-      "link_root" => manifest["link_root"],
-      "basis_root" => manifest["basis_root"],
-      "reconstruction_failures" => Enum.map(reconstruction.failures, & &1["reason"])
-    }
+    if is_nil(reconstruction.basis_root) or reconstruction.failures != [] do
+      {:error,
+       {:chain_seal_refused,
+        %{
+          basis_root_nil?: is_nil(reconstruction.basis_root),
+          reasons: Enum.map(reconstruction.failures, & &1["reason"])
+        }}}
+    else
+      manifest = Map.put(manifest, "basis_root", reconstruction.basis_root)
+      File.write!(Path.join(dir, @manifest), canonical_json(manifest), [:binary, :sync])
 
-    :telemetry.execute(@sealed_event, %{system_time: System.system_time()}, %{
-      chain_id: seal["chain_id"],
-      chain_ref: seal["chain_ref"],
-      length: seal["length"],
-      commands: seal["commands"],
-      evidence_bytes: seal["evidence_bytes"],
-      link_root: seal["link_root"],
-      basis_root: seal["basis_root"]
-    })
+      seal = %{
+        "chain_id" => chain.chain_id,
+        "chain_ref" => chain_ref(dir),
+        "dir" => dir,
+        "length" => length(links),
+        "commands" => length(reconstruction.records),
+        "evidence_bytes" => evidence_bytes(dir, manifest),
+        "link_root" => manifest["link_root"],
+        "basis_root" => manifest["basis_root"],
+        "reconstruction_failures" => Enum.map(reconstruction.failures, & &1["reason"])
+      }
 
-    {:ok, seal}
+      :telemetry.execute(@sealed_event, %{system_time: System.system_time()}, %{
+        chain_id: seal["chain_id"],
+        chain_ref: seal["chain_ref"],
+        length: seal["length"],
+        commands: seal["commands"],
+        evidence_bytes: seal["evidence_bytes"],
+        link_root: seal["link_root"],
+        basis_root: seal["basis_root"]
+      })
+
+      {:ok, seal}
+    end
   rescue
     exception -> {:error, {:chain_write_failed, Exception.message(exception)}}
   end
@@ -280,12 +293,12 @@ defmodule AshA2A.Receipt.EvidenceChain do
       link["kind"],
       link["command_id"],
       link["file"],
-      link["sha256"],
+      link["sha512"],
       link["bytes"],
       prev
     ]
     |> canonical_json()
-    |> sha256()
+    |> sha512()
   end
 
   @doc "Total bytes of the manifest plus every link file currently on disk."
@@ -307,15 +320,19 @@ defmodule AshA2A.Receipt.EvidenceChain do
 
   @doc "Stable, location-derived reference for a chain directory."
   @spec chain_ref(Path.t()) :: String.t()
-  def chain_ref(dir), do: "chain-" <> String.slice(sha256(Path.expand(dir)), 0, 16)
+  def chain_ref(dir), do: "chain-" <> String.slice(sha512(Path.expand(dir)), 0, 16)
 
-  @doc "SHA-256, lowercase hex."
-  @spec sha256(iodata()) :: String.t()
-  def sha256(bytes), do: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
+  @doc "SHA-512, lowercase hex."
+  @spec sha512(iodata()) :: String.t()
+  def sha512(bytes), do: :crypto.hash(:sha512, bytes) |> Base.encode16(case: :lower)
 
   @doc """
-  Canonical JSON: identity structs to their value, atoms to strings, other
-  structs to maps, tuples to lists, object keys sorted recursively.
+  Canonical JSON: injective over Elixir types with object keys sorted
+  recursively. Plain UTF-8 strings, numbers, booleans, nil, lists, and plain
+  string-keyed maps encode directly; atoms, tuples, structs, non-UTF8
+  binaries, non-string-keyed maps (or maps carrying `"__elixir_type__"`), and
+  other Elixir terms are wrapped with `"__elixir_type__"` tags so distinct
+  Elixir types never collide.
   """
   @spec canonical_json(term()) :: binary()
   def canonical_json(term), do: term |> json_safe() |> encode_sorted() |> IO.iodata_to_binary()
@@ -323,28 +340,60 @@ defmodule AshA2A.Receipt.EvidenceChain do
   @doc "Lowers a term to JSON-encodable data (see `canonical_json/1`)."
   @spec json_safe(term()) :: term()
   def json_safe(term) when is_binary(term) do
-    if String.valid?(term), do: term, else: "base16:" <> Base.encode16(term, case: :lower)
+    if String.valid?(term) do
+      term
+    else
+      %{"__elixir_type__" => "binary_base16", "value" => Base.encode16(term, case: :lower)}
+    end
   end
 
   def json_safe(term) when is_number(term) or is_boolean(term) or is_nil(term), do: term
-  def json_safe(term) when is_atom(term), do: Atom.to_string(term)
-  def json_safe(%Identity{value: value}), do: json_safe(value)
-  def json_safe(%DateTime{} = dt), do: DateTime.to_iso8601(dt)
+
+  def json_safe(term) when is_atom(term),
+    do: %{"__elixir_type__" => "atom", "value" => Atom.to_string(term)}
 
   def json_safe(%{__struct__: module} = struct) do
-    struct |> Map.from_struct() |> Map.put("__struct__", inspect(module)) |> json_safe()
+    %{
+      "__elixir_type__" => "struct",
+      "module" => Atom.to_string(module),
+      "fields" => struct |> Map.from_struct() |> encode_map_entries()
+    }
   end
 
-  def json_safe(term) when is_map(term),
-    do: Map.new(term, fn {k, v} -> {json_key(k), json_safe(v)} end)
+  def json_safe(term) when is_map(term) do
+    plain_json_map? =
+      not Map.has_key?(term, "__elixir_type__") and
+        Enum.all?(term, fn {k, _v} -> is_binary(k) and String.valid?(k) end)
+
+    if plain_json_map? do
+      Map.new(term, fn {k, v} -> {k, json_safe(v)} end)
+    else
+      %{"__elixir_type__" => "map", "entries" => encode_map_entries(term)}
+    end
+  end
 
   def json_safe(term) when is_list(term), do: Enum.map(term, &json_safe/1)
-  def json_safe(term) when is_tuple(term), do: term |> Tuple.to_list() |> json_safe()
-  def json_safe(term), do: inspect(term)
 
-  defp json_key(k) when is_binary(k), do: k
-  defp json_key(k) when is_atom(k), do: Atom.to_string(k)
-  defp json_key(k), do: inspect(k)
+  def json_safe(term) when is_tuple(term),
+    do: %{"__elixir_type__" => "tuple", "elements" => term |> Tuple.to_list() |> Enum.map(&json_safe/1)}
+
+  def json_safe(term) do
+    %{
+      "__elixir_type__" => "term_etf",
+      "value" => term |> :erlang.term_to_binary([:deterministic]) |> Base.encode16(case: :lower)
+    }
+  end
+
+  defp encode_map_entries(map) do
+    map
+    |> Enum.map(fn {k, v} ->
+      k_safe = json_safe(k)
+      k_key = k_safe |> encode_sorted() |> IO.iodata_to_binary()
+      {k_key, [k_safe, json_safe(v)]}
+    end)
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map(&elem(&1, 1))
+  end
 
   defp encode_sorted(map) when is_map(map) do
     pairs =

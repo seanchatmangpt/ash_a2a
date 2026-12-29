@@ -11,13 +11,24 @@ defmodule AshA2A.C2.CertificateVerifier do
   Per RFC-SA2A-007 E-E the signed message is rebuilt from durable state (`e.digest`, the
   certificate's epochs and generation, the ctx audience), never taken from the certificate
   body alone. `ctx` carries `:registry` (a `Sa2aCrypto.Registry` view), `:audience`, and
-  optionally `:now` and `:required_profile`. A missing registry or audience fails closed.
+  optionally `:now` and `:required_profile` (defaults to `0x0014`, `cnsa2-nss`). A missing
+  registry or audience fails closed.
   Replay protection (`{kid, nonce}`) is enforced by the durable claim store from the
   `:replay_key` returned by `standings/3`.
   """
   alias AshA2A.C2.{Certificate, CompleteMediation}
   alias AshA2A.CryptoStanding
   alias Sa2aCrypto.{Envelope, Suite}
+
+  @profile_cnsa2 0x0014
+  @profile_eu_nato_hybrid 0x0015
+  @cnsa2_profiles [@profile_cnsa2, :cnsa2_nss, "cnsa2-nss", "NIST-CNSA-2.0-PQC"]
+  @eu_nato_profiles [
+    @profile_eu_nato_hybrid,
+    :eu_nato_hybrid,
+    "eu-nato-pqc2-hybrid",
+    "EU-NATO-PQC2-HYBRID"
+  ]
 
   def verify(c, e, ctx) do
     case standings(c, e, ctx) do
@@ -27,8 +38,9 @@ defmodule AshA2A.C2.CertificateVerifier do
   end
 
   @doc """
-  `{:ok, [%{standing, replay_key, kid, alg, nonce}]}` when every signature is valid, else
-  `{:error, :refused}` (mediation) or `{:error, {:certificate_refused, [standing]}}`.
+  `{:ok, [%{standing, replay_key, kid, alg, nonce}]}` when every signature is valid and unique
+  valid signers meet `c.threshold`, else `{:error, :refused}` (mediation) or
+  `{:error, {:certificate_refused, [standing | :threshold_unmet]}}`.
   """
   def standings(c, e, ctx) do
     with :ok <- CompleteMediation.admit(e, c, ctx) do
@@ -36,9 +48,17 @@ defmodule AshA2A.C2.CertificateVerifier do
         [_ | _] = sigs when is_list(sigs) ->
           results = Enum.map(sigs, &verify_one(&1, c, e, ctx))
 
-          if Enum.all?(results, &CryptoStanding.valid?(&1.standing)),
-            do: {:ok, results},
-            else: {:error, {:certificate_refused, Enum.map(results, & &1.standing)}}
+          if Enum.all?(results, &CryptoStanding.valid?(&1.standing)) do
+            count = unique_valid_signer_count(results)
+
+            if is_integer(c.threshold) and c.threshold >= 1 and count >= c.threshold do
+              {:ok, results}
+            else
+              {:error, {:certificate_refused, [:threshold_unmet]}}
+            end
+          else
+            {:error, {:certificate_refused, Enum.map(results, & &1.standing)}}
+          end
 
         _ ->
           {:error, {:certificate_refused, [{:invalid, :no_signatures}]}}
@@ -46,8 +66,27 @@ defmodule AshA2A.C2.CertificateVerifier do
     end
   end
 
+  defp unique_valid_signer_count(results) do
+    results
+    |> Enum.flat_map(fn
+      %{standing: {:valid, info}, kid: fallback_kid} when is_map(info) ->
+        kid = Map.get(info, :kid) || fallback_kid
+        cid = Map.get(info, :custodian_id)
+        [{kid, cid}]
+
+      _ ->
+        []
+    end)
+    |> Enum.uniq_by(fn {kid, _cid} -> kid end)
+    |> Enum.uniq_by(fn {kid, cid} ->
+      if is_nil(cid), do: {:kid, kid}, else: {:custodian, cid}
+    end)
+    |> length()
+  end
+
   defp verify_one(sig, c, e, ctx) when is_map(sig) do
-    alg = field(sig, :alg) || c.alg
+    cert_alg = c.alg
+    alg = field(sig, :alg) || cert_alg
     kid = field(sig, :kid) || c.kid
     nonce = field(sig, :nonce) || c.nonce
     raw = field(sig, :signature)
@@ -78,21 +117,24 @@ defmodule AshA2A.C2.CertificateVerifier do
     standing =
       with true <- is_binary(raw) or {:invalid, :bad_signature},
            {:ok, _} <- window |> tag_window(),
-           registry when not is_nil(registry) <- Map.get(ctx, :registry),
+           registry when not is_nil(registry) and registry != false <- Map.get(ctx, :registry),
+           {:ok, required_profile} <- required_profile(ctx),
+           :ok <- admit_cert_alg(required_profile, cert_alg),
+           :ok <- admit_alg(required_profile, alg),
            {:ok, bytes} <- signed_message(fields),
            {:ok, env} <- envelope(fields, bytes, raw) do
-        opts =
-          [audience: Map.get(ctx, :audience), now: Map.get(ctx, :now)]
-          |> Keyword.merge(
-            case Map.get(ctx, :required_profile) do
-              nil -> []
-              p -> [required_profile: p]
-            end
-          )
+        opts = [
+          audience: Map.get(ctx, :audience),
+          now: Map.get(ctx, :now),
+          required_profile: required_profile
+        ]
 
         CryptoStanding.verify(env, bytes, registry, opts)
       else
         nil -> {:invalid, :no_registry}
+        false -> {:invalid, :no_registry}
+        {:error, {:"0xE820", _} = refusal} -> {:invalid, refusal}
+        {:error, r} -> {:invalid, r}
         {:invalid, _} = i -> i
       end
 
@@ -146,6 +188,40 @@ defmodule AshA2A.C2.CertificateVerifier do
         end
     end
   end
+
+  defp required_profile(ctx) do
+    case {Map.get(ctx, :required_profile), Map.get(ctx, :crypto_profile)} do
+      {nil, nil} ->
+        {:ok, @profile_cnsa2}
+
+      {req, nil} ->
+        normalize_profile(req)
+
+      {nil, cp} ->
+        normalize_profile(cp)
+
+      {req, cp} ->
+        case {normalize_profile(req), normalize_profile(cp)} do
+          {{:ok, p}, {:ok, p}} -> {:ok, p}
+          {{:ok, _}, {:ok, _}} -> {:invalid, {:"0xE820", {:profile_mismatch, {req, cp}}}}
+          {{:invalid, _} = err, _} -> err
+          {_, {:invalid, _} = err} -> err
+        end
+    end
+  end
+
+  defp normalize_profile(p) when p in @cnsa2_profiles, do: {:ok, @profile_cnsa2}
+  defp normalize_profile(p) when p in @eu_nato_profiles, do: {:ok, @profile_eu_nato_hybrid}
+  defp normalize_profile(p), do: {:invalid, {:"0xE820", {:unsupported_crypto_profile, p}}}
+
+  defp admit_cert_alg(_profile, nil), do: :ok
+  defp admit_cert_alg(profile, alg), do: admit_alg(profile, alg)
+
+  defp admit_alg(profile, alg) when profile in [@profile_cnsa2, @profile_eu_nato_hybrid],
+    do: Suite.admit(profile, alg, :verify)
+
+  defp admit_alg(p, _alg),
+    do: {:invalid, {:"0xE820", {:unsupported_crypto_profile, p}}}
 
   defp field(map, key), do: Map.get(map, key)
 end

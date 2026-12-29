@@ -27,10 +27,10 @@ defmodule AshA2A.Gall.ProcessIntervention do
   `evidence_ceiling: "AUTHORIZED_DO"` and `postcondition_standing: "VERIFIED"`.
   """
 
+  alias AshA2A.Gall.Fields
   alias AshA2A.{Authority, Command, CommandBus, Postcondition, Receipt}
 
   @sha ~r/\A[0-9a-f]{40}\z/
-  @digest ~r/\Asha256:[0-9a-f]{64}\z/
   @repository ~r/\A[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\z/
 
   @finding_classes ~w(conformance prediction attribution postcondition)
@@ -41,15 +41,15 @@ defmodule AshA2A.Gall.ProcessIntervention do
 
   @spec admit(map(), keyword()) :: {:ok, map()} | {:error, term()}
   def admit(finding, opts \\ []) when is_map(finding) do
-    producer_repository = field(finding, :producer_repository)
-    producer_sha = field(finding, :producer_sha)
-    evidence_digest = field(finding, :evidence_digest)
-    semantic_subject_digest = field(finding, :semantic_subject_digest)
-    finding_class = field(finding, :finding_class)
-    finding_type = field(finding, :finding_type)
-    candidate_class = field(finding, :candidate_class)
-    horizon = field(finding, :horizon)
-    vocabulary = field(finding, :vocabulary)
+    producer_repository = Fields.get(finding, :producer_repository)
+    producer_sha = Fields.get(finding, :producer_sha)
+    evidence_digest = Fields.get(finding, :evidence_digest)
+    semantic_subject_digest = Fields.get(finding, :semantic_subject_digest)
+    finding_class = Fields.get(finding, :finding_class)
+    finding_type = Fields.get(finding, :finding_type)
+    candidate_class = Fields.get(finding, :candidate_class)
+    horizon = Fields.get(finding, :horizon)
+    vocabulary = Fields.get(finding, :vocabulary)
 
     with :ok <- no_secrets(finding),
          :ok <- repository(producer_repository),
@@ -169,8 +169,7 @@ defmodule AshA2A.Gall.ProcessIntervention do
 
   defp observation_binding(%Postcondition{id: id}, observation) do
     case observation[:postcondition_id] || observation["postcondition_id"] do
-      nil -> :ok
-      ^id -> :ok
+      ^id when not is_nil(id) and id != "" -> :ok
       _ -> {:error, :observer_postcondition_subject_mismatch}
     end
   end
@@ -202,12 +201,9 @@ defmodule AshA2A.Gall.ProcessIntervention do
   end
 
   defp authority_binding(%Command{authority: %Authority{} = authority} = command) do
-    if Authority.admits?(authority, %{
-         principal_id: command.principal_id,
-         capability_id: command.capability_id
-       }),
-       do: :ok,
-       else: {:error, :authority_mismatch}
+    if Authority.admits?(authority, command),
+      do: :ok,
+      else: {:error, :authority_mismatch}
   end
 
   defp authority_binding(%Command{authority: nil}), do: {:error, :authority_required}
@@ -221,7 +217,7 @@ defmodule AshA2A.Gall.ProcessIntervention do
     max_consequences = Keyword.get(opts, :max_consequences)
     expected = Keyword.get(opts, :expected_postcondition)
     # Command.metadata is typed `map()` (never nil), so the old `|| %{}` fallback was dead.
-    idempotency_key = field(command.metadata, :idempotency_key)
+    idempotency_key = Fields.get(command.metadata, :idempotency_key)
 
     cond do
       not is_map(scope) or map_size(scope) == 0 ->
@@ -230,7 +226,7 @@ defmodule AshA2A.Gall.ProcessIntervention do
       max_consequences != 1 ->
         {:error, :intervention_budget_must_be_one}
 
-      field(scope, :input_digest) != canonical_digest(command.input) ->
+      Fields.get(scope, :input_digest) != canonical_digest(command.input) ->
         {:error, :intervention_scope_input_mismatch}
 
       not is_binary(idempotency_key) or idempotency_key == "" ->
@@ -272,10 +268,10 @@ defmodule AshA2A.Gall.ProcessIntervention do
   # disagrees with the rule is refused rather than silently ignored.
   defp capability(finding, rules) when is_map(rules) do
     key =
-      {field(finding, :vocabulary), field(finding, :finding_type),
-       field(finding, :candidate_class)}
+      {Fields.get(finding, :vocabulary), Fields.get(finding, :finding_type),
+       Fields.get(finding, :candidate_class)}
 
-    requested = field(finding, :requested_capability_id)
+    requested = Fields.get(finding, :requested_capability_id)
 
     case Map.get(rules, key) do
       value when is_binary(value) and value != "" ->
@@ -323,16 +319,19 @@ defmodule AshA2A.Gall.ProcessIntervention do
 
   defp allowed(_value, _allowed, required, _mismatch), do: {:error, required}
 
-  defp field(map, key) when is_map(map), do: Map.get(map, key) || Map.get(map, to_string(key))
+  defp no_secrets(value) when is_struct(value),
+    do: value |> Map.from_struct() |> no_secrets()
 
   defp no_secrets(value) when is_map(value) do
     case Enum.find(value, fn {key, nested} ->
-           String.downcase(to_string(key)) in @secret_keys or secret_value?(nested)
+           secret_key?(key) or secret_value?(nested)
          end) do
       nil ->
-        Enum.reduce_while(value, :ok, fn {_key, nested}, :ok ->
-          case no_secrets(nested) do
-            :ok -> {:cont, :ok}
+        Enum.reduce_while(value, :ok, fn {key, nested}, :ok ->
+          with :ok <- no_secrets(key),
+               :ok <- no_secrets(nested) do
+            {:cont, :ok}
+          else
             error -> {:halt, error}
           end
         end)
@@ -351,7 +350,18 @@ defmodule AshA2A.Gall.ProcessIntervention do
     end)
   end
 
+  defp no_secrets(value) when is_tuple(value),
+    do: value |> Tuple.to_list() |> no_secrets()
+
   defp no_secrets(_), do: :ok
+
+  defp secret_key?(key) when is_atom(key),
+    do: (key |> Atom.to_string() |> String.downcase()) in @secret_keys
+
+  defp secret_key?(key) when is_binary(key),
+    do: String.downcase(key) in @secret_keys
+
+  defp secret_key?(_), do: false
 
   defp secret_value?(value) when is_binary(value),
     do: String.starts_with?(String.downcase(value), "bearer ")
@@ -366,10 +376,8 @@ defmodule AshA2A.Gall.ProcessIntervention do
 
   defp repository(_), do: {:error, :producer_repository}
 
-  defp digest(value, field) when is_binary(value),
-    do: if(Regex.match?(@digest, value), do: :ok, else: {:error, field})
-
-  defp digest(_, field), do: {:error, field}
+  defp digest(value, field),
+    do: if(Fields.sha512_digest?(value), do: :ok, else: {:error, field})
 
   defp sha(value, field, 40) when is_binary(value),
     do: if(Regex.match?(@sha, value), do: :ok, else: {:error, field})
@@ -378,20 +386,7 @@ defmodule AshA2A.Gall.ProcessIntervention do
 
   @doc false
   @spec canonical_digest(term()) :: String.t()
-  def canonical_digest(value) do
-    "sha256:" <>
-      (:crypto.hash(:sha256, :erlang.term_to_binary(canonical(value), [:deterministic]))
-       |> Base.encode16(case: :lower))
-  end
-
-  defp canonical(value) when is_map(value) and not is_struct(value),
-    do:
-      value
-      |> Enum.map(fn {key, nested} -> {to_string(key), canonical(nested)} end)
-      |> Enum.sort()
-
-  defp canonical(value) when is_list(value), do: Enum.map(value, &canonical/1)
-  defp canonical(value), do: value
+  defdelegate canonical_digest(value), to: AshA2A.Gall.Closure.Determinism, as: :digest
 
   @doc false
   # S42 refusal totality: every typed refusal this module returns is classified

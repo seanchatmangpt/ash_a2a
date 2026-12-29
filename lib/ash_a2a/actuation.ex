@@ -102,7 +102,8 @@ defmodule AshA2A.Actuation do
   end
 
   @doc """
-  SHA-256 of any term, prefixed `sha256:` to match `AshA2A.SemanticSubject`.
+  SHA-512 of any term, prefixed `sha512:` to match `AshA2A.SemanticSubject`
+  and `AshA2A.Receipt.RProjection`.
 
   Encoded with `[:deterministic]`: plain `:erlang.term_to_binary/1` writes
   atom-keyed map entries in the VM's atom-table order, so the same value
@@ -111,10 +112,10 @@ defmodule AshA2A.Actuation do
   """
   @spec digest(term()) :: String.t()
   def digest(term) do
-    "sha256:" <>
+    "sha512:" <>
       (term
        |> :erlang.term_to_binary([:deterministic])
-       |> then(&:crypto.hash(:sha256, &1))
+       |> then(&:crypto.hash(:sha512, &1))
        |> Base.encode16(case: :lower))
   end
 

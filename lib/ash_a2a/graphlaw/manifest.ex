@@ -77,16 +77,15 @@ defmodule AshA2A.GraphLaw.Manifest do
   end
 
   @doc """
-  Recomputes the real `sha256` and `blake3` of `artifact_path` and compares
-  them to what `manifest` claims.
+  Recomputes the real `sha256` and `sha512` digests of `artifact_path` in-BEAM
+  via `:crypto` and compares them to what `manifest` claims.
 
-  `blake3` is computed by the real `b3sum` executable when one is available;
-  when it is not, blake3 verification is reported as `:skipped` with a reason
-  rather than silently passing. `sha256` is always computed in-BEAM via
-  `:crypto` and is never skipped.
+  Fails closed with `{:error, %{code: :digest_mismatch, ...}}` if the byte
+  size or either digest is missing or does not match; there is no `:skipped`
+  fallback.
   """
   @spec verify_digests(map(), String.t(), keyword()) :: {:ok, map()} | {:error, map()}
-  def verify_digests(manifest, artifact_path, opts \\ []) do
+  def verify_digests(manifest, artifact_path, _opts \\ []) do
     case File.read(artifact_path) do
       {:error, reason} ->
         {:error,
@@ -97,11 +96,10 @@ defmodule AshA2A.GraphLaw.Manifest do
 
       {:ok, bytes} ->
         actual_sha = sha256_hex(bytes)
+        actual_sha512 = sha512_hex(bytes)
         claimed_sha = get_in(manifest, ["artifact", "sha256"])
-        claimed_b3 = get_in(manifest, ["artifact", "blake3"])
+        claimed_sha512 = get_in(manifest, ["artifact", "sha512"])
         claimed_size = get_in(manifest, ["artifact", "bytes"])
-
-        blake3 = blake3_hex(artifact_path, opts)
 
         result = %{
           path: artifact_path,
@@ -109,14 +107,15 @@ defmodule AshA2A.GraphLaw.Manifest do
           bytes_claimed: claimed_size,
           sha256_actual: actual_sha,
           sha256_claimed: claimed_sha,
-          sha256_match: actual_sha == claimed_sha,
-          blake3_claimed: claimed_b3,
-          blake3_actual: elem_or_nil(blake3),
-          blake3_status: blake3_status(blake3, claimed_b3)
+          sha256_match: secure_equal?(actual_sha, claimed_sha),
+          sha512_claimed: claimed_sha512,
+          sha512_actual: actual_sha512,
+          sha512_match: secure_equal?(actual_sha512, claimed_sha512),
+          sha512_status: sha512_status(actual_sha512, claimed_sha512)
         }
 
-        if result.sha256_match and byte_size(bytes) == claimed_size and
-             result.blake3_status != :mismatch do
+        if result.sha256_match and result.sha512_match and
+             byte_size(bytes) == claimed_size do
           {:ok, result}
         else
           {:error, Map.put(result, :code, :digest_mismatch)}
@@ -125,27 +124,13 @@ defmodule AshA2A.GraphLaw.Manifest do
   end
 
   @doc """
-  Computes the real BLAKE3 hex digest of `path` using the `b3sum` executable.
-
-  Returns `{:ok, hex}`, or `{:skipped, reason}` when no `b3sum` is on `PATH`.
-  There is no pure-Elixir BLAKE3 implementation in this dependency set, and
-  this repository will not hand-roll one -- an absent tool is reported as
-  absent, never approximated.
+  Prefixed lowercase hex SHA-512 (`"sha512:" <> hex`) of a binary, computed
+  in-BEAM via `:crypto`.
   """
-  @spec blake3_hex(String.t(), keyword()) :: {:ok, String.t()} | {:skipped, String.t()}
-  def blake3_hex(path, opts \\ []) do
-    candidate = Keyword.get(opts, :b3sum) || System.get_env("ASH_A2A_B3SUM") || "b3sum"
-
-    case System.find_executable(candidate) do
-      nil ->
-        {:skipped, "no `#{candidate}` executable on PATH; set ASH_A2A_B3SUM to enable"}
-
-      exe ->
-        case System.cmd(exe, ["--no-names", path]) do
-          {out, 0} -> {:ok, String.trim(out)}
-          {out, code} -> {:skipped, "#{candidate} exited #{code}: #{String.trim(out)}"}
-        end
-    end
+  @spec sha512_hex(binary()) :: String.t()
+  def sha512_hex(bytes) when is_binary(bytes) do
+    hex = :crypto.hash(:sha512, bytes) |> Base.encode16(case: :lower)
+    "sha512:" <> hex
   end
 
   @doc "Lowercase hex SHA-256 of a binary."
@@ -240,11 +225,14 @@ defmodule AshA2A.GraphLaw.Manifest do
     end
   end
 
-  defp elem_or_nil({:ok, hex}), do: hex
-  defp elem_or_nil({:skipped, _}), do: nil
+  defp sha512_status(_actual, nil), do: :missing
 
-  defp blake3_status({:skipped, _}, _claimed), do: :skipped
-  defp blake3_status({:ok, _}, nil), do: :unclaimed
-  defp blake3_status({:ok, hex}, claimed) when hex == claimed, do: :match
-  defp blake3_status({:ok, _}, _claimed), do: :mismatch
+  defp sha512_status(actual, claimed) when is_binary(claimed) do
+    if secure_equal?(actual, claimed), do: :match, else: :mismatch
+  end
+
+  defp sha512_status(_actual, _claimed), do: :mismatch
+
+  defp secure_equal?(a, b),
+    do: is_binary(a) and is_binary(b) and byte_size(a) == byte_size(b) and :crypto.hash_equals(a, b)
 end

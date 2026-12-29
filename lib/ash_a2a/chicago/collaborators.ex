@@ -609,7 +609,7 @@ defmodule AshA2A.Chicago.Collaborators do
   # --- telemetry --------------------------------------------------------------
 
   defp emit_violation(violation) do
-    :telemetry.execute(@violation, %{system_time: System.system_time()}, violation)
+    :telemetry.execute(@violation, %{count: 1}, violation)
   end
 
   defp emit_inventoried(%Inventory{} = inv) do
@@ -693,7 +693,23 @@ defmodule AshA2A.Chicago.Collaborators do
       |> Enum.map(fn {_mod, fun, arity} -> "#{fun}/#{arity}" end)
       |> Enum.sort()
     else
-      _ -> []
+      false ->
+        []
+
+      {:error, :enoent} ->
+        []
+
+      {:error, :beam_lib, {:file_error, _file, :enoent}} ->
+        []
+
+      {:error, {:no_beam_file, reason}} ->
+        raise "cannot resolve BEAM file for #{inspect(module)}: #{inspect(reason)}"
+
+      {:error, :beam_lib, reason} ->
+        raise "cannot read BEAM imports for #{inspect(module)}: #{inspect(reason)}"
+
+      {:error, reason} ->
+        raise "cannot inspect imports for #{inspect(module)}: #{inspect(reason)}"
     end
   end
 

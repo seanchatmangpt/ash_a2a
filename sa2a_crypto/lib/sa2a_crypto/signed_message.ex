@@ -128,11 +128,17 @@ defmodule Sa2aCrypto.SignedMessage do
     n = byte_size(pre)
 
     case bytes do
-      <<^pre::binary-size(^n), json::binary>> ->
-        case Sa2aCrypto.StrictJson.decode(json) do
-          {:ok, m} when is_map(m) -> {:ok, m}
-          _ -> {:error, :malformed_message}
+      <<^pre::binary-size(^n), json::binary>> when byte_size(json) <= @max_bytes ->
+        with {:ok, m} when is_map(m) <- Sa2aCrypto.StrictJson.decode(json),
+             :ok <- check_fields(m) do
+          {:ok, m}
+        else
+          {:error, _reason} -> {:error, :malformed_message}
+          {:ok, _non_map} -> {:error, :malformed_message}
         end
+
+      <<^pre::binary-size(^n), _json::binary>> ->
+        {:error, :malformed_message}
 
       _ ->
         {:error, :bad_domain}
@@ -141,6 +147,6 @@ defmodule Sa2aCrypto.SignedMessage do
 
   def parse(_), do: {:error, :malformed_message}
 
-  @doc "`sha256:<hex>` digest of message bytes."
-  def digest(bytes), do: "sha256:" <> Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)
+  @doc "`sha512:<hex>` digest of message bytes."
+  def digest(bytes), do: "sha512:" <> Base.encode16(:crypto.hash(:sha512, bytes), case: :lower)
 end

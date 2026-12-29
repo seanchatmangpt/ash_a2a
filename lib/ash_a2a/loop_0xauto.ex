@@ -15,9 +15,9 @@ defmodule AshA2A.Loop0xAuto do
     * Hard single-WIP trunk discipline: `wip_ceiling/0 == 1`, `wip_active in 0..1`.
     * Strict `(epoch, seq)` monotonicity across consecutive receipts.
     * Bounded `:verify -> :mutate` replan depth when `:max_replan_depth` is set.
-    * Domain-separated truncated SHA-512 (first 32 bytes) digest chaining with
+    * Domain-separated full 64-byte SHA-512 digest chaining with
       `last_committed_digest` restoration on `:rollback -> :sense`.
-    * Constant-time 32-byte digest comparison via `:crypto.hash_equals/2`.
+    * Constant-time 64-byte digest comparison via `:crypto.hash_equals/2`.
     * Typed `{:error, atom()}` refusals with catch-all `:invalid_input`.
   """
 
@@ -27,8 +27,8 @@ defmodule AshA2A.Loop0xAuto do
   @wip_ceiling 1
   @u64_max 0xFFFF_FFFF_FFFF_FFFF
   @u32_max 0xFFFF_FFFF
-  @zero_digest <<0::256>>
-  @zero_digest_hex String.duplicate("0", 64)
+  @zero_digest <<0::512>>
+  @zero_digest_hex String.duplicate("0", 128)
 
   @states [:sense, :ingest, :validate, :mutate, :verify, :commit, :rollback, :refused]
 
@@ -51,7 +51,7 @@ defmodule AshA2A.Loop0xAuto do
           | :chain_broken
           | :invalid_input
 
-  @type digest_input :: <<_::256>> | binary()
+  @type digest_input :: <<_::512>> | binary()
 
   @type receipt :: %{
           optional(atom() | binary()) => term()
@@ -77,11 +77,11 @@ defmodule AshA2A.Loop0xAuto do
   @spec states() :: [state(), ...]
   def states, do: @states
 
-  @doc "Zero 32-byte genesis digest anchor."
-  @spec zero_digest() :: <<_::256>>
+  @doc "Zero 64-byte genesis digest anchor."
+  @spec zero_digest() :: <<_::512>>
   def zero_digest, do: @zero_digest
 
-  @doc "Zero 64-character lowercase hex genesis digest anchor."
+  @doc "Zero 128-character lowercase hex genesis digest anchor."
   @spec zero_digest_hex() :: binary()
   def zero_digest_hex, do: @zero_digest_hex
 
@@ -110,23 +110,24 @@ defmodule AshA2A.Loop0xAuto do
   defp transition_allowed?(_, _), do: false
 
   @doc """
-  Computes the canonical 32-byte truncated SHA-512 receipt digest encoded as a
-  64-character lowercase hex string.
+  Computes the canonical full 64-byte SHA-512 receipt digest encoded as a
+  128-character lowercase hex string.
 
-  The preimage matches `graphlaw/src/autonomic_loop.rs::LoopReceipt::compute_digest`:
+  The preimage follows `graphlaw/src/autonomic_loop.rs::LoopReceipt::compute_digest`
+  with full 64-byte `prev_digest` and full 64-byte SHA-512 output:
 
       digest_domain
       <> epoch::little-u64
       <> seq::little-u64
       <> state_str
       <> <<0>>
-      <> prev_digest::32-bytes
+      <> prev_digest::64-bytes
       <> replan_depth::little-u32
       <> wip_active::little-u64
       <> byte_size(payload)::little-u64
       <> payload
 
-  Returns `{:ok, hex64}` or `{:error, :invalid_input}`.
+  Returns `{:ok, hex128}` or `{:error, :invalid_input}`.
   """
   @spec compute_digest(term(), term()) :: {:ok, binary()} | {:error, :invalid_input}
   def compute_digest(receipt, payload) do
@@ -136,10 +137,10 @@ defmodule AshA2A.Loop0xAuto do
   end
 
   @doc """
-  Computes the canonical 32-byte raw truncated SHA-512 receipt digest.
-  Returns `{:ok, <<_::256>>}` or `{:error, :invalid_input}`.
+  Computes the canonical 64-byte raw SHA-512 receipt digest.
+  Returns `{:ok, <<_::512>>}` or `{:error, :invalid_input}`.
   """
-  @spec compute_digest_raw(term(), term()) :: {:ok, <<_::256>>} | {:error, :invalid_input}
+  @spec compute_digest_raw(term(), term()) :: {:ok, <<_::512>>} | {:error, :invalid_input}
   def compute_digest_raw(receipt, payload) when is_map(receipt) and is_binary(payload) do
     with {:ok, epoch} <- fetch_u64(receipt, :epoch, "epoch"),
          {:ok, seq} <- fetch_u64(receipt, :seq, "seq"),
@@ -163,7 +164,7 @@ defmodule AshA2A.Loop0xAuto do
         payload
       ]
 
-      <<digest::binary-size(32), _rest::binary-size(32)>> = :crypto.hash(:sha512, preimage)
+      <<digest::binary-size(64)>> = :crypto.hash(:sha512, preimage)
       {:ok, digest}
     end
   end
@@ -180,7 +181,7 @@ defmodule AshA2A.Loop0xAuto do
          {:ok, actual} <- fetch_digest(receipt, :state_digest, "state_digest") do
       ct_eq(actual, expected)
     else
-      _ -> false
+      {:error, :invalid_input} -> false
     end
   end
 
@@ -195,9 +196,9 @@ defmodule AshA2A.Loop0xAuto do
     * `:max_replan_depth` — optional non-negative integer (`0..u32_max`). When
       provided, rejects any receipt whose `replan_depth` exceeds it and any
       `:verify -> :mutate` transition that fails to stay within bounds.
-    * `:genesis_digest` — optional 32-byte binary or 64-char lowercase hex
+    * `:genesis_digest` — optional 64-byte binary or 128-char lowercase hex
       string that must match `hd(receipts).prev_digest` (constant-time).
-    * `:head_digest` — optional 32-byte binary or 64-char lowercase hex string
+    * `:head_digest` — optional 64-byte binary or 128-char lowercase hex string
       that must match `List.last(receipts).state_digest` (constant-time).
     * `:payloads` — optional list of binaries (same length as `receipts`). When
       provided, each receipt's `state_digest` is recomputed and compared in
@@ -492,19 +493,19 @@ defmodule AshA2A.Loop0xAuto do
   defp normalize_state("refused"), do: {:ok, :refused}
   defp normalize_state(_), do: {:error, :invalid_input}
 
-  defp normalize_digest(<<digest::binary-size(32)>>), do: {:ok, digest}
+  defp normalize_digest(<<digest::binary-size(64)>>), do: {:ok, digest}
 
-  defp normalize_digest(hex) when is_binary(hex) and byte_size(hex) == 64 do
+  defp normalize_digest(hex) when is_binary(hex) and byte_size(hex) == 128 do
     case Base.decode16(hex, case: :lower) do
-      {:ok, <<digest::binary-size(32)>>} -> {:ok, digest}
+      {:ok, <<digest::binary-size(64)>>} -> {:ok, digest}
       _ -> {:error, :invalid_input}
     end
   end
 
   defp normalize_digest(_), do: {:error, :invalid_input}
 
-  # Constant-time equality over fixed 32-byte digests via Erlang :crypto.
-  defp ct_eq(<<a::binary-size(32)>>, <<b::binary-size(32)>>),
+  # Constant-time equality over fixed 64-byte digests via Erlang :crypto.
+  defp ct_eq(<<a::binary-size(64)>>, <<b::binary-size(64)>>),
     do: :crypto.hash_equals(a, b)
 
   defp ct_eq(_, _), do: false

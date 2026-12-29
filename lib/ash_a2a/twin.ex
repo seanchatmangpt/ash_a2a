@@ -51,7 +51,15 @@ defmodule AshA2A.Twin do
       |> Enum.map(fn {_id, pid, _type, _modules} -> pid end)
     rescue
       # supervisor mid-restart or stopped: no live twins observable
-      _ -> []
+      _ in [
+        ArgumentError,
+        ErlangError,
+        FunctionClauseError,
+        MatchError,
+        Protocol.UndefinedError,
+        RuntimeError
+      ] ->
+        []
     catch
       :exit, _ -> []
     end

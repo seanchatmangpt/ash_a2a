@@ -54,8 +54,10 @@ defmodule AshA2A.Genesis.McpAffordance do
   """
   @doc since: "26.12.13"
   @spec validate(term()) :: :ok | affordance_refusal()
-  def validate(%{pinned: pinned, presented: presented, task_state: task_state}) do
+  def validate(%{pinned: pinned, presented: presented, task_state: task_state})
+      when is_atom(task_state) do
     cond do
+      task_state not in AshA2A.TaskLifecycle.states() -> {:error, :"0xE847"}
       presented == pinned -> :ok
       task_state in @terminal -> {:error, :"0xE847"}
       true -> {:error, :"0xE847"}

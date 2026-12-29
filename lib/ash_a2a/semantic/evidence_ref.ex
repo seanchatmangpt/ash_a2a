@@ -72,7 +72,7 @@ defmodule AshA2A.Semantic.EvidenceRef do
   @spec digest(map()) :: {:ok, String.t()} | {:error, map()}
   def digest(ref) do
     with {:ok, admitted} <- admit(ref) do
-      AshA2A.Identity.Canonical.digest(admitted)
+      AshA2A.Identity.Canonical.digest_sha512(admitted)
     end
   end
 

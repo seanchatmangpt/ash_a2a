@@ -90,6 +90,7 @@ defmodule AshA2A.ArchitectureVerifier.ChicagoRollup do
     KnowledgeHooks,
     OcelValidity,
     OfflineReplay,
+    ReactiveCascade,
     ReceiptBinding,
     SemanticEnvelope
   }
@@ -103,7 +104,8 @@ defmodule AshA2A.ArchitectureVerifier.ChicagoRollup do
     ReceiptBinding,
     OfflineReplay,
     KnowledgeHooks,
-    OcelValidity
+    OcelValidity,
+    ReactiveCascade
   ]
 
   @doc "The Chicago court modules this rollup runs, in the order `checks/0` reports them."
@@ -112,7 +114,9 @@ defmodule AshA2A.ArchitectureVerifier.ChicagoRollup do
 
   @doc "Runs every rolled-up Chicago court for real and returns one result per court."
   @spec checks() :: [result()]
-  def checks, do: Enum.map(@courts, &check_court/1)
+  def checks do
+    if @courts == [], do: [], else: Enum.map(@courts, &check_court/1)
+  end
 
   @doc false
   @spec check_court(module()) :: result()

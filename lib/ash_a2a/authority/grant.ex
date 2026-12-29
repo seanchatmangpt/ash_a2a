@@ -119,10 +119,17 @@ defmodule AshA2A.Authority.Grant do
   end
 
   def authorize(auth_identity, capability_id, opts) when is_binary(capability_id) do
-    policy = policy(opts)
-    {authority, reason} = decide(policy, auth_identity, capability_id, opts)
-    emit_decision(auth_identity, authority, capability_id, reason, policy, opts)
+    if blank_identity?(auth_identity) do
+      authorize(nil, capability_id, opts)
+    else
+      policy = policy(opts)
+      {authority, reason} = decide(policy, auth_identity, capability_id, opts)
+      emit_decision(auth_identity, authority, capability_id, reason, policy, opts)
+    end
   end
+
+  defp blank_identity?(value) when is_binary(value), do: String.trim(value) == ""
+  defp blank_identity?(_value), do: false
 
   # RFC-SA2A-002 §64/§67 decision evidence: every grant decision -- granted or
   # refused, and why -- is emitted at this boundary as
@@ -153,7 +160,10 @@ defmodule AshA2A.Authority.Grant do
         }
       )
     rescue
-      _ -> :ok
+      ArgumentError -> :ok
+      UndefinedFunctionError -> :ok
+      FunctionClauseError -> :ok
+      ErlangError -> :ok
     end
 
     authority
@@ -331,11 +341,11 @@ defmodule AshA2A.Authority.Grant do
   before, during, and after it, or the call refuses outright and the
   original grant is untouched.
 
-  `opts[:expires_at]` is the new `expires_at` (`DateTime.t() | nil`; `nil`
-  means "no time bound", matching `AshA2A.Authority.new/3`'s own convention)
-  -- defaults to `nil` when omitted, so an unqualified `renew/3` call renews
-  to permanent, matching `grant/3`'s own default when no `:expires_at` is
-  given.
+  `opts[:expires_at]` is the new `expires_at` (`DateTime.t()`, required).
+  Omitting `:expires_at` or passing `nil` refuses with
+  `{:error, %{reason: :expires_at_required, capability_id: capability_id}}`;
+  passing any other non-`DateTime` value refuses with
+  `{:error, %{reason: :invalid_expires_at, capability_id: capability_id}}`.
 
   Refuses `{:error, %{reason: :renew_unsupported, capability_id: capability_id}}`
   when the configured broker does not implement the optional `renew/4`
@@ -356,8 +366,21 @@ defmodule AshA2A.Authority.Grant do
           :ok | {:error, AshA2A.Authority.Broker.refusal()}
   def renew(%Identity{kind: :principal} = subject, capability_id, opts \\ [])
       when is_binary(capability_id) do
-    new_expires_at = Keyword.get(opts, :expires_at)
+    case Keyword.fetch(opts, :expires_at) do
+      {:ok, %DateTime{} = new_expires_at} ->
+        renew_with_broker(subject, capability_id, new_expires_at, opts)
 
+      {:ok, value} when not is_nil(value) ->
+        {:error, %{reason: :invalid_expires_at, capability_id: capability_id}}
+        |> emit_lifecycle(:renew, nil, subject, capability_id)
+
+      _missing_or_nil ->
+        {:error, %{reason: :expires_at_required, capability_id: capability_id}}
+        |> emit_lifecycle(:renew, nil, subject, capability_id)
+    end
+  end
+
+  defp renew_with_broker(subject, capability_id, new_expires_at, opts) do
     case resolve_broker(opts) do
       {:ok, module, broker_opts} ->
         if Code.ensure_loaded?(module) and function_exported?(module, :renew, 4) do
@@ -411,7 +434,10 @@ defmodule AshA2A.Authority.Grant do
     case resolve_broker(opts) do
       {:ok, module, broker_opts} ->
         if Code.ensure_loaded?(module) and function_exported?(module, :list_grants, 2) do
-          module.list_grants(subject, broker_opts)
+          case safe_broker_call(fn -> module.list_grants(subject, broker_opts) end) do
+            {:ok, grants} when is_list(grants) -> {:ok, grants}
+            _ -> :error
+          end
         else
           :error
         end
@@ -434,7 +460,7 @@ defmodule AshA2A.Authority.Grant do
 
   def to_ash_context(%Authority{} = authority) do
     %{
-      granted?: true,
+      granted?: authority.source != :model and not Authority.expired?(authority),
       principal_id: authority.subject && authority.subject.value,
       capability_id: authority.capability_id,
       token_id: authority.token_id && authority.token_id.value,
@@ -449,9 +475,7 @@ defmodule AshA2A.Authority.Grant do
   """
   @spec policy(keyword()) :: policy()
   def policy(opts \\ []) do
-    configured =
-      Keyword.get(opts, :policy) ||
-        Application.get_env(:ash_a2a, :authority_policy, @default_policy)
+    configured = fetch_opt_or_env(opts, :policy, :authority_policy, @default_policy)
 
     if configured in @policies do
       configured
@@ -467,19 +491,48 @@ defmodule AshA2A.Authority.Grant do
     end
   end
 
-  # `grant_expires_at/3` is an OPTIONAL broker callback. A broker that does not
-  # implement it is read as "standing grant, no time bound" -- exactly the
-  # pre-existing behaviour -- so no third-party implementation breaks. The same
-  # `Code.ensure_loaded?/1` + `function_exported?/3` idiom this repo already
-  # uses for `AshA2A.ReceiptStore.Ekv.durable?/0` and
-  # `AshA2A.Execution.FLAME.available?/0`.
+  # `grant_expires_at/3` is an OPTIONAL broker callback outside strict mode.
+  # In strict security mode (`AshA2A.Authority.SecurityPreflight.strict?/0`),
+  # a broker that does not export it is refused fail-closed (`:error`) rather
+  # than assumed unbounded. Outside strict mode it is read as "standing grant,
+  # no time bound" (`{:ok, nil}`) so legacy/test brokers keep working. When
+  # exported, `:error` or a raised/thrown/exited failure fails closed rather
+  # than defaulting `expires_at` to `nil` (permanent).
   defp grant_expires_at(module, subject, capability_id, broker_opts) do
-    if Code.ensure_loaded?(module) and function_exported?(module, :grant_expires_at, 3) do
-      case module.grant_expires_at(subject, capability_id, broker_opts) do
-        {:ok, expires_at} -> expires_at
-        :error -> nil
-      end
+    cond do
+      not Code.ensure_loaded?(module) ->
+        {:unavailable, :broker_not_loaded}
+
+      not function_exported?(module, :grant_expires_at, 3) ->
+        if AshA2A.Authority.SecurityPreflight.strict?() do
+          warn_once(
+            {:missing_grant_expires_at, module},
+            "ash_a2a: broker #{inspect(module)} does not export grant_expires_at/3; " <>
+              "refusing in strict security mode instead of assuming an unbounded grant."
+          )
+
+          :error
+        else
+          {:ok, nil}
+        end
+
+      true ->
+        safe_grant_expires_at(module, subject, capability_id, broker_opts)
     end
+  end
+
+  defp safe_grant_expires_at(module, subject, capability_id, broker_opts) do
+    case module.grant_expires_at(subject, capability_id, broker_opts) do
+      {:ok, nil} -> {:ok, nil}
+      {:ok, %DateTime{} = expires_at} -> {:ok, expires_at}
+      {:ok, _invalid} -> :error
+      :error -> :error
+      _other -> :error
+    end
+  rescue
+    exception -> {:unavailable, exception}
+  catch
+    kind, reason -> {:unavailable, {kind, reason}}
   end
 
   defp broker_authorize(auth_identity, capability_id, opts) do
@@ -492,26 +545,39 @@ defmodule AshA2A.Authority.Grant do
             {nil, :authority_broker_unavailable}
 
           true ->
-            # Deliberately the same constructor, and therefore the same
-            # deterministic `grant_token_id/2` token id, as before this fix --
-            # `AshA2A.Command.fingerprint/1` stability, and with it CommandBus
-            # replay detection for authenticated callers, depends on it.
-            #
-            # The grant's real `expires_at` is carried onto the synthesized
-            # authority. Without it the minted authority was always
-            # `expires_at: nil`, which made `Authority.admits?/2`'s own
-            # `not expired?(authority)` check structurally unreachable on the
-            # dispatch path -- a time bound that could never fail. Expiry is
-            # ENFORCED by `granted?/3` above; carrying it here is defence in
-            # depth, and it keeps the token id untouched so replay is unaffected.
-            authority =
-              Authority.from_verified_identity(
-                auth_identity,
-                capability_id,
-                grant_expires_at(module, subject, capability_id, broker_opts)
-              )
+            case grant_expires_at(module, subject, capability_id, broker_opts) do
+              {:ok, expires_at} ->
+                # Deliberately the same constructor, and therefore the same
+                # deterministic `grant_token_id/2` token id, as before this fix --
+                # `AshA2A.Command.fingerprint/1` stability, and with it CommandBus
+                # replay detection for authenticated callers, depends on it.
+                #
+                # The grant's real `expires_at` is carried onto the synthesized
+                # authority. Without it the minted authority was always
+                # `expires_at: nil`, which made `Authority.admits?/2`'s own
+                # `not expired?(authority)` check structurally unreachable on the
+                # dispatch path -- a time bound that could never fail. Expiry is
+                # ENFORCED by `granted?/3` above; carrying it here is defence in
+                # depth, and it keeps the token id untouched so replay is unaffected.
+                authority =
+                  Authority.from_verified_identity(
+                    auth_identity,
+                    capability_id,
+                    expires_at
+                  )
 
-            {%{authority | admitted_by: {module, broker_opts}}, :grant_standing}
+                if not Authority.expired?(authority) do
+                  {%{authority | admitted_by: {module, broker_opts}}, :grant_standing}
+                else
+                  {nil, :no_standing_grant}
+                end
+
+              :error ->
+                {nil, :no_standing_grant}
+
+              {:unavailable, _reason} ->
+                {nil, :authority_broker_unavailable}
+            end
 
           _not_granted ->
             {nil, :no_standing_grant}
@@ -562,18 +628,27 @@ defmodule AshA2A.Authority.Grant do
   defp refusal_reason(_other), do: nil
 
   defp resolve_broker(opts) do
-    case Keyword.get(opts, :broker) || Application.get_env(:ash_a2a, :authority_broker) do
+    case fetch_opt_or_env(opts, :broker, :authority_broker) do
       nil ->
         :error
 
-      {module, broker_opts} when is_atom(module) and is_list(broker_opts) ->
+      {module, broker_opts}
+      when is_atom(module) and not is_nil(module) and not is_boolean(module) and
+             is_list(broker_opts) ->
         {:ok, module, broker_opts}
 
-      module when is_atom(module) ->
+      module when is_atom(module) and not is_boolean(module) ->
         {:ok, module, []}
 
       _other ->
         :error
+    end
+  end
+
+  defp fetch_opt_or_env(opts, opt_key, env_key, default \\ nil) do
+    case Keyword.fetch(opts, opt_key) do
+      {:ok, value} -> value
+      :error -> Application.get_env(:ash_a2a, env_key, default)
     end
   end
 

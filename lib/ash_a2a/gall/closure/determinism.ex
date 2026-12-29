@@ -10,12 +10,12 @@ defmodule AshA2A.Gall.Closure.Determinism do
   tagged (`{:tuple, [...]}`) so `{:a, 1}` and `[:a, 1]` differ; maps are encoded as
   `{:map, entries}` where each entry is `[key_type_tag, key, value]`, sorted, so
   `%{a: 1}` and `%{"a" => 1}` differ while insertion order is irrelevant.
-  Digest format is `"sha256:<hex>"`.
+  Digest format is `"sha512:<hex>"`.
   """
 
   def digest(value) do
-    "sha256:" <>
-      (:crypto.hash(:sha256, :erlang.term_to_binary(canonical(value), [:deterministic]))
+    "sha512:" <>
+      (:crypto.hash(:sha512, :erlang.term_to_binary(canonical(value), [:deterministic]))
        |> Base.encode16(case: :lower))
   end
 

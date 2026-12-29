@@ -20,7 +20,11 @@ defmodule AshA2A.Gall.Closure.PlanningConsumer do
          standing: :candidate
        }}
     else
-      _ -> {:error, {:refused_gall, :planning_consumer, :invalid_candidate}}
+      nil ->
+        {:error, {:refused_gall, :planning_consumer, :invalid_candidate}}
+
+      value when not is_binary(value) ->
+        {:error, {:refused_gall, :planning_consumer, :invalid_candidate}}
     end
   end
 

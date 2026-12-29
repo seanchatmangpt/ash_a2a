@@ -60,7 +60,11 @@ defmodule AshA2A.CapabilityIndex.Compiler do
     |> Enum.sort_by(& &1.id)
   end
 
+  @mutating_action_types [:create, :update, :destroy]
+
   defp project(resource, action, override, domain) do
+    consequence = resolve_consequence(action.type, override)
+
     %Skill{
       id: capability_id(resource, action.name),
       name: override_value(override, :name, action.name),
@@ -70,7 +74,7 @@ defmodule AshA2A.CapabilityIndex.Compiler do
       description: override_value(override, :description, nil),
       tags: override_value(override, :tags, nil),
       expose?: true,
-      consequence: override_value(override, :consequence, default_consequence(action.type)),
+      consequence: consequence,
       arguments: derive_arguments(resource, action),
       hddl_operators: override_value(override, :hddl_operators, []),
       on_cancel: override_value(override, :on_cancel, nil),
@@ -89,14 +93,26 @@ defmodule AshA2A.CapabilityIndex.Compiler do
           override,
           :untrusted_content?,
           AshA2A.ConsequenceClass.default_untrusted(
-            AshA2A.ConsequenceClass.normalize(
-              override_value(override, :consequence, default_consequence(action.type))
-            )
+            AshA2A.ConsequenceClass.normalize(consequence)
           )
         ),
       reply: override_value(override, :reply, :task)
     }
   end
+
+  defp resolve_consequence(action_type, override) do
+    candidate = override_value(override, :consequence, default_consequence(action_type))
+    enforce_consequence_floor(action_type, candidate)
+  end
+
+  # SEC-04 floor: mutating Ash actions (:create/:update/:destroy) must never
+  # project with :observe, which bypasses authority, CommandBus admission, and receipts.
+  defp enforce_consequence_floor(action_type, :observe)
+       when action_type in @mutating_action_types do
+    default_consequence(action_type)
+  end
+
+  defp enforce_consequence_floor(_action_type, consequence), do: consequence
 
   # Derives real per-skill argument type data from canonical Ash
   # introspection. `AshA2A.Skill`'s own @moduledoc states the intent ("Action
@@ -229,7 +245,7 @@ defmodule AshA2A.CapabilityIndex.Compiler do
         description: override_value(incoming, :description, base.description),
         tags: override_value(incoming, :tags, base.tags),
         expose?: if(incoming.expose? == false, do: false, else: base.expose?),
-        consequence: override_value(incoming, :consequence, base.consequence),
+        consequence: merge_consequence(base.consequence, Map.get(incoming, :consequence)),
         hddl_operators:
           if(incoming.hddl_operators != [],
             do: incoming.hddl_operators,
@@ -263,4 +279,20 @@ defmodule AshA2A.CapabilityIndex.Compiler do
         reply: if(incoming.reply not in [nil, :task], do: incoming.reply, else: base.reply)
     }
   end
+
+  defp merge_consequence(base_consequence, incoming_consequence) do
+    if consequence_rank(incoming_consequence) >= consequence_rank(base_consequence) do
+      incoming_consequence
+    else
+      base_consequence
+    end
+  end
+
+  defp consequence_rank(nil), do: 0
+  defp consequence_rank(:observe), do: 1
+  defp consequence_rank(:change), do: 2
+  defp consequence_rank(:external_do), do: 3
+  defp consequence_rank(:external), do: 3
+  defp consequence_rank(:unknown), do: 4
+  defp consequence_rank(_other), do: 4
 end

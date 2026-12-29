@@ -64,7 +64,7 @@ defmodule AshA2A.Semantic.Envelope do
         "semanticBasis":        ["urn:sa2a:basis:shapes:v1"],
         "graph": {
           "mediaType": "text/turtle",
-          "digest":    "blake3:9b81...",
+          "digest":    "sha512:...",
           "content":   "@prefix ex: <https://example.org/> . ..."
         },
         "provenance":           {"agent": "urn:example:agent:a"},
@@ -83,7 +83,7 @@ defmodule AshA2A.Semantic.Envelope do
   does not grow without bound and does not re-export payloads it merely
   observed.
 
-  The evidence digest is a local SHA-256 over a sorted key=value rendering.
+  The evidence digest is a local SHA-512 over a sorted key=value rendering.
   It is deliberately **not** an RDF canonicalization: canonical graph
   identity (RFC S12) is `AshA2A.Semantic.CanonicalGraph` (RDFC-1.0 over
   RDF.ex; `praxis-graphlaw`'s wasm `graph_hash/1` is not RDFC-1.0), and
@@ -98,7 +98,7 @@ defmodule AshA2A.Semantic.Envelope do
   permissive one.
   """
 
-  alias AshA2A.Semantic.{Refusal, Standing, Vocabulary}
+  alias AshA2A.Semantic.{CanonicalTermDigest, Refusal, Standing, Vocabulary}
 
   @default_profile "urn:sa2a:profile:core:v26.9.16"
   @known_profiles [
@@ -195,26 +195,38 @@ defmodule AshA2A.Semantic.Envelope do
   def new(attrs) when is_list(attrs), do: attrs |> Map.new() |> new()
 
   def new(attrs) when is_map(attrs) do
-    envelope = %__MODULE__{
-      envelope_id: fetch(attrs, :envelope_id, "envelopeId"),
-      kind: fetch(attrs, :kind, "kind"),
-      graph: normalize_graph(fetch(attrs, :graph, "graph")),
-      profile: fetch(attrs, :profile, "profile") || @default_profile,
-      subjects: fetch(attrs, :subjects, "subjects") || [],
-      standing: :candidate,
-      semantic_basis: fetch(attrs, :semantic_basis, "semanticBasis") || [],
-      provenance: fetch(attrs, :provenance, "provenance") || %{},
-      consequence_class: fetch(attrs, :consequence_class, "consequenceClass") || "none",
-      authority_requirement:
-        fetch(attrs, :authority_requirement, "authorityRequirement") || "none",
-      bounds: fetch(attrs, :bounds, "bounds") || %{},
-      receipts: fetch(attrs, :receipts, "receipts") || [],
-      standing_history: []
-    }
-
     with :ok <- reject_declared_standing(attrs),
-         :ok <- validate(envelope) do
-      {:ok, envelope}
+         {:ok, envelope_id} <- fetch(attrs, :envelope_id, "envelopeId"),
+         {:ok, kind} <- fetch(attrs, :kind, "kind"),
+         {:ok, raw_graph} <- fetch(attrs, :graph, "graph"),
+         {:ok, graph} <- normalize_graph(raw_graph),
+         {:ok, profile} <- fetch_default(attrs, :profile, "profile", @default_profile),
+         {:ok, subjects} <- fetch_default(attrs, :subjects, "subjects", []),
+         {:ok, semantic_basis} <- fetch_default(attrs, :semantic_basis, "semanticBasis", []),
+         {:ok, provenance} <- fetch_default(attrs, :provenance, "provenance", %{}),
+         {:ok, consequence_class} <-
+           fetch_default(attrs, :consequence_class, "consequenceClass", "none"),
+         {:ok, authority_requirement} <-
+           fetch_default(attrs, :authority_requirement, "authorityRequirement", "none"),
+         {:ok, bounds} <- fetch_default(attrs, :bounds, "bounds", %{}),
+         {:ok, receipts} <- fetch_default(attrs, :receipts, "receipts", []) do
+      envelope = %__MODULE__{
+        envelope_id: envelope_id,
+        kind: kind,
+        graph: graph,
+        profile: profile,
+        subjects: subjects,
+        standing: :candidate,
+        semantic_basis: semantic_basis,
+        provenance: provenance,
+        consequence_class: consequence_class,
+        authority_requirement: authority_requirement,
+        bounds: bounds,
+        receipts: receipts,
+        standing_history: []
+      }
+
+      with :ok <- validate(envelope), do: {:ok, envelope}
     end
   end
 
@@ -355,7 +367,7 @@ defmodule AshA2A.Semantic.Envelope do
   end
 
   @doc """
-  Deterministic SHA-256 digest of an evidence map.
+  Deterministic SHA-512 digest of an evidence map.
 
   Local evidence identity only. This is **not** RDF canonicalization --
   RFC S12 canonical graph identity is
@@ -371,18 +383,18 @@ defmodule AshA2A.Semantic.Envelope do
     payload =
       evidence
       |> Enum.map(fn {key, value} ->
-        "#{key_string(key)}=#{inspect(value, limit: 50, printable_limit: 4096)}"
+        "#{key_string(key)}=#{IO.iodata_to_binary(CanonicalTermDigest.encode(value))}"
       end)
       |> Enum.sort()
       |> Enum.join("\n")
 
-    "sha256:" <> Base.encode16(:crypto.hash(:sha256, payload), case: :lower)
+    "sha512:" <> Base.encode16(:crypto.hash(:sha512, payload), case: :lower)
   end
 
-  # Total key stringifier: String.Chars types pass through, others are inspected.
+  # Total key stringifier: String.Chars types pass through, others use canonical term encoding.
   defp key_string(key) when is_binary(key), do: key
   defp key_string(key) when is_atom(key) or is_number(key), do: to_string(key)
-  defp key_string(key), do: inspect(key, limit: 50, printable_limit: 4096)
+  defp key_string(key), do: IO.iodata_to_binary(CanonicalTermDigest.encode(key))
 
   # --- validation ---------------------------------------------------------
 
@@ -469,39 +481,43 @@ defmodule AshA2A.Semantic.Envelope do
 
   # S6 forbidden inference source #11: standing self-declared by the sender.
   defp reject_declared_standing(attrs) do
-    case fetch(attrs, :standing, "standing") do
-      nil -> :ok
-      "candidate" -> :ok
-      :candidate -> :ok
-      claimed -> {:error, refuse(:refused_meta_rigor, :standing_self_declared, claimed)}
+    with {:ok, standing} <- fetch(attrs, :standing, "standing") do
+      case standing do
+        nil -> :ok
+        "candidate" -> :ok
+        :candidate -> :ok
+        claimed -> {:error, refuse(:refused_meta_rigor, :standing_self_declared, claimed)}
+      end
     end
   end
 
   defp decode_history(attrs) do
-    case fetch(attrs, :standing_history, "standingHistory") do
-      nil -> {:ok, []}
-      [] -> {:ok, []}
-      claimed -> {:error, refuse(:refused_meta_rigor, :standing_history_declared, claimed)}
+    with {:ok, history} <- fetch(attrs, :standing_history, "standingHistory") do
+      case history do
+        nil -> {:ok, []}
+        [] -> {:ok, []}
+        claimed -> {:error, refuse(:refused_meta_rigor, :standing_history_declared, claimed)}
+      end
     end
   end
 
   # --- serialization helpers ---------------------------------------------
 
-  defp normalize_graph(nil), do: nil
+  defp normalize_graph(nil), do: {:ok, nil}
 
   defp normalize_graph(graph) when is_map(graph) do
-    media_type = fetch(graph, :media_type, "mediaType")
-    digest = fetch(graph, :digest, "digest")
-    content = fetch(graph, :content, "content")
-
-    if is_nil(media_type) and is_nil(digest) and is_nil(content) do
-      graph
-    else
-      %{media_type: media_type, digest: digest, content: content}
+    with {:ok, media_type} <- fetch(graph, :media_type, "mediaType"),
+         {:ok, digest} <- fetch(graph, :digest, "digest"),
+         {:ok, content} <- fetch(graph, :content, "content") do
+      if is_nil(media_type) and is_nil(digest) and is_nil(content) do
+        {:ok, graph}
+      else
+        {:ok, %{media_type: media_type, digest: digest, content: content}}
+      end
     end
   end
 
-  defp normalize_graph(other), do: other
+  defp normalize_graph(other), do: {:ok, other}
 
   defp encode_graph(nil), do: nil
 
@@ -545,10 +561,31 @@ defmodule AshA2A.Semantic.Envelope do
   def decode_standing(other),
     do: {:error, refuse(:refused_structure, :standing_state_unknown, other)}
 
+  defp fetch_default(map, atom_key, string_key, default) do
+    with {:ok, value} <- fetch(map, atom_key, string_key) do
+      {:ok, if(is_nil(value), do: default, else: value)}
+    end
+  end
+
   defp fetch(map, atom_key, string_key) do
-    case Map.fetch(map, atom_key) do
-      {:ok, value} -> value
-      :error -> Map.get(map, string_key)
+    case {Map.fetch(map, atom_key), Map.fetch(map, string_key)} do
+      {{:ok, atom_value}, {:ok, string_value}} when atom_value !== string_value ->
+        {:error,
+         refuse(:refused_structure, :envelope_field_invalid, %{
+           field: atom_key,
+           reason: :dual_key_shadowing,
+           atom_value: atom_value,
+           string_value: string_value
+         })}
+
+      {{:ok, value}, _} ->
+        {:ok, value}
+
+      {:error, {:ok, value}} ->
+        {:ok, value}
+
+      {:error, :error} ->
+        {:ok, nil}
     end
   end
 

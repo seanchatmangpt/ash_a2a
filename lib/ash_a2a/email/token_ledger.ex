@@ -68,7 +68,14 @@ defmodule AshA2A.Email.TokenLedger do
 
   @impl GenServer
   def handle_call({:reserve, brief_id, pairs, mid}, _from, st) do
-    keys = Enum.map(pairs, fn {n, token} -> {brief_id, n, token} end)
+    # Hold/reject replies approve zero tokens; record a per-message sentinel so replays hit dedup.
+    keys =
+      if pairs == [] and is_binary(mid) do
+        [{brief_id, :__envelope__, mid}]
+      else
+        Enum.map(pairs, fn {n, token} -> {brief_id, n, token} end)
+      end
+
     used = Enum.filter(keys, &Map.has_key?(st.consumed, &1))
 
     cond do

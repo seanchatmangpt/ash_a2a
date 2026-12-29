@@ -24,11 +24,24 @@ defmodule AshA2A.Mcp.Stdio do
     * `:max_line` - longest accepted line in bytes, default `16_777_216`
   """
 
+  require Logger
+
+  alias AshA2A.Genesis.Ingress
   alias AshA2A.Mcp.Server
+  alias AshA2A.Protocol.JSONGuard
+  alias AshA2A.Transport.SafeError
 
   @default_max_line 16_777_216
   @max_inflight 64
   @reap_deadline_ms 60_000
+  @optional_ctx_keys [
+    :require_mcp_pin,
+    :require_ni_pin,
+    :pinned_tools,
+    :delegation_edges,
+    :max_delegation_depth
+  ]
+  @ambient_session_keys ["session_id", "session_state", "session", "ambient_session"]
 
   @doc "Serves MCP for `domain` until end of input."
   @spec run(module() | [module()], keyword()) :: :ok
@@ -64,13 +77,15 @@ defmodule AshA2A.Mcp.Stdio do
     writer = spawn_link(fn -> writer(open(opts)) end)
     write = fn message -> send(writer, {:write, encode(message)}) end
 
-    ctx = %{
-      domain: domain,
-      principal: opts[:principal],
-      agent: opts[:agent],
-      auth: opts[:auth],
-      notify: write
-    }
+    ctx =
+      %{
+        domain: domain,
+        principal: opts[:principal],
+        agent: opts[:agent],
+        auth: opts[:auth],
+        notify: write
+      }
+      |> Map.merge(Map.new(Keyword.take(opts, @optional_ctx_keys)))
 
     reader = open_reader(opts[:in])
 
@@ -233,7 +248,7 @@ defmodule AshA2A.Mcp.Stdio do
       [head, rest] ->
         next = %{reader | buf: rest}
 
-        if size + byte_size(head) > max,
+        if size + byte_size(head) + 1 > max,
           do: {:too_long, next},
           else: {:ok, IO.iodata_to_binary([acc, head, ?\n]), next}
 
@@ -272,7 +287,9 @@ defmodule AshA2A.Mcp.Stdio do
             loop(reader, session, ctx, write, inflight, sup, max)
 
           text ->
-            {session, inflight} = dispatch(Jason.decode(text), session, ctx, write, inflight, sup)
+            {session, inflight} =
+              dispatch(JSONGuard.decode(text), session, ctx, write, inflight, sup)
+
             loop(reader, session, ctx, write, inflight, sup, max)
         end
 
@@ -290,7 +307,15 @@ defmodule AshA2A.Mcp.Stdio do
     {session, inflight}
   end
 
-  defp dispatch({:ok, %{"method" => "notifications/cancelled"} = message}, session, ctx, _write, inflight, sup) do
+  defp dispatch(
+         {:ok, %{"jsonrpc" => "2.0", "method" => "notifications/cancelled"} = message},
+         session,
+         ctx,
+         _write,
+         inflight,
+         sup
+       )
+       when not is_map_key(message, "id") do
     id =
       case message["params"] do
         %{"requestId" => id} when is_binary(id) or is_integer(id) -> id
@@ -301,7 +326,29 @@ defmodule AshA2A.Mcp.Stdio do
       {{pid, call}, inflight} ->
         Task.Supervisor.terminate_child(sup, pid)
         # Best effort and off the reader loop: stop the A2A task work too.
-        Task.Supervisor.start_child(sup, fn -> Server.cancel_call(call, ctx) end)
+        case Task.Supervisor.start_child(sup, fn ->
+               case Server.cancel_call(call, ctx) do
+                 :ok ->
+                   :ok
+
+                 :skip ->
+                   :skip
+
+                 {:error, :"0xE842"} ->
+                   Logger.warning(
+                     "0xE842: cancel_call refused task transition for request #{inspect(id)}"
+                   )
+               end
+             end) do
+          {:ok, _task_pid} ->
+            :ok
+
+          {:error, reason} ->
+            Logger.warning(
+              "ash_a2a mcp cancel_call task failed to start for request #{inspect(id)}: #{inspect(reason)}"
+            )
+        end
+
         {session, inflight}
 
       _none ->
@@ -309,55 +356,83 @@ defmodule AshA2A.Mcp.Stdio do
     end
   end
 
-  defp dispatch({:ok, %{"method" => "tools/call", "id" => id} = message}, session, ctx, write, inflight, sup) do
+  defp dispatch(
+         {:ok, %{"jsonrpc" => "2.0", "method" => "tools/call", "id" => id} = message},
+         session,
+         ctx,
+         write,
+         inflight,
+         sup
+       )
+       when is_binary(id) or is_integer(id) do
     alive = Map.filter(inflight, fn {_id, {pid, _message}} -> Process.alive?(pid) end)
 
     cond do
       Map.has_key?(alive, id) ->
-        write.(rpc_error(request_id(message), -32_600, "duplicate in-flight request id"))
+        write.(rpc_error(id, -32_600, "duplicate in-flight request id"))
         {session, alive}
 
       map_size(alive) >= @max_inflight ->
-        write.(rpc_error(request_id(message), -32_000, "server busy: in-flight cap reached"))
+        write.(rpc_error(id, -32_000, "server busy: in-flight cap reached"))
+        {session, alive}
+
+      check_stateless_mcp_call(message) == {:error, :"0xE841"} ->
+        write.(rpc_error(id, -32_600, "0xE841: ambient session state forbidden in stateless MCP"))
         {session, alive}
 
       true ->
         {:ok, pid} =
           Task.Supervisor.start_child(sup, fn ->
-            reply =
-              try do
-                {reply, _session} = Server.handle(message, session, ctx)
-                reply
-              rescue
-                e -> Server.internal_error(request_id(message), Exception.message(e))
-              catch
-                kind, reason ->
-                  Server.internal_error(request_id(message), "#{kind}: #{inspect(reason)}")
-              end
-
+            {reply, _session} = safe_handle(message, session, ctx)
             if reply, do: write.(reply)
           end)
 
-        # A request without a string/integer id is never cancellable.
-        if is_binary(id) or is_integer(id),
-          do: {session, Map.put(alive, id, {pid, message})},
-          else: {session, alive}
+        {session, Map.put(alive, id, {pid, message})}
     end
   end
 
   defp dispatch({:ok, message}, session, ctx, write, inflight, _sup) do
-    {reply, session} =
-      try do
-        Server.handle(message, session, ctx)
-      rescue
-        e -> {Server.internal_error(request_id(message), Exception.message(e)), session}
-      catch
-        kind, reason ->
-          {Server.internal_error(request_id(message), "#{kind}: #{inspect(reason)}"), session}
-      end
-
+    {reply, session} = safe_handle(message, session, ctx)
     if reply, do: write.(reply)
     {session, inflight}
+  end
+
+  defp check_stateless_mcp_call(message) do
+    params = message["params"]
+    meta = if is_map(params), do: params["_meta"], else: nil
+
+    if is_map(meta) and Map.get(meta, "io.modelcontextprotocol/protocolVersion") != nil do
+      envelope =
+        %{stateless: true}
+        |> Map.merge(Map.take(params, @ambient_session_keys))
+        |> Map.merge(Map.take(meta, @ambient_session_keys))
+
+      Ingress.check_mcp_stateless(envelope)
+    else
+      :ok
+    end
+  end
+
+  defp safe_handle(message, session, ctx) do
+    Server.handle(message, session, ctx)
+  rescue
+    e ->
+      {safe_internal_error(message, :mcp_handler_raised, e, __STACKTRACE__), session}
+  catch
+    kind, reason ->
+      code =
+        case kind do
+          :exit -> :mcp_handler_exit
+          :throw -> :mcp_handler_throw
+          _ -> :mcp_handler_error
+        end
+
+      {safe_internal_error(message, code, {kind, reason}, __STACKTRACE__), session}
+  end
+
+  defp safe_internal_error(message, code, reason, stacktrace) do
+    %{ref: ref} = SafeError.internal(code, reason, stacktrace)
+    Server.internal_error(request_id(message), "ref=" <> ref)
   end
 
   defp rpc_error(id, code, message),

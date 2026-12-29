@@ -98,22 +98,27 @@ defmodule AshA2A.Semantic.GraphLaw.Wasm do
   def available? do
     wasm = wasm_path()
 
-    with {:ok, %{size: size, mtime: mtime}} <- File.stat(wasm, time: :posix),
-         true <- File.exists?(host_script()) do
-      key = {__MODULE__, :probed, Path.expand(wasm), size, mtime}
+    case File.stat(wasm, time: :posix) do
+      {:ok, %{size: size, mtime: mtime}} ->
+        if File.exists?(host_script()) do
+          key = {__MODULE__, :probed, Path.expand(wasm), size, mtime}
 
-      case :persistent_term.get(key, nil) do
-        node when is_binary(node) ->
-          File.exists?(node)
+          case :persistent_term.get(key, nil) do
+            node when is_binary(node) ->
+              File.exists?(node)
 
-        nil ->
-          node = config(:node) || System.find_executable("node")
+            nil ->
+              node = config(:node) || System.find_executable("node")
 
-          is_binary(node) and match?({:ok, _}, version()) and
-            :persistent_term.put(key, node) == :ok
-      end
-    else
-      _ -> false
+              is_binary(node) and match?({:ok, _}, version()) and
+                :persistent_term.put(key, node) == :ok
+          end
+        else
+          false
+        end
+
+      {:error, _reason} ->
+        false
     end
   end
 

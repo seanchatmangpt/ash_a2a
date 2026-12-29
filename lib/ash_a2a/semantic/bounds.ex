@@ -213,7 +213,7 @@ defmodule AshA2A.Semantic.Bounds do
   end
 
   defp capability_label(%MapSet{} = capabilities),
-    do: capabilities |> MapSet.to_list() |> capability_label()
+    do: capabilities |> MapSet.to_list() |> Enum.sort() |> capability_label()
 
   defp capability_label(capabilities) do
     capabilities
@@ -236,7 +236,7 @@ defmodule AshA2A.Semantic.Bounds do
          {:ok, capabilities} <-
            narrowed_capabilities(
              parent.capabilities,
-             Keyword.get(request, :capabilities, MapSet.to_list(parent.capabilities))
+             Keyword.get(request, :capabilities, [])
            ),
          :ok <- no_manufactured_authority(request) do
       child = %__MODULE__{
@@ -316,15 +316,19 @@ defmodule AshA2A.Semantic.Bounds do
   end
 
   defp narrowed_capabilities(parent_capabilities, requested) do
-    requested = MapSet.new(List.wrap(requested))
-
-    if MapSet.subset?(requested, parent_capabilities) do
-      {:ok, requested}
-    else
-      error(:bounds_delegation_not_narrowing, %{
-        field: :capabilities,
-        requested: MapSet.to_list(MapSet.difference(requested, parent_capabilities))
-      })
+    with {:ok, requested} <- normalize_capabilities(requested) do
+      if MapSet.subset?(requested, parent_capabilities) do
+        {:ok, requested}
+      else
+        error(:bounds_delegation_not_narrowing, %{
+          field: :capabilities,
+          requested:
+            requested
+            |> MapSet.difference(parent_capabilities)
+            |> MapSet.to_list()
+            |> Enum.sort()
+        })
+      end
     end
   end
 
@@ -369,7 +373,7 @@ defmodule AshA2A.Semantic.Bounds do
   end
 
   defp normalize_capabilities(%MapSet{} = capabilities),
-    do: normalize_capabilities(MapSet.to_list(capabilities))
+    do: capabilities |> MapSet.to_list() |> Enum.sort() |> normalize_capabilities()
 
   defp normalize_capabilities(other), do: error(:bounds_capability_invalid, other)
 

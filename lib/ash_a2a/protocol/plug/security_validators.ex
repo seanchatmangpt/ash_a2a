@@ -75,9 +75,13 @@ if Code.ensure_loaded?(Plug) do
       fn scheme_name, credential, conn ->
         case Map.fetch(opts, scheme_name) do
           {:ok, config} ->
-            config = with_declared_scopes(config, conn)
-            kind = Keyword.get(config, :kind, :bearer)
-            dispatch_validate(kind, credential, config)
+            if Keyword.keyword?(config) do
+              config = with_declared_scopes(config, conn)
+              kind = Keyword.get(config, :kind, :bearer)
+              validate(kind, credential, config)
+            else
+              validate(:invalid_config, credential, config)
+            end
 
           :error ->
             {:error, %{code: :unconfigured_scheme, detail: scheme_name}}
@@ -112,8 +116,12 @@ if Code.ensure_loaded?(Plug) do
     (`:bearer`, `:key`, `:oauth2`, `:oidc`, `:mtls`).
     """
     @spec validate(atom(), term(), keyword()) :: {:ok, map()} | {:error, map()}
-    def validate(kind, credential, config) when kind in [:bearer, :key, :oauth2, :oidc, :mtls] do
-      dispatch_validate(kind, credential, config)
+    def validate(kind, credential, config) do
+      if kind in [:bearer, :key, :oauth2, :oidc, :mtls] do
+        dispatch_validate(kind, credential, config)
+      else
+        {:error, %{code: :invalid_kind, detail: "unsupported validator kind"}}
+      end
     rescue
       e -> {:error, %{code: :validator_crashed, detail: redact(e, "validator crashed")}}
     end
@@ -142,14 +150,20 @@ if Code.ensure_loaded?(Plug) do
     """
     @spec validate_mtls(term(), keyword()) :: {:ok, map()} | {:error, map()}
     def validate_mtls(%{fingerprint: fp} = cred, config) when is_binary(fp) do
-      fps = config |> Keyword.get(:fingerprints, []) |> Enum.map(&normalize_fp/1)
+      fp = normalize_fp(fp)
+      fps =
+        config
+        |> Keyword.get(:fingerprints, [])
+        |> Enum.filter(&is_binary/1)
+        |> Enum.map(&normalize_fp/1)
+        |> Enum.reject(&(&1 == ""))
       sans = Keyword.get(config, :san_allowlist, [])
 
       cond do
         fps == [] and sans == [] ->
           {:error, %{code: :unconfigured_scheme, detail: "mtls allowlist empty"}}
 
-        fp in fps ->
+        fp != "" and fp in fps ->
           {:ok, %{scheme_kind: :mtls, fingerprint: fp, source: cred[:source]}}
 
         is_binary(cred[:der]) and sans != [] ->
@@ -189,7 +203,14 @@ if Code.ensure_loaded?(Plug) do
           []
       end)
     rescue
-      _ -> []
+      _e in [
+        MatchError,
+        ArgumentError,
+        ErlangError,
+        FunctionClauseError,
+        Protocol.UndefinedError
+      ] ->
+        []
     end
 
     # -- API key ---------------------------------------------------------------
@@ -231,7 +252,7 @@ if Code.ensure_loaded?(Plug) do
     # stable across restarts) or a per-VM random secret. The raw key is never
     # included.
     defp api_key_identity(credential) do
-      mac = :crypto.mac(:hmac, :sha256, api_key_identity_secret(), credential)
+      mac = :crypto.mac(:hmac, :sha512, api_key_identity_secret(), credential)
       Base.encode16(binary_part(mac, 0, 16), case: :lower)
     end
 
@@ -245,7 +266,7 @@ if Code.ensure_loaded?(Plug) do
 
           case Application.get_env(:ash_a2a, :standing_ledger_key) do
             ledger when is_binary(ledger) and byte_size(ledger) >= 16 ->
-              :crypto.mac(:hmac, :sha256, ledger, "ash_a2a/api_key_identity/v1")
+              :crypto.mac(:hmac, :sha512, ledger, "ash_a2a/api_key_identity/v1")
 
             _ ->
               vm_random_identity_secret()
@@ -320,12 +341,12 @@ if Code.ensure_loaded?(Plug) do
       # short-circuiting; membership is decided on keyed HMAC digests of the
       # credential and each configured key, so raw values are never compared
       # directly and key position is not leaked via timing.
-      expected = :crypto.mac(:hmac, :sha256, <<0>>, credential)
+      expected = :crypto.mac(:hmac, :sha512, <<0>>, credential)
 
       Enum.reduce(allowed, false, fn key, matched ->
         eq =
           is_binary(key) and
-            :crypto.hash_equals(expected, :crypto.mac(:hmac, :sha256, <<0>>, key))
+            :crypto.hash_equals(expected, :crypto.mac(:hmac, :sha512, <<0>>, key))
 
         matched or eq
       end)
@@ -479,7 +500,7 @@ if Code.ensure_loaded?(Plug) do
       now = now_seconds()
 
       cond do
-        is_nil(exp) and Keyword.get(config, :require_exp, true) ->
+        is_nil(exp) and require_exp?(config) ->
           {:error, %{code: :missing_claim, detail: ["exp"]}}
 
         is_nil(exp) ->
@@ -519,31 +540,47 @@ if Code.ensure_loaded?(Plug) do
     end
 
     # Binds the discovery document's `issuer` to the token when no explicit
-    # `:issuer` is configured (explicit config always wins).
-    defp put_discovery(config, jwks_uri, issuer) do
-      config = Keyword.put(config, :jwks_uri, jwks_uri)
+    # `:issuer` is configured, and fails closed if an explicit `:issuer`
+    # disagrees with the discovery document. Refuses discovery documents
+    # missing a non-empty binary `issuer`.
+    defp put_discovery(config, jwks_uri, issuer) when is_binary(issuer) and issuer != "" do
+      case Keyword.get(config, :issuer) do
+        nil ->
+          config =
+            config
+            |> Keyword.put(:jwks_uri, jwks_uri)
+            |> Keyword.put(:issuer, issuer)
 
-      if is_binary(issuer) and not Keyword.has_key?(config, :issuer) do
-        Keyword.put(config, :issuer, issuer)
-      else
-        config
+          {:ok, config}
+
+        ^issuer ->
+          {:ok, Keyword.put(config, :jwks_uri, jwks_uri)}
+
+        _other ->
+          {:error, %{code: :discovery_error, detail: "issuer mismatch"}}
       end
     end
 
+    defp put_discovery(_config, _jwks_uri, _issuer) do
+      {:error, %{code: :discovery_error, detail: "discovery document missing issuer"}}
+    end
+
     defp resolve_oidc_config(config) do
+      expected_issuer = Keyword.get(config, :issuer)
+
       case {Keyword.get(config, :jwks), Keyword.get(config, :jwks_uri),
             Keyword.get(config, :discovery)} do
         {nil, nil, discovery} when is_binary(discovery) ->
-          with {:ok, jwks_uri, issuer} <- fetch_jwks_uri(discovery) do
-            {:ok, put_discovery(config, jwks_uri, issuer)}
+          with {:ok, jwks_uri, issuer} <- fetch_jwks_uri(discovery, expected_issuer) do
+            put_discovery(config, jwks_uri, issuer)
           end
 
         {nil, nil, nil} ->
           # RFC 8414 discovery via the scheme's `:oauth2_metadata_url`.
           case Keyword.get(config, :oauth2_metadata_url) do
             url when is_binary(url) ->
-              with {:ok, jwks_uri, issuer} <- fetch_jwks_uri(url) do
-                {:ok, put_discovery(config, jwks_uri, issuer)}
+              with {:ok, jwks_uri, issuer} <- fetch_jwks_uri(url, expected_issuer) do
+                put_discovery(config, jwks_uri, issuer)
               end
 
             _ ->
@@ -622,18 +659,17 @@ if Code.ensure_loaded?(Plug) do
         nil ->
           {:error, %{code: :malformed_token, detail: "missing alg header"}}
 
+        alg when not is_binary(alg) ->
+          {:error, %{code: :malformed_token, detail: "alg header must be a string"}}
+
         alg when is_binary(expected) and alg != expected ->
-          {:error, %{code: :algorithm_mismatch, detail: "expected #{expected}, got #{alg}"}}
+          {:error, %{code: :algorithm_mismatch, detail: "algorithm mismatch"}}
 
         alg when is_list(expected) ->
           if alg in expected do
             :ok
           else
-            {:error,
-             %{
-               code: :algorithm_mismatch,
-               detail: "expected one of #{inspect(expected)}, got #{alg}"
-             }}
+            {:error, %{code: :algorithm_mismatch, detail: "algorithm not allowed"}}
           end
 
         _alg ->
@@ -657,10 +693,7 @@ if Code.ensure_loaded?(Plug) do
 
     defp verify_hs256(signing_input, sig, config) do
       case Keyword.get(config, :secret) do
-        nil ->
-          {:error, %{code: :missing_secret, detail: "no HMAC secret configured"}}
-
-        secret when is_binary(secret) ->
+        secret when is_binary(secret) and secret != "" ->
           expected = :crypto.mac(:hmac, :sha256, secret, signing_input)
 
           if :crypto.hash_equals(expected, sig) do
@@ -668,6 +701,9 @@ if Code.ensure_loaded?(Plug) do
           else
             {:error, %{code: :bad_signature, detail: "HMAC verification failed"}}
           end
+
+        _ ->
+          {:error, %{code: :missing_secret, detail: "no HMAC secret configured"}}
       end
     end
 
@@ -691,6 +727,9 @@ if Code.ensure_loaded?(Plug) do
             cond do
               is_nil(n) or is_nil(e) ->
                 {:error, %{code: :invalid_jwk, detail: "RSA JWK missing n/e"}}
+
+              not (is_integer(n) and is_integer(e) and n > 0 and e > 1) ->
+                {:error, %{code: :invalid_jwk, detail: "RSA JWK has invalid n/e"}}
 
               rsa_verify?(signing_input, sig, {:RSAPublicKey, n, e}) ->
                 :ok
@@ -728,7 +767,8 @@ if Code.ensure_loaded?(Plug) do
       candidates =
         keys
         |> Enum.filter(fn k ->
-          is_map(k) and k["kty"] == "RSA" and (is_nil(kid) or k["kid"] == kid)
+          is_map(k) and k["kty"] == "RSA" and k["use"] in [nil, "sig"] and
+            k["alg"] in [nil, "RS256"] and (is_nil(kid) or k["kid"] == kid)
         end)
         |> then(fn cands ->
           use_x5c = Keyword.get(config, :use_x5c, false)
@@ -746,14 +786,14 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
-    defp jwk_int(nil), do: nil
-
     defp jwk_int(b64) when is_binary(b64) do
       case Base.url_decode64(b64, padding: false) do
-        {:ok, bin} -> :binary.decode_unsigned(bin)
-        :error -> nil
+        {:ok, bin} when byte_size(bin) > 0 -> :binary.decode_unsigned(bin)
+        _ -> nil
       end
     end
+
+    defp jwk_int(_), do: nil
 
     # -- JWKS fetch + cache ----------------------------------------------------------
 
@@ -772,19 +812,32 @@ if Code.ensure_loaded?(Plug) do
       reason
     end
 
-    defp fetch_jwks_uri(discovery_url) do
+    defp fetch_jwks_uri(discovery_url, expected_issuer) do
       with {:ok, pin} <- admit_fetch(discovery_url, :discovery_error) do
-        do_fetch_jwks_uri(discovery_url, pin)
+        do_fetch_jwks_uri(discovery_url, pin, expected_issuer)
       end
     end
 
-    defp do_fetch_jwks_uri(discovery_url, pin) do
+    defp do_fetch_jwks_uri(discovery_url, pin, expected_issuer) do
       case AshA2A.Protocol.FetchPolicy.fetch(:get, discovery_url, pin, @max_fetch_bytes) do
         {:error, {:refused_fetch_too_large, max}} ->
           too_large(:discovery_error, max)
 
-        {:ok, %Req.Response{status: 200, body: %{"jwks_uri" => jwks_uri} = doc}} ->
-          {:ok, jwks_uri, discovery_issuer(doc)}
+        {:ok, %Req.Response{status: 200, body: %{"jwks_uri" => jwks_uri} = doc}}
+        when is_binary(jwks_uri) and jwks_uri != "" ->
+          case discovery_issuer(doc) do
+            nil ->
+              {:error, %{code: :discovery_error, detail: "discovery document missing issuer"}}
+
+            iss when not is_nil(expected_issuer) and iss != expected_issuer ->
+              {:error, %{code: :discovery_error, detail: "issuer mismatch"}}
+
+            iss ->
+              {:ok, jwks_uri, iss}
+          end
+
+        {:ok, %Req.Response{status: 200}} ->
+          {:error, %{code: :discovery_error, detail: "invalid discovery document"}}
 
         {:ok, %Req.Response{status: status}} ->
           {:error, %{code: :discovery_error, detail: "discovery endpoint returned #{status}"}}
@@ -801,7 +854,7 @@ if Code.ensure_loaded?(Plug) do
 
       case :ets.lookup(@jwks_cache_table, uri) do
         [{^uri, jwks, fetched_at}] ->
-          if now_seconds() - fetched_at < ttl do
+          if monotonic_seconds() - fetched_at < ttl do
             {:ok, jwks}
           else
             fetch_jwks_fresh(uri, config)
@@ -840,18 +893,21 @@ if Code.ensure_loaded?(Plug) do
 
     # Inserts, then bounds the table: expired entries go first, then oldest
     # (smallest fetched_at) until at most the cap remain. Options: `:ttl`
-    # (seconds, default 300), `:now` (epoch seconds, injectable for tests),
+    # (seconds, default 300), `:now` (monotonic seconds, injectable for tests),
     # `:max` (default `config :ash_a2a, :jwks_cache_max_entries`, else 64).
     @doc false
     def cache_jwks(uri, jwks, opts \\ []) do
       ensure_cache_table()
-      now = Keyword.get_lazy(opts, :now, &now_seconds/0)
+      now = Keyword.get_lazy(opts, :now, &monotonic_seconds/0)
       ttl = Keyword.get(opts, :ttl, @jwks_cache_ttl_default)
 
       max =
-        Keyword.get_lazy(opts, :max, fn ->
-          Application.get_env(:ash_a2a, :jwks_cache_max_entries, @jwks_cache_max_default)
-        end)
+        case Keyword.get_lazy(opts, :max, fn ->
+               Application.get_env(:ash_a2a, :jwks_cache_max_entries, @jwks_cache_max_default)
+             end) do
+          val when is_integer(val) and val > 0 -> val
+          _ -> @jwks_cache_max_default
+        end
 
       :ets.insert(@jwks_cache_table, {uri, jwks, now})
 
@@ -891,7 +947,16 @@ if Code.ensure_loaded?(Plug) do
 
     defp check_required_claims(payload, config) do
       required = Keyword.get(config, :required_claims, ["sub"])
-      missing = Enum.reject(required, &Map.has_key?(payload, &1))
+
+      missing =
+        Enum.reject(required, fn claim ->
+          case Map.fetch(payload, claim) do
+            {:ok, nil} -> false
+            {:ok, val} when is_binary(val) -> String.trim(val) != ""
+            {:ok, _val} -> true
+            :error -> false
+          end
+        end)
 
       case missing do
         [] -> :ok
@@ -929,12 +994,14 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
+    defp require_exp?(config), do: Keyword.get(config, :require_exp, true) != false
+
     defp check_expiration(payload, config) do
       skew = Keyword.get(config, :clock_skew, 60)
 
       case Map.get(payload, "exp") do
         nil ->
-          if Keyword.get(config, :require_exp, true) do
+          if require_exp?(config) do
             {:error, %{code: :missing_claim, detail: ["exp"]}}
           else
             :ok
@@ -995,6 +1062,7 @@ if Code.ensure_loaded?(Plug) do
     end
 
     defp now_seconds, do: System.system_time(:second)
+    defp monotonic_seconds, do: System.monotonic_time(:second)
 
     # S42 self-classification for the drift court
     # (test/ash_a2a/semantic_refusal_test.exs): every emitted code gets an

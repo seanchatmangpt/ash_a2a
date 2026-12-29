@@ -20,8 +20,13 @@ defmodule AshA2A.Semantic.Engine.AshGraphLaw do
   @doc "Validates data against a ShEx schema and shape map."
   @spec validate_shex(String.t() | map(), String.t(), String.t()) ::
           {:ok, AshGraphLaw.Result.Shex.t()} | {:error, AshGraphLaw.Refusal.t()}
-  def validate_shex(data, schema, shape_map) do
+  def validate_shex(data, schema, shape_map)
+      when (is_binary(data) or is_map(data)) and is_binary(schema) and is_binary(shape_map) do
     validate_shex(data, schema, shape_map, [])
+  end
+
+  def validate_shex(data, schema, shape_map) do
+    {:error, shex_bad_input(data, schema, shape_map)}
   end
 
   @doc "Validates data against a ShEx schema and shape map with options."
@@ -33,26 +38,31 @@ defmodule AshA2A.Semantic.Engine.AshGraphLaw do
   end
 
   def validate_shex(data, schema, shape_map, _opts) do
-    {:error,
-     bad_input("validate_shex requires data (binary|map), schema and shape_map binaries", %{
-       data: inspect(data, limit: 5),
-       schema: inspect(schema, limit: 5),
-       shape_map: inspect(shape_map, limit: 5)
-     })}
+    {:error, shex_bad_input(data, schema, shape_map)}
   end
 
   @doc "Validates data against SHACL shapes graph."
   @spec validate_shacl(String.t() | map(), String.t()) ::
           {:ok, AshGraphLaw.Result.Shacl.t()} | {:error, AshGraphLaw.Refusal.t()}
-  def validate_shacl(data, shapes) do
+  def validate_shacl(data, shapes)
+      when (is_binary(data) or is_map(data)) and is_binary(shapes) do
     validate_shacl(data, shapes, [])
+  end
+
+  def validate_shacl(data, shapes) do
+    {:error, shacl_bad_input(data, shapes)}
   end
 
   @doc "Validates data against SHACL shapes graph with options."
   @spec validate_shacl(String.t() | map(), String.t(), keyword()) ::
           {:ok, AshGraphLaw.Result.Shacl.t()} | {:error, AshGraphLaw.Refusal.t()}
-  def validate_shacl(data, shapes, opts) do
+  def validate_shacl(data, shapes, opts)
+      when (is_binary(data) or is_map(data)) and is_binary(shapes) do
     AshGraphLaw.shacl([data: data, shapes: shapes], opts)
+  end
+
+  def validate_shacl(data, shapes, _opts) do
+    {:error, shacl_bad_input(data, shapes)}
   end
 
   @doc "Evaluates a SPARQL query over data."
@@ -142,6 +152,21 @@ defmodule AshA2A.Semantic.Engine.AshGraphLaw do
   @type bad_input :: %{code: :engine_bad_input, detail: String.t(), got: map()}
 
   defp bad_input(detail, got), do: %{code: :engine_bad_input, detail: detail, got: got}
+
+  defp shex_bad_input(data, schema, shape_map) do
+    bad_input("validate_shex requires data (binary|map), schema and shape_map binaries", %{
+      data: inspect(data, limit: 5),
+      schema: inspect(schema, limit: 5),
+      shape_map: inspect(shape_map, limit: 5)
+    })
+  end
+
+  defp shacl_bad_input(data, shapes) do
+    bad_input("validate_shacl requires data (binary|map) and shapes binary", %{
+      data: inspect(data, limit: 5),
+      shapes: inspect(shapes, limit: 5)
+    })
+  end
 
   @probe_ttl "@prefix ex: <http://example.org/> .\nex:a ex:p ex:b .\n"
 

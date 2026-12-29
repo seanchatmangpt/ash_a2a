@@ -16,17 +16,21 @@ defmodule AshA2A.ConsequenceKernel.Dispatch.Inversion do
   # observation-only dispatcher entry, whose sole-DO anchor gate refuses it if the resolved
   # skill is in fact consequence-bearing.
   def execute(%EffectRequest{consequence: :observe} = request, opts) do
-    reply =
-      AshA2A.Dispatcher.dispatch_observe(
-        request.skill.name,
-        request.message,
-        request.resource_or_domain,
-        request.history,
-        request.auth_identity,
-        Keyword.put(opts, :resolved_skill, request.skill)
-      )
+    if is_map(request.skill) and Map.get(request.skill, :consequence) == :observe do
+      reply =
+        AshA2A.Dispatcher.dispatch_observe(
+          request.skill.name,
+          request.message,
+          request.resource_or_domain,
+          request.history,
+          request.auth_identity,
+          Keyword.put(opts, :resolved_skill, request.skill)
+        )
 
-    {Outcome.classify(reply), reply}
+      {Outcome.classify(reply), reply}
+    else
+      {:error, :consequence_mismatch}
+    end
   end
 
   def execute(%EffectRequest{} = request, opts) do

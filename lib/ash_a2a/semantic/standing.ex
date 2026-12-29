@@ -149,7 +149,7 @@ defmodule AshA2A.Semantic.Standing do
     * `envelope.standing` must equal the `to` of the last ledger entry
       (`:candidate` when the ledger is empty). A standing ahead of its own
       evidence is `:standing_ledger_inconsistent`.
-    * `envelope.standing_seal` must equal the HMAC-SHA256 chain over that
+    * `envelope.standing_seal` must equal the HMAC-SHA512 chain over that
       history under a per-runtime key. A fabricated history is
       `:standing_ledger_unsealed`.
 
@@ -163,9 +163,11 @@ defmodule AshA2A.Semantic.Standing do
   after a restart or rolling update. Any other configured value (wrong size,
   not a binary) raises `ArgumentError` at boot (`ensure_ledger_key/0`) and on
   every transition -- a misconfigured key fails closed, never silently falls
-  back. When the key is unset, 32 random bytes are generated once per runtime
-  and held in `:persistent_term`: chains are then **node-local and do not
-  survive a restart** -- fine for a single node or tests, not for a cluster.
+  back. When the key is unset, `:prod`, `strict_standing_key: true`, and
+  `:cluster` deployments fail closed with `ArgumentError` (preventing silent
+  cross-node/restart verification breaks); in non-strict single-node `:dev` /
+  `:test`, 32 random bytes are generated once per runtime and held in
+  `:persistent_term` (node-local and ephemeral across restarts).
 
   **What this does and does not defend against, precisely.** The key is 32
   bytes (configured, or random per runtime and held in `:persistent_term`); the
@@ -247,6 +249,7 @@ defmodule AshA2A.Semantic.Standing do
     attested: :refused_provenance
   }
 
+  @compile_env Mix.env()
   @ledger_key_term {__MODULE__, :ledger_key}
   @ledger_genesis "sa2a:standing:ledger:genesis:v1"
   @max_evidence_depth 64
@@ -296,9 +299,8 @@ defmodule AshA2A.Semantic.Standing do
   @spec predecessor(state()) :: state() | nil
   def predecessor(state) do
     case rank(state) do
-      nil -> nil
-      0 -> nil
-      index -> Enum.at(@chain, index - 1)
+      index when is_integer(index) and index > 0 -> Enum.at(@chain, index - 1)
+      _ -> nil
     end
   end
 
@@ -582,11 +584,12 @@ defmodule AshA2A.Semantic.Standing do
          to: to,
          at: at,
          evidence_keys: keys,
-         evidence_digest: digest
+         evidence_digest: <<"sha512:", digest::binary>>
        })
        when is_atom(from) and is_atom(to) and is_binary(at) and is_list(keys) and
-              is_binary(digest),
-       do: true
+              byte_size(digest) == 128 do
+    lowercase_hex?(digest)
+  end
 
   defp entry_shape?(_other), do: false
 
@@ -622,7 +625,7 @@ defmodule AshA2A.Semantic.Standing do
   end
 
   defp verify_seal(%Envelope{standing_seal: seal, standing_history: history}, next) do
-    if is_binary(seal) and secure_compare(seal, seal_chain(history)) do
+    if valid_seal_format?(seal) and secure_compare(seal, seal_chain(history)) do
       :ok
     else
       {:error,
@@ -634,6 +637,20 @@ defmodule AshA2A.Semantic.Standing do
        })}
     end
   end
+
+  defp valid_seal_format?(<<"hmac-sha512:", digest::binary>>) when byte_size(digest) == 128 do
+    lowercase_hex?(digest)
+  end
+
+  defp valid_seal_format?(_other), do: false
+
+  defp lowercase_hex?(<<>>), do: true
+
+  defp lowercase_hex?(<<byte, rest::binary>>)
+       when byte in ?0..?9 or byte in ?a..?f,
+       do: lowercase_hex?(rest)
+
+  defp lowercase_hex?(_other), do: false
 
   # The only seal-minting path in `AshA2A`, reached only after every check in
   # `transition/3` has passed. Deliberately private: a public mint would be a
@@ -649,11 +666,11 @@ defmodule AshA2A.Semantic.Standing do
 
     history
     |> Enum.reduce(@ledger_genesis, fn entry, acc ->
-      Base.encode16(:crypto.mac(:hmac, :sha256, key, acc <> "\n" <> entry_payload(entry)),
+      Base.encode16(:crypto.mac(:hmac, :sha512, key, acc <> "\n" <> entry_payload(entry)),
         case: :lower
       )
     end)
-    |> then(&("hmac-sha256:" <> &1))
+    |> then(&("hmac-sha512:" <> &1))
   end
 
   defp entry_payload(entry) do
@@ -678,7 +695,14 @@ defmodule AshA2A.Semantic.Standing do
   """
   @spec ensure_ledger_key() :: :ok
   def ensure_ledger_key do
-    _ = ledger_key()
+    key = Application.get_env(:ash_a2a, :standing_ledger_key)
+
+    if key == nil do
+      _ = runtime_ledger_key()
+    else
+      _ = validate_configured_key!(key)
+    end
+
     :ok
   end
 
@@ -700,6 +724,10 @@ defmodule AshA2A.Semantic.Standing do
   end
 
   defp runtime_ledger_key do
+    if strict_standing_key?() do
+      raise_missing_ledger_key!()
+    end
+
     case :persistent_term.get(@ledger_key_term, nil) do
       nil -> seed_ledger_key()
       key -> key
@@ -707,8 +735,13 @@ defmodule AshA2A.Semantic.Standing do
   end
 
   # Seeded under a named global lock so two concurrent first-callers cannot
-  # seal under two different keys.
+  # seal under two different keys. Only allowed in non-strict single-node
+  # dev/test; prod, strict_standing_key, and clustered runtimes fail closed.
   defp seed_ledger_key do
+    if strict_standing_key?() do
+      raise_missing_ledger_key!()
+    end
+
     result =
       :global.trans({@ledger_key_term, self()}, fn ->
         case :persistent_term.get(@ledger_key_term, nil) do
@@ -726,6 +759,34 @@ defmodule AshA2A.Semantic.Standing do
       key when is_binary(key) -> key
       :aborted -> :persistent_term.get(@ledger_key_term, nil) || seed_ledger_key()
     end
+  end
+
+  defp strict_standing_key? do
+    prod_env?() or
+      Application.get_env(:ash_a2a, :strict_standing_key, false) == true or
+      cluster_enabled?()
+  end
+
+  defp prod_env? do
+    @compile_env == :prod or
+      (Code.ensure_loaded?(Mix) and function_exported?(Mix, :env, 0) and Mix.env() == :prod)
+  end
+
+  defp cluster_enabled? do
+    case Application.get_env(:ash_a2a, :cluster) do
+      nil -> false
+      false -> false
+      opts when is_list(opts) -> opts != [] and Keyword.get(opts, :enabled, true) != false
+      opts when is_map(opts) -> map_size(opts) > 0 and Map.get(opts, :enabled, true) != false
+      _truthy -> true
+    end
+  end
+
+  defp raise_missing_ledger_key! do
+    raise ArgumentError,
+          "config :ash_a2a, :standing_ledger_key is unset; refusing to fall back to " <>
+            "an ephemeral runtime key in strict/prod/cluster mode. Configure exactly " <>
+            "32 raw bytes under :standing_ledger_key"
   end
 
   defp secure_compare(a, b) when is_binary(a) and is_binary(b) do

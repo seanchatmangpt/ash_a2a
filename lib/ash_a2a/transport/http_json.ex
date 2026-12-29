@@ -1000,7 +1000,7 @@ defmodule AshA2A.Transport.HTTPJSON do
         Map.get(opts, :sign_with)
       )
 
-    etag = <<?"::utf8, :crypto.hash(:md5, body) |> Base.encode16(case: :lower)::binary, ?"::utf8>>
+    etag = <<?"::utf8, :crypto.hash(:sha512, body) |> Base.encode16(case: :lower)::binary, ?"::utf8>>
 
     last_modified =
       opts
@@ -1144,7 +1144,11 @@ defmodule AshA2A.Transport.HTTPJSON do
             {:error, reason} ->
               {:error,
                Error.invalid_params(
-                 "invalid artifactUpdates: " <> inspect(SafeError.redact(reason))
+                 safe_invalid_param_message(
+                   reason,
+                   "invalid artifactUpdates",
+                   "invalid artifactUpdates: "
+                 )
                )}
           end
         end
@@ -1399,8 +1403,13 @@ defmodule AshA2A.Transport.HTTPJSON do
   end
 
   defp send_frame(conn, struct) do
+    {_status, conn} = write_frame(conn, struct)
+    conn
+  end
+
+  defp write_frame(conn, struct) do
     {:ok, encoded} = AshA2A.Protocol.JSON.encode_stream_response(struct)
-    send_raw_frame(conn, encoded)
+    write_raw_frame(conn, encoded, nil)
   end
 
   defp send_raw_frame(conn, encoded) do
@@ -1437,11 +1446,19 @@ defmodule AshA2A.Transport.HTTPJSON do
             ok
 
           {:error, reason} ->
-            {:error, Error.invalid_params(reason |> SafeError.redact() |> inspect())}
+            {:error,
+             Error.invalid_params(safe_invalid_param_message(reason, "\"message\" is invalid"))}
         end
 
       _ ->
         {:error, Error.invalid_params("\"message\" is required")}
+    end
+  end
+
+  defp safe_invalid_param_message(reason, fallback, prefix \\ "") do
+    case SafeError.redact(reason) do
+      detail when is_binary(detail) and detail != "" -> prefix <> detail
+      _other -> fallback
     end
   end
 
@@ -1764,19 +1781,31 @@ defmodule AshA2A.Transport.HTTPJSON do
     # Register with the agent fan-out BEFORE the snapshot goes out. Events
     # racing the snapshot queue in the mailbox and follow it in order.
     registered = subscribe_agent(opts.agent, task.id)
-    conn = if last_seen == nil, do: send_frame(conn, Runtime.wire_task(task)), else: conn
+    {conn, st} =
+      if last_seen == nil do
+        case write_frame(conn, Runtime.wire_task(task)) do
+          {:ok, conn} -> {conn, st}
+          {:error, conn} -> {conn, Map.put(st, :closed, true)}
+        end
+      else
+        {conn, st}
+      end
 
     {conn, last, final?, st} =
-      Enum.reduce_while(backlog, {conn, 0, false, st}, fn {seq, _kind, payload, final?},
-                                                          {conn, _last, _, st} ->
-        {conn, st} = send_logged(conn, seq, payload, st)
+      if Map.get(st, :closed, false) do
+        {conn, 0, true, st}
+      else
+        Enum.reduce_while(backlog, {conn, 0, false, st}, fn {seq, _kind, payload, final?},
+                                                            {conn, _last, _, st} ->
+          {conn, st} = send_logged(conn, seq, payload, st)
 
-        cond do
-          Map.get(st, :closed, false) -> {:halt, {conn, seq, true, st}}
-          final? -> {:halt, {conn, seq, true, st}}
-          true -> {:cont, {conn, seq, false, st}}
-        end
-      end)
+          cond do
+            Map.get(st, :closed, false) -> {:halt, {conn, seq, true, st}}
+            final? -> {:halt, {conn, seq, true, st}}
+            true -> {:cont, {conn, seq, false, st}}
+          end
+        end)
+      end
 
     # A resume behind the stored task with no logged events to replay: the
     # missed mutations are derived from the stored task itself.
@@ -1799,7 +1828,9 @@ defmodule AshA2A.Transport.HTTPJSON do
       end
 
     try do
-      if final?, do: conn, else: follow_subscription(conn, task.id, last, 0, st)
+      if final? or Map.get(st, :closed, false),
+        do: conn,
+        else: follow_subscription(conn, task.id, last, 0, st)
     after
       if transport?, do: AshA2A.A2ATransport.TaskEvents.unsubscribe(transport, task.id)
     end
@@ -1823,17 +1854,24 @@ defmodule AshA2A.Transport.HTTPJSON do
   end
 
   # Events derived from a task snapshot (`Task.Delta`), newer than the floor.
+  defp send_delta(conn, _events, %{closed: true} = st), do: {conn, st}
+
   defp send_delta(conn, events, st) do
-    Enum.reduce(events, {conn, st}, fn {gen, event}, {conn, st} ->
+    Enum.reduce_while(events, {conn, st}, fn {gen, event}, {conn, st} ->
       cond do
         gen <= st.floor ->
-          {conn, st}
+          {:cont, {conn, st}}
 
         match?(%AshA2A.Protocol.Event.MessageUpdate{}, event) and not st.v11? ->
-          {conn, %{st | floor: gen, seen: gen}}
+          {:cont, {conn, %{st | floor: gen, seen: gen}}}
 
         true ->
-          {send_frame(conn, event), %{st | floor: gen, seen: gen}}
+          st = %{st | floor: gen, seen: gen}
+
+          case write_frame(conn, event) do
+            {:ok, conn} -> {:cont, {conn, st}}
+            {:error, conn} -> {:halt, {conn, Map.put(st, :closed, true)}}
+          end
       end
     end)
   end
@@ -1857,16 +1895,26 @@ defmodule AshA2A.Transport.HTTPJSON do
 
   defp payload_generation(%{} = payload) do
     Enum.find_value(["statusUpdate", "artifactUpdate", "messageUpdate"], fn key ->
-      with %{"generation" => g} <- Map.get(payload, key),
+      with %{"generation" => g} <- update_map(payload, key),
            {n, ""} <- g |> to_string() |> Integer.parse() do
         n
       else
-        _ -> nil
+        nil -> nil
+        %{} -> nil
+        :error -> nil
+        {_n, _rest} -> nil
       end
     end)
   end
 
   defp payload_generation(_other), do: nil
+
+  defp update_map(payload, key) do
+    case Map.get(payload, key) do
+      %{} = map -> map
+      _non_map -> nil
+    end
+  end
 
   defp subscribe_agent(agent, task_id) do
     GenServer.call(agent, {:subscribe, task_id}, 5_000)
@@ -1899,7 +1947,7 @@ defmodule AshA2A.Transport.HTTPJSON do
         {conn, st} = send_delta(conn, AshA2A.Protocol.Task.Delta.events(st.prev, task), st)
         st = %{st | prev: task}
 
-        if AshA2A.Protocol.Task.terminal?(task),
+        if AshA2A.Protocol.Task.terminal?(task) or Map.get(st, :closed, false),
           do: conn,
           else: follow_subscription(conn, task_id, last, 0, st)
     after
@@ -1917,7 +1965,8 @@ defmodule AshA2A.Transport.HTTPJSON do
              {:ok, conn} <- chunk(conn, ": keepalive\n\n") do
           follow_subscription(conn, task_id, last, idle, st)
         else
-          _ -> conn
+          false -> conn
+          {:error, _reason} -> conn
         end
     end
   end
@@ -1988,7 +2037,9 @@ defmodule AshA2A.Transport.HTTPJSON do
       owner = scoped_caller(conn)
       Enum.any?(entries, fn {_pid, entry_owner} -> entry_owner == owner end)
     else
-      _ -> false
+      nil -> false
+      [] -> false
+      port when is_port(port) -> false
     end
   end
 
@@ -2072,7 +2123,10 @@ defmodule AshA2A.Transport.HTTPJSON do
         live_loop(conn, v11?, 0)
 
       {:a2a_live, _sid, event} ->
-        conn |> send_raw_frame(AshA2A.Transport.Live.encode(event)) |> live_loop(v11?, 0)
+        case write_raw_frame(conn, AshA2A.Transport.Live.encode(event), nil) do
+          {:ok, conn} -> live_loop(conn, v11?, 0)
+          {:error, conn} -> conn
+        end
 
       {:a2a_live_closed, _sid, _reason} ->
         conn
@@ -2084,7 +2138,8 @@ defmodule AshA2A.Transport.HTTPJSON do
              {:ok, conn} <- chunk(conn, ": keepalive\n\n") do
           live_loop(conn, v11?, idle)
         else
-          _ -> conn
+          false -> conn
+          {:error, _reason} -> conn
         end
     end
   end

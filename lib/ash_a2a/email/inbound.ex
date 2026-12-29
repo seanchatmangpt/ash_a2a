@@ -62,12 +62,13 @@ defmodule AshA2A.Email.Inbound do
         }
 
   @type verify_error ::
-          :dkim_fail | :spf_fail | :dmarc_fail | :sender_not_allowlisted | :unsigned
+          :dkim_fail | :spf_fail | :dmarc_fail | :auth_fail | :sender_not_allowlisted | :unsigned
 
   @default_require [:dkim, :spf, :dmarc]
 
   # Closed set: header/auth key text never mints atoms.
   @auth_keys %{"dkim" => :dkim, "spf" => :spf, "dmarc" => :dmarc}
+  @auth_fail_errors %{dkim: :dkim_fail, spf: :spf_fail, dmarc: :dmarc_fail}
 
   # ---------------------------------------------------------------- parse
 
@@ -251,7 +252,9 @@ defmodule AshA2A.Email.Inbound do
 
   defp check_verdicts(auth, required) do
     Enum.find_value(required, :ok, fn k ->
-      if Map.get(auth, k, :none) == :pass, do: nil, else: {:error, :"#{k}_fail"}
+      if Map.get(auth, k, :none) == :pass,
+        do: nil,
+        else: {:error, Map.get(@auth_fail_errors, k, :auth_fail)}
     end)
   end
 
@@ -306,7 +309,7 @@ defmodule AshA2A.Email.Inbound do
 
   defp key_text(k) when is_binary(k), do: k
   defp key_text(k) when is_atom(k), do: Atom.to_string(k)
-  defp key_text(k), do: inspect(k)
+  defp key_text(_), do: "_invalid_key"
 
   defp stringify(map), do: Map.new(map, fn {k, v} -> {key_text(k), v} end)
 
@@ -336,9 +339,9 @@ defmodule AshA2A.Email.Inbound do
   defp address(%{} = m), do: address(stringify(m)["email"] || stringify(m)["address"])
 
   defp address(s) when is_binary(s) do
-    case Regex.run(~r/<([^<>\s]+@[^<>\s]+)>/, s) || Regex.run(~r/([^\s<>,;"]+@[^\s<>,;"]+)/, s) do
-      [_, a] -> String.downcase(a)
-      _ -> nil
+    case {Regex.scan(~r/[^\s<>,;"]+@[^\s<>,;"]+/, s), Regex.scan(~r/@([A-Za-z0-9.\-]+)/, s)} do
+      {[[a]], [_]} -> String.downcase(a)
+      {_, _} -> nil
     end
   end
 
@@ -376,13 +379,28 @@ defmodule AshA2A.Email.Inbound do
   defp ids(_), do: []
 
   defp parse_auth_header(s) when is_binary(s) do
-    for {k, atom} <- @auth_keys, reduce: %{} do
-      acc ->
-        case Regex.run(~r/(?:^|[;\s])#{k}=([a-z]+)/i, s) do
-          [_, v] -> Map.put(acc, atom, verdict(v))
-          _ -> acc
-        end
-    end
+    s
+    |> String.split(";")
+    |> Enum.reduce(%{}, fn token, acc ->
+      case Regex.run(~r/^([a-z]+)(?:\s*\/\s*\d+)?\s*=\s*([^\s(;]*)/i, String.trim(token)) do
+        [_, method, val] ->
+          case Map.fetch(@auth_keys, String.downcase(method)) do
+            {:ok, atom} ->
+              v = verdict(val)
+
+              Map.update(acc, atom, v, fn
+                ^v -> v
+                _ -> :fail
+              end)
+
+            :error ->
+              acc
+          end
+
+        nil ->
+          acc
+      end
+    end)
   end
 
   defp parse_auth_header(_), do: %{}

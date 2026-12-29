@@ -154,7 +154,7 @@ defmodule AshA2A.KillSwitch do
   """
   @spec trip(class(), reason(), keyword()) :: :ok
   def trip(class, reason, opts \\ []) do
-    tripped_at = Keyword.get(opts, :tripped_at, DateTime.utc_now())
+    tripped_at = Keyword.get_lazy(opts, :tripped_at, &default_tripped_at/0)
     # The emergency stop must not fail on a slow disk: generous call timeout.
     GenServer.call(
       server(opts),
@@ -314,6 +314,8 @@ defmodule AshA2A.KillSwitch do
   end
 
   defp server(opts), do: Keyword.get(opts, :name, __MODULE__)
+
+  defp default_tripped_at, do: DateTime.utc_now()
 
   defp normalize(class) when is_binary(class), do: class
   defp normalize(class) when is_atom(class), do: Atom.to_string(class)

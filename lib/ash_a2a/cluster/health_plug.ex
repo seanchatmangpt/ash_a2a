@@ -27,8 +27,17 @@ defmodule AshA2A.Cluster.HealthPlug do
   @default_retry_after_s 30
 
   @impl Plug
-  def init(opts),
-    do: Keyword.validate!(opts, [:drain_manager, retry_after_s: @default_retry_after_s])
+  def init(opts) do
+    validated = Keyword.validate!(opts, [:drain_manager, retry_after_s: @default_retry_after_s])
+    retry_after_s = Keyword.fetch!(validated, :retry_after_s)
+
+    unless is_integer(retry_after_s) and retry_after_s >= 0 do
+      raise ArgumentError,
+            ":retry_after_s must be a non-negative integer, got: #{inspect(retry_after_s)}"
+    end
+
+    validated
+  end
 
   @impl Plug
   def call(%Plug.Conn{method: "GET", path_info: ["healthz"]} = conn, opts) do

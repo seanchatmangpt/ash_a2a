@@ -38,8 +38,11 @@ if Code.ensure_loaded?(Plug) do
 
       keys =
         case Keyword.fetch!(opts, :keys) do
-          %{} = m -> Enum.map(m, fn {id, key} -> {to_string(id), key} end)
-          list when is_list(list) -> Enum.map(list, &{nil, &1})
+          %{} = m ->
+            for {id, key} <- m, is_binary(key) and key != "", do: {to_string(id), key}
+
+          list when is_list(list) ->
+            for key <- list, is_binary(key) and key != "", do: {nil, key}
         end
 
       %__MODULE__{scheme: scheme, keys: keys}
@@ -47,28 +50,32 @@ if Code.ensure_loaded?(Plug) do
 
     @doc "Extracts the credential per the scheme's `in`/`name`; `nil` when absent."
     @spec extract(t(), Plug.Conn.t()) :: binary() | nil
-    def extract(%__MODULE__{scheme: %APIKey{in: "header", name: name}}, conn) do
-      conn |> Plug.Conn.get_req_header(String.downcase(name)) |> first_value()
-    end
-
-    def extract(%__MODULE__{scheme: %APIKey{in: "query", name: name}}, conn) do
-      case Plug.Conn.fetch_query_params(conn).query_params[name] do
-        v when is_binary(v) and v != "" -> v
-        _ -> nil
+    def extract(%__MODULE__{scheme: %APIKey{in: "header", name: name}}, conn)
+        when is_binary(name) do
+      case Plug.Conn.get_req_header(conn, String.downcase(name)) do
+        [v] -> non_blank_value(v)
+        [_, _ | _] -> nil
+        [] -> nil
       end
     end
 
-    def extract(%__MODULE__{scheme: %APIKey{in: "cookie", name: name}}, conn) do
-      case Plug.Conn.fetch_cookies(conn).req_cookies[name] do
-        v when is_binary(v) and v != "" -> v
-        _ -> nil
-      end
+    def extract(%__MODULE__{scheme: %APIKey{in: "query", name: name}}, conn)
+        when is_binary(name) do
+      Plug.Conn.fetch_query_params(conn).query_params[name] |> non_blank_value()
+    end
+
+    def extract(%__MODULE__{scheme: %APIKey{in: "cookie", name: name}}, conn)
+        when is_binary(name) do
+      Plug.Conn.fetch_cookies(conn).req_cookies[name] |> non_blank_value()
     end
 
     def extract(_verifier, _conn), do: nil
 
-    defp first_value([v | _]) when is_binary(v) and v != "", do: v
-    defp first_value(_), do: nil
+    defp non_blank_value(v) when is_binary(v) do
+      if String.trim(v) != "", do: v, else: nil
+    end
+
+    defp non_blank_value(_), do: nil
 
     @doc "Extracts and verifies the credential from `conn`."
     @spec authenticate(t(), Plug.Conn.t()) :: {:ok, map()} | {:error, map()}
@@ -81,13 +88,14 @@ if Code.ensure_loaded?(Plug) do
 
     @doc "Verifies an already-extracted credential."
     @spec verify(t(), term()) :: {:ok, map()} | {:error, map()}
-    def verify(%__MODULE__{keys: keys}, credential) when is_binary(credential) do
+    def verify(%__MODULE__{keys: keys}, credential)
+        when is_binary(credential) and credential != "" do
       digest = digest(credential)
 
       # Compare against every key (no early exit) so timing does not reveal which matched.
       matched =
         Enum.reduce(keys, nil, fn {id, key}, acc ->
-          if :crypto.hash_equals(digest, digest(key)) do
+          if is_binary(key) and key != "" and :crypto.hash_equals(digest, digest(key)) do
             acc || {:match, id}
           else
             acc
@@ -102,6 +110,9 @@ if Code.ensure_loaded?(Plug) do
           {:error, %{code: :invalid_api_key, detail: "api key rejected"}}
       end
     end
+
+    def verify(%__MODULE__{}, ""),
+      do: {:error, %{code: :invalid_api_key, detail: "api key rejected"}}
 
     def verify(_verifier, _credential),
       do: {:error, %{code: :invalid_api_key, detail: "credential must be a binary"}}
@@ -121,6 +132,6 @@ if Code.ensure_loaded?(Plug) do
       end
     end
 
-    defp digest(value), do: :crypto.mac(:hmac, :sha256, <<0>>, value)
+    defp digest(value), do: :crypto.mac(:hmac, :sha512, <<0>>, value)
   end
 end

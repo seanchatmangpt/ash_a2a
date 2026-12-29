@@ -466,7 +466,7 @@ defmodule AshA2A.Chicago.Courts.ExactIdentity do
         end
       ),
       Mapping.new!(
-        event: RootManifest.verify_event(),
+        event: RootManifest.verification_event(),
         activity: @manifest_activity,
         source: __MODULE__,
         objects: fn _m, meta ->
@@ -896,7 +896,11 @@ defmodule AshA2A.Chicago.Courts.ExactIdentity do
          {:ok, receipt} <- JSON.decode(bytes) do
       receipt
     else
-      _ -> nil
+      {:error, :enoent} ->
+        nil
+
+      {:error, reason} ->
+        raise "failed to read/decode standing_receipt.json in #{dir}: #{inspect(reason)}"
     end
   end
 

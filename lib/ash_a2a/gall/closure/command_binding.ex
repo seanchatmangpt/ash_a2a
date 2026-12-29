@@ -5,21 +5,27 @@
 defmodule AshA2A.Gall.Closure.CommandBinding do
   @moduledoc "Binds a candidate to the exact command capability and candidate digest."
 
+  alias AshA2A.Gall.Fields
+
   def admit(candidate, command) when is_map(candidate) and is_map(command) do
-    capability = AshA2A.Gall.Fields.get(candidate, :capability_id)
-    digest = AshA2A.Gall.Fields.get(candidate, :candidate_digest)
-    command_capability = AshA2A.Gall.Fields.get(command, :capability_id)
-    metadata = AshA2A.Gall.Fields.get(command, :metadata) || %{}
+    capability = Fields.get(candidate, :capability_id)
+    digest = Fields.get(candidate, :candidate_digest)
+    command_capability = Fields.get(command, :capability_id)
+    metadata = Fields.get(command, :metadata) || %{}
 
     bound =
-      AshA2A.Gall.Fields.get(metadata, :gall_029_candidate_digest) ||
-        AshA2A.Gall.Fields.get(metadata, :candidate_digest)
+      Fields.get(metadata, :gall_029_candidate_digest) ||
+        Fields.get(metadata, :candidate_digest)
 
     cond do
-      command_capability != capability ->
+      not Fields.non_empty_binary?(capability) or
+        not Fields.non_empty_binary?(command_capability) or
+        command_capability != capability ->
         {:error, {:refused_gall, :command_binding, :capability_mismatch}}
 
-      bound != digest ->
+      not Fields.non_empty_binary?(digest) or
+        not Fields.non_empty_binary?(bound) or
+        bound != digest ->
         {:error, {:refused_gall, :command_binding, :candidate_digest_mismatch}}
 
       true ->

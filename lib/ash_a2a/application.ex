@@ -201,7 +201,14 @@ defmodule AshA2A.Application do
     try do
       Supervisor.stop(pid)
     catch
-      _, _ -> :ok
+      :exit, :noproc -> :ok
+      :exit, {:noproc, _} -> :ok
+      :exit, :normal -> :ok
+      :exit, {:normal, _} -> :ok
+      :exit, :shutdown -> :ok
+      :exit, {:shutdown, _} -> :ok
+      :exit, {{:shutdown, _}, _} -> :ok
+      :exit, _exit_reason -> :ok
     end
 
     {:error, {:attach_failed, reason}}
@@ -279,13 +286,13 @@ defmodule AshA2A.Application do
           # Supervised owner of the `:a2a_jwks_cache` ETS table, so the lazy
           # unlinked `JwksCacheOwner.ensure_started/0` is a no-op.
           {AshA2A.Protocol.Plug.SecurityValidators.JwksCacheOwner, []},
-          # `AshA2A.KillSwitch`: a real, standalone class-level halt
-          # primitive (see its moduledoc). Started here as a node-wide
-          # singleton, the same idiom as `AshA2A.Semantic.PackageStore`
-          # above -- NOT consulted by `AshA2A.CommandBus.admit/2` or any
-          # other dispatch path today, so starting it changes no existing
-          # admission/fencing behavior; it is simply available for a host
-          # (or a future, separately-scoped change) to call.
+          # `AshA2A.KillSwitch`: class-level halt primitive (see its moduledoc).
+          # Started here as a node-wide singleton, the same idiom as
+          # `AshA2A.Semantic.PackageStore` above. `AshA2A.CommandBus`
+          # consults it via `check_kill_switch/1` (during `run/4` and
+          # `admit_gates/2`) and `pre_do_gate/3` (immediately before DO)
+          # whenever `:kill_switch_class` is configured per call or host-wide,
+          # failing closed if the switch cannot be consulted.
           {AshA2A.KillSwitch, []},
           # RFC-SA2A-001 S12/S79: the real `praxis-graphlaw` WebAssembly
           # law package, hosted by `AshA2A.GraphLaw.WasmexHost`. A Wasmtime

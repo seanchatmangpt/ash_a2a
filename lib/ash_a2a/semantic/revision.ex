@@ -55,7 +55,7 @@ defmodule AshA2A.Semantic.Revision do
           compatible_with: [String.t()]
         }
 
-  @calver_pattern ~r/^(\d{4})\.(\d{1,2})(?:\.(\d{1,2}))?(?:[.\-+](.+))?$/
+  @calver_pattern ~r/^(\d{4})\.(\d{1,2})(?:\.(\d{1,2}))?(?:[.\-+](.+))?\z/
 
   @doc """
   Builds a revision for admitted content.

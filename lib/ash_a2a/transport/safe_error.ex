@@ -25,7 +25,10 @@ defmodule AshA2A.Transport.SafeError do
   # `:receipt` are produced by `AshA2A.CommandBus` refusals (e.g.
   # `:dispatch_lost` carries `reason: inspect(exit_reason)`, actuation
   # refusals carry the full `%AshA2A.Receipt{}`) and never reach the wire.
-  @sensitive_keys [:detail, :exception, :stacktrace, :message, :error, :reason, :receipt]
+  @sensitive_atom_keys [:detail, :exception, :stacktrace, :message, :error, :reason, :receipt]
+  @sensitive_string_keys Enum.map(@sensitive_atom_keys, &Atom.to_string/1)
+  @sensitive_keys @sensitive_atom_keys ++ @sensitive_string_keys
+  @sensitive_key_set MapSet.new(@sensitive_string_keys)
 
   @doc "Whether verbatim error detail may be sent to callers (default `false`)."
   @spec expose_detail?() :: boolean()
@@ -82,6 +85,12 @@ defmodule AshA2A.Transport.SafeError do
 
       iex> AshA2A.Transport.SafeError.redact({:action_resolution, "pg: relation x"})
       {:action_resolution, :redacted}
+
+      iex> AshA2A.Transport.SafeError.redact(%{"code" => :x, "detail" => "sql", "info" => "pg: relation x"})
+      %{"code" => :x, "info" => :redacted}
+
+      iex> AshA2A.Transport.SafeError.redact(%{code: :x, notes: ["pg: relation x", "invalid: bad field"]})
+      %{code: :x, notes: [:redacted, "invalid: bad field"]}
   """
   @spec redact(term()) :: term()
   def redact(reason) do
@@ -94,6 +103,7 @@ defmodule AshA2A.Transport.SafeError do
   defp do_redact(%{} = reason) do
     reason
     |> Map.drop(@sensitive_keys)
+    |> Enum.reject(fn {key, _value} -> sensitive_key?(key) end)
     |> Map.new(fn {key, value} -> {key, redact_value(value)} end)
   end
 
@@ -114,11 +124,12 @@ defmodule AshA2A.Transport.SafeError do
 
   defp do_redact(_reason), do: :redacted
 
-  # Values inside a typed refusal map: server-built scalars (atoms, numbers,
-  # label strings such as `capability_id`) stay; nested maps/tuples/lists are
-  # redacted recursively; structs, pids, refs, funs never reach the wire.
-  defp redact_value(value) when is_atom(value) or is_number(value) or is_binary(value),
-    do: value
+  # Values inside a typed refusal map: server-built scalars (atoms, numbers)
+  # stay; binaries are filtered through `actionable_text/1`; nested
+  # maps/tuples/lists are redacted recursively; structs, pids, refs, funs
+  # never reach the wire.
+  defp redact_value(value) when is_atom(value) or is_number(value), do: value
+  defp redact_value(value) when is_binary(value), do: actionable_text(value)
 
   defp redact_value(%{__exception__: true} = error), do: actionable(error)
   defp redact_value(%{__struct__: _}), do: :redacted
@@ -126,6 +137,25 @@ defmodule AshA2A.Transport.SafeError do
   defp redact_value(list) when is_list(list), do: Enum.map(list, &redact_value/1)
   defp redact_value(tuple) when is_tuple(tuple), do: do_redact(tuple)
   defp redact_value(_other), do: :redacted
+
+  defp sensitive_key?(key) when is_atom(key) do
+    key
+    |> Atom.to_string()
+    |> normalize_key()
+    |> then(&MapSet.member?(@sensitive_key_set, &1))
+  end
+
+  defp sensitive_key?(key) when is_binary(key) do
+    key
+    |> normalize_key()
+    |> then(&MapSet.member?(@sensitive_key_set, &1))
+  end
+
+  defp sensitive_key?(_key), do: false
+
+  defp normalize_key(key) do
+    key |> String.trim() |> String.downcase()
+  end
 
   # Ash `:forbidden`/`:invalid` errors are caller-actionable (wrong input,
   # missing permission/tenant) and keep their message; every other exception

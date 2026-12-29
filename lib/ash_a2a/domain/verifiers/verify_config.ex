@@ -17,12 +17,23 @@ defmodule AshA2A.Domain.Verifiers.VerifyConfig do
   def verify(dsl_state) do
     module = Spark.Dsl.Verifier.get_persisted(dsl_state, :module)
 
-    dsl_state |> run_checks(module) |> AshA2A.Domain.Verifiers.Location.locate(dsl_state)
+    result =
+      if Spark.Dsl.Verifier.get_option(dsl_state, [:agent], :name) == nil do
+        {:error,
+         Spark.Error.DslError.exception(
+           module: module,
+           path: [:agent, :name],
+           message: "required option `agent.name` is not set"
+         )}
+      else
+        run_checks(dsl_state, module)
+      end
+
+    AshA2A.Domain.Verifiers.Location.locate(result, dsl_state)
   end
 
   defp run_checks(dsl_state, module) do
-    with :ok <- require_agent_name(dsl_state, module),
-         :ok <- verify_scheme_kinds(dsl_state, module),
+    with :ok <- verify_scheme_kinds(dsl_state, module),
          :ok <- verify_unique_scheme_names(dsl_state, module),
          :ok <- verify_scheme_fields(dsl_state, module),
          :ok <- verify_requirements(dsl_state, module),
@@ -30,21 +41,6 @@ defmodule AshA2A.Domain.Verifiers.VerifyConfig do
          :ok <- verify_urls(dsl_state, module),
          :ok <- verify_default_mount(dsl_state, module) do
       warn_unless_url(dsl_state, module)
-    end
-  end
-
-  defp require_agent_name(dsl_state, module) do
-    case Spark.Dsl.Verifier.get_option(dsl_state, [:agent], :name) do
-      nil ->
-        {:error,
-         Spark.Error.DslError.exception(
-           module: module,
-           path: [:agent, :name],
-           message: "required option `agent.name` is not set"
-         )}
-
-      _name ->
-        :ok
     end
   end
 

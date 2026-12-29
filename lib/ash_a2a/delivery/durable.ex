@@ -127,10 +127,10 @@ defmodule AshA2A.Delivery.Durable do
     GenServer.start_link(__MODULE__, opts, gen_opts)
   end
 
-  @doc "Dedup/identity key for a command: sha256 over `(command_id, fingerprint)`."
+  @doc "Dedup/identity key for a command: sha512 over `(command_id, fingerprint)`."
   @spec job_key(Command.t()) :: String.t()
   def job_key(%Command{} = command) do
-    :crypto.hash(:sha256, Identity.external(command.command_id) <> "\0" <> command.fingerprint)
+    :crypto.hash(:sha512, Identity.external(command.command_id) <> "\0" <> command.fingerprint)
     |> Base.encode16(case: :lower)
   end
 
@@ -158,16 +158,16 @@ defmodule AshA2A.Delivery.Durable do
   @spec fetch(GenServer.server(), String.t()) :: {:ok, map()} | :error
   def fetch(server, key), do: GenServer.call(server, {:fetch, key})
 
-  @doc "All dead-lettered job records."
-  @spec dead_letters(GenServer.server()) :: [map()]
+  @doc "All dead-lettered job records, or `{:error, reason}` if the store scan fails."
+  @spec dead_letters(GenServer.server()) :: [map()] | {:error, term()}
   def dead_letters(server), do: GenServer.call(server, :dead_letters)
 
   @doc "Acknowledges (removes) a dead-lettered record. `:error` if there is none."
   @spec ack_dead(GenServer.server(), String.t()) :: :ok | :error
   def ack_dead(server, key) when is_binary(key), do: GenServer.call(server, {:ack_dead, key})
 
-  @doc "Pending job keys."
-  @spec pending(GenServer.server()) :: [String.t()]
+  @doc "Pending job keys, or `{:error, reason}` if the store scan fails."
+  @spec pending(GenServer.server()) :: [String.t()] | {:error, term()}
   def pending(server), do: GenServer.call(server, :pending)
 
   @spec payload(Command.t()) :: map()
@@ -181,7 +181,9 @@ defmodule AshA2A.Delivery.Durable do
       "fingerprint" => command.fingerprint,
       "input" => command.input,
       "authority_token_id" => authority_token(command.authority),
+      "authority_issued_at" => authority_issued_at(command.authority),
       "authority_expires_at" => authority_expires_at(command.authority),
+      "authority_constraints" => authority_constraints(command.authority),
       "metadata" => command.metadata
     }
     |> Map.merge(semantic_subject_fields(command.semantic_subject))
@@ -258,9 +260,8 @@ defmodule AshA2A.Delivery.Durable do
         {:ok, s}
 
       nil ->
-        table = Keyword.get(opts, :name, __MODULE__)
-        :ets.new(table, [:named_table, :public, :set])
-        {:ok, {:ets, table}}
+        # Fail closed: never silently downgrade a missing or nil store to volatile ETS.
+        {:error, {:bad_store, nil}}
 
       other ->
         {:error, {:bad_store, other}}
@@ -303,22 +304,59 @@ defmodule AshA2A.Delivery.Durable do
     {:reply, found, state}
   end
 
-  def handle_call(:dead_letters, _from, state),
-    do: {:reply, Enum.map(scan(state.store, @dead_prefix), &elem(&1, 1)), state}
-
-  def handle_call({:ack_dead, key}, _from, state) do
+  def handle_call(:dead_letters, _from, state) do
     reply =
-      case get(state.store, @dead_prefix <> key) do
-        {:ok, nil} -> :error
-        {:ok, _} -> if delete(state.store, @dead_prefix <> key) == :ok, do: :ok, else: :error
-        {:error, _} -> :error
+      case scan(state.store, @dead_prefix) do
+        {:ok, entries} ->
+          Enum.map(entries, &elem(&1, 1))
+
+        {:error, reason} = error ->
+          Logger.warning("durable delivery: dead_letters scan failed: #{bounded_inspect(reason)}")
+          error
       end
 
     {:reply, reply, state}
   end
 
-  def handle_call(:pending, _from, state),
-    do: {:reply, Enum.map(scan(state.store, @job_prefix), &elem(&1, 0)), state}
+  def handle_call({:ack_dead, key}, _from, state) do
+    reply =
+      case get(state.store, @dead_prefix <> key) do
+        {:ok, nil} ->
+          :error
+
+        {:ok, _} ->
+          case delete(state.store, @dead_prefix <> key) do
+            :ok ->
+              :ok
+
+            {:error, reason} ->
+              Logger.warning(
+                "durable delivery: ack_dead delete failed for #{key}: #{bounded_inspect(reason)}"
+              )
+
+              :error
+          end
+
+        {:error, _} ->
+          :error
+      end
+
+    {:reply, reply, state}
+  end
+
+  def handle_call(:pending, _from, state) do
+    reply =
+      case scan(state.store, @job_prefix) do
+        {:ok, entries} ->
+          Enum.map(entries, &elem(&1, 0))
+
+        {:error, reason} = error ->
+          Logger.warning("durable delivery: pending scan failed: #{bounded_inspect(reason)}")
+          error
+      end
+
+    {:reply, reply, state}
+  end
 
   @impl GenServer
   def handle_info({:perform, key}, state) do
@@ -389,8 +427,19 @@ defmodule AshA2A.Delivery.Durable do
 
           case put(state.store, @job_prefix <> key, record) do
             :ok ->
-              delete(state.store, @dead_prefix <> key)
-              {:ok, false, schedule(state, key, 0)}
+              case delete(state.store, @dead_prefix <> key) do
+                :ok ->
+                  {:ok, false, schedule(state, key, 0)}
+
+                {:error, reason} = error ->
+                  _ = delete(state.store, @job_prefix <> key)
+
+                  Logger.warning(
+                    "durable delivery: stale dead delete failed for #{key}: #{bounded_inspect(reason)}"
+                  )
+
+                  error
+              end
 
             {:error, _} = error ->
               error
@@ -406,9 +455,16 @@ defmodule AshA2A.Delivery.Durable do
 
   defp scan_tick(state) do
     state =
-      Enum.reduce(scan(state.store, @job_prefix), state, fn {key, _record}, acc ->
-        if MapSet.member?(acc.known, key), do: acc, else: schedule(acc, key, 0)
-      end)
+      case scan(state.store, @job_prefix) do
+        {:ok, entries} ->
+          Enum.reduce(entries, state, fn {key, _record}, acc ->
+            if MapSet.member?(acc.known, key), do: acc, else: schedule(acc, key, 0)
+          end)
+
+        {:error, reason} ->
+          Logger.warning("durable delivery: scan failed: #{bounded_inspect(reason)}")
+          state
+      end
 
     now = System.system_time(:millisecond)
     reap(state.store, @done_prefix, state.done_ttl_ms, now)
@@ -422,11 +478,29 @@ defmodule AshA2A.Delivery.Durable do
   defp reap(_store, _prefix, nil, _now), do: :ok
 
   defp reap(store, prefix, ttl, now) do
-    for {key, %{finished_at_ms: at}} <- scan(store, prefix), now - at >= ttl do
-      delete(store, prefix <> key)
-    end
+    case scan(store, prefix) do
+      {:ok, entries} ->
+        for {key, %{finished_at_ms: at}} <- entries, now - at >= ttl do
+          case delete(store, prefix <> key) do
+            :ok ->
+              :ok
 
-    :ok
+            {:error, reason} ->
+              Logger.warning(
+                "durable delivery: reap delete failed for #{prefix}#{key}: #{bounded_inspect(reason)}"
+              )
+          end
+        end
+
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "durable delivery: reap scan failed for #{prefix}: #{bounded_inspect(reason)}"
+        )
+
+        {:error, reason}
+    end
   end
 
   # -- perform --
@@ -452,8 +526,11 @@ defmodule AshA2A.Delivery.Durable do
 
       true ->
         with {:ok, record} when not is_nil(record) <- get(state.store, @job_prefix <> key),
-             {:ok, done} <- get(state.store, @done_prefix <> key) do
-          if done == nil, do: claim_and_spawn(state, key, record), else: finish_leftover(state, key)
+             {:ok, done} <- get(state.store, @done_prefix <> key),
+             {:ok, dead} <- get(state.store, @dead_prefix <> key) do
+          if done == nil and dead == nil,
+            do: claim_and_spawn(state, key, record),
+            else: finish_leftover(state, key)
         else
           {:ok, nil} -> forget(state, key)
           {:error, _} -> schedule(state, key, state.claim_retry_ms)
@@ -463,9 +540,19 @@ defmodule AshA2A.Delivery.Durable do
 
   # A done record exists: the job was delivered; remove the leftover instead of redelivering.
   defp finish_leftover(state, key) do
-    delete(state.store, @job_prefix <> key)
-    release_claim(state, key)
-    forget(state, key)
+    case delete(state.store, @job_prefix <> key) do
+      :ok ->
+        handle_release_claim(release_claim(state, key))
+        forget(state, key)
+
+      {:error, reason} ->
+        Logger.warning(
+          "durable delivery: failed to delete leftover job #{key}: #{bounded_inspect(reason)}"
+        )
+
+        handle_release_claim(release_claim(state, key))
+        schedule(state, key, state.claim_retry_ms)
+    end
   end
 
   defp claim_and_spawn(state, key, record) do
@@ -496,7 +583,7 @@ defmodule AshA2A.Delivery.Durable do
 
         {:snooze, ms} when is_integer(ms) and ms > 0 ->
           notify(state, :attempted, key, attempt)
-          release_claim(state, key)
+          handle_release_claim(release_claim(state, key))
           schedule(state, key, ms)
 
         {:discard, reason} ->
@@ -524,13 +611,19 @@ defmodule AshA2A.Delivery.Durable do
     state = %{state | attempts: Map.put(state.attempts, record.key, record.attempts)}
 
     case put(state.store, @job_prefix <> record.key, Map.put(record, :last_error, reason)) do
-      :ok -> :ok
-      {:error, e} -> Logger.warning("durable delivery: attempt count not persisted: #{inspect(e)}")
+      :ok ->
+        # `:attempted` is observable only once the attempt count is persisted.
+        notify(state, :attempted, record.key, record.attempts)
+        handle_release_claim(release_claim(state, record.key))
+
+      {:error, e} ->
+        Logger.warning(
+          "durable delivery: attempt count not persisted, holding claim: #{bounded_inspect(e)}"
+        )
+
+        notify(state, :write_failed, record.key, e)
     end
 
-    # `:attempted` is observable only once the attempt count is persisted.
-    notify(state, :attempted, record.key, record.attempts)
-    release_claim(state, record.key)
     schedule(state, record.key, backoff_ms(state.backoff, record.attempts))
   end
 
@@ -552,24 +645,45 @@ defmodule AshA2A.Delivery.Durable do
 
       {:ok, %{kind: kind, record: record, event: {event, detail}}} ->
         prefix = if kind == :done, do: @done_prefix, else: @dead_prefix
-        _ = claim(state, key)
 
-        case put(state.store, prefix <> key, record) do
+        case claim(state, key) do
           :ok ->
-            delete(state.store, @job_prefix <> key)
-            release_claim(state, key)
-            notify(state, event, key, detail)
-            state |> forget(key) |> Map.update!(:pending_writes, &Map.delete(&1, key))
+            case put(state.store, prefix <> key, record) do
+              :ok ->
+                case delete(state.store, @job_prefix <> key) do
+                  :ok ->
+                    handle_release_claim(release_claim(state, key))
+                    notify(state, event, key, detail)
+                    state |> forget(key) |> Map.update!(:pending_writes, &Map.delete(&1, key))
+
+                  {:error, reason} ->
+                    Logger.warning(
+                      "durable delivery: #{kind} job delete failed, retrying: #{bounded_inspect(reason)}"
+                    )
+
+                    retry_flush_write(state, kind, key, reason)
+                end
+
+              {:error, reason} ->
+                retry_flush_write(state, kind, key, reason)
+            end
+
+          :held ->
+            retry_flush_write(state, kind, key, :claim_held)
 
           {:error, reason} ->
-            Logger.warning("durable delivery: #{kind} write failed, retrying: #{inspect(reason)}")
-            notify(state, :write_failed, key, reason)
-
-            # SLEEP-CLASS: SCHEDULING
-            Process.send_after(self(), {:flush_write, key}, state.flush_retry_ms)
-            state
+            retry_flush_write(state, kind, key, reason)
         end
     end
+  end
+
+  defp retry_flush_write(state, kind, key, reason) do
+    Logger.warning("durable delivery: #{kind} write failed, retrying: #{bounded_inspect(reason)}")
+    notify(state, :write_failed, key, reason)
+
+    # SLEEP-CLASS: SCHEDULING
+    Process.send_after(self(), {:flush_write, key}, state.flush_retry_ms)
+    state
   end
 
   defp run_deliver(deliver, payload) do
@@ -602,8 +716,13 @@ defmodule AshA2A.Delivery.Durable do
 
   defp safe_backoff([], _attempt), do: 0
 
-  defp safe_backoff(list, attempt) when is_list(list),
-    do: Enum.at(list, attempt - 1) || List.last(list)
+  defp safe_backoff(list, attempt)
+       when is_list(list) and is_integer(attempt) and attempt >= 1 do
+    index = max(attempt - 1, 0)
+    Enum.at(list, index) || List.last(list)
+  end
+
+  defp safe_backoff([first | _], _attempt), do: first
 
   defp schedule(state, key, ms) do
     # SLEEP-CLASS: SCHEDULING
@@ -638,7 +757,7 @@ defmodule AshA2A.Delivery.Durable do
   defp claimable?(%{owner: o, pid: pid, expires_at_ms: e}, owner, now),
     do: o == owner or e <= now or dead_local?(pid)
 
-  defp claimable?(_other, _owner, _now), do: true
+  defp claimable?(_other, _owner, _now), do: false
 
   defp dead_local?(pid) when is_pid(pid) and node(pid) == node(), do: not Process.alive?(pid)
   defp dead_local?(_), do: false
@@ -681,34 +800,56 @@ defmodule AshA2A.Delivery.Durable do
   end
 
   defp release_claim(state, key) do
-    guard(fn ->
-      ckey = @claim_prefix <> key
+    result =
+      guard(fn ->
+        ckey = @claim_prefix <> key
 
-      case state.store do
-        {:ets, t} ->
-          case :ets.lookup(t, ckey) do
-            [{_, %{owner: owner} = old}] when owner == state.owner ->
-              :ets.select_delete(t, [
-                {{ckey, :"$1"}, [{:"=:=", :"$1", {:const, old}}], [true]}
-              ])
+        case state.store do
+          {:ets, t} ->
+            case :ets.lookup(t, ckey) do
+              [{_, %{owner: owner} = old}] when owner == state.owner ->
+                :ets.select_delete(t, [
+                  {{ckey, :"$1"}, [{:"=:=", :"$1", {:const, old}}], [true]}
+                ])
 
-            _ ->
-              :ok
-          end
+                :ok
 
-        {AshA2A.TaskStore.Ekv, name} ->
-          case EKV.lookup(name, ckey) do
-            {%{owner: owner}, vsn} when owner == state.owner ->
-              EKV.delete(name, ckey, if_vsn: vsn)
+              _ ->
+                :ok
+            end
 
-            _ ->
-              :ok
-          end
-      end
-    end)
+          {AshA2A.TaskStore.Ekv, name} ->
+            case EKV.lookup(name, ckey) do
+              {%{owner: owner}, vsn} when owner == state.owner ->
+                case EKV.delete(name, ckey, if_vsn: vsn) do
+                  :ok -> :ok
+                  {:ok, _} -> :ok
+                  {:error, :conflict} -> :ok
+                  {:error, _} = error -> error
+                  other -> {:error, {:claim_release_failed, other}}
+                end
 
-    :ok
+              _ ->
+                :ok
+            end
+        end
+      end)
+
+    case result do
+      :ok ->
+        :ok
+
+      {:error, reason} = error ->
+        Logger.warning(
+          "durable delivery: release_claim failed for #{key}: #{bounded_inspect(reason)}"
+        )
+
+        error
+    end
   end
+
+  defp handle_release_claim(:ok), do: :ok
+  defp handle_release_claim({:error, _reason}), do: :ok
 
   # -- store (every call is guarded: a down store is an error value, not a crash) --
 
@@ -763,15 +904,16 @@ defmodule AshA2A.Delivery.Durable do
   end
 
   defp raw_delete({AshA2A.TaskStore.Ekv, name}, key) do
-    EKV.delete(name, key)
-    :ok
+    case EKV.delete(name, key) do
+      :ok -> :ok
+      {:ok, _} -> :ok
+      {:error, _} = error -> error
+      other -> {:error, {:store_delete_failed, other}}
+    end
   end
 
   defp scan(store, prefix) do
-    case guard(fn -> raw_scan(store, prefix) end) do
-      {:error, _} -> []
-      list -> list
-    end
+    guard(fn -> {:ok, raw_scan(store, prefix)} end)
   end
 
   defp raw_scan({:ets, table}, prefix) do
@@ -794,10 +936,21 @@ defmodule AshA2A.Delivery.Durable do
   defp authority_token(%Authority{token_id: token_id}), do: Identity.external(token_id)
   defp authority_token(_), do: nil
 
+  defp authority_issued_at(%Authority{issued_at: %DateTime{} = issued_at}),
+    do: DateTime.to_iso8601(issued_at)
+
+  defp authority_issued_at(_), do: nil
+
   defp authority_expires_at(%Authority{expires_at: %DateTime{} = expires_at}),
     do: DateTime.to_iso8601(expires_at)
 
   defp authority_expires_at(_), do: nil
+
+  defp authority_constraints(%Authority{constraints: constraints})
+       when is_map(constraints) and not is_struct(constraints),
+       do: constraints
+
+  defp authority_constraints(_), do: nil
 
   defp semantic_subject_fields(nil), do: %{}
 
@@ -808,5 +961,11 @@ defmodule AshA2A.Delivery.Durable do
       "semantic_subject_manufacturer_digest" => subject.manufacturer_digest,
       "semantic_subject_ephemeral" => subject.ephemeral?
     }
+  end
+
+  defp bounded_inspect(term) do
+    term
+    |> inspect(limit: 16, printable_limit: 256, pretty: false)
+    |> String.slice(0, 256)
   end
 end

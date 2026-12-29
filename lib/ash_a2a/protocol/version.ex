@@ -57,10 +57,15 @@ defmodule AshA2A.Protocol.Version do
   """
   @spec at_least?(String.t() | nil, String.t()) :: boolean()
   def at_least?(version, minimum) when is_binary(minimum) do
-    with {:ok, v} <- major_minor(version), {:ok, m} <- major_minor(minimum) do
-      v >= m
-    else
-      _ -> false
+    case major_minor(version) do
+      {:ok, v} ->
+        case major_minor(minimum) do
+          {:ok, m} -> v >= m
+          :error -> false
+        end
+
+      :error ->
+        false
     end
   end
 
@@ -168,7 +173,7 @@ defmodule AshA2A.Protocol.Version do
         "0.3"
 
       trimmed ->
-        case Regex.run(~r/^(\d{1,4})\.(\d{1,4})(?:\.\d{1,4})?$/, trimmed) do
+        case Regex.run(~r/^(\d{1,4})\.(\d{1,4})(?:\.\d{1,4})?\z/, trimmed) do
           [_, major, minor | _] -> major <> "." <> minor
           _ -> trimmed
         end

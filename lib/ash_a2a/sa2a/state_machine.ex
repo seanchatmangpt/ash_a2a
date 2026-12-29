@@ -141,7 +141,7 @@ defmodule AshA2A.SA2A.StateMachine do
 
   defp parsed(hash, base) do
     cond do
-      not hex64?(hash) ->
+      not hex_string?(hash) ->
         {:refused, "GRAPH_HASH_NOT_HEX:#{truncate(hash)}"}
 
       is_nil(base) ->
@@ -152,6 +152,7 @@ defmodule AshA2A.SA2A.StateMachine do
           {:ok, _graph} -> {:ok, "hex64;s12_turtle"}
           {:error, {:parse_error, _}} -> {:refused, "NOT_RDF11_TURTLE"}
           {:error, {:invalid_encoding, offset}} -> {:refused, "INVALID_ENCODING:#{offset}"}
+          {:error, reason} -> {:refused, "PARSE_ERROR:#{inspect(reason)}"}
         end
     end
   end
@@ -192,25 +193,35 @@ defmodule AshA2A.SA2A.StateMachine do
   defp closed({:error, reason}), do: {:refused, "CLOSURE_UNAVAILABLE:#{inspect(reason)}"}
 
   defp falsifier_clean({:ok, validation} = wrapped) do
-    replay = Map.get(validation, "replay", %{})
-    first = Map.get(replay, "first_hash")
-    second = Map.get(replay, "second_hash")
-    status = Map.get(replay, "status")
-
-    cond do
-      match?({:refused, _}, dialect(wrapped, "N3_DENIAL")) ->
-        {:refused, denial} = dialect(wrapped, "N3_DENIAL")
+    case dialect(wrapped, "N3_DENIAL") do
+      {:refused, denial} ->
         {:refused, denial}
 
-      status != "ADMITTED" ->
-        {:refused, "REPLAY:#{status}"}
+      {:ok, _} ->
+        case Map.get(validation, "replay") do
+          %{} = r ->
+            first = Map.get(r, "first_hash")
+            second = Map.get(r, "second_hash")
+            status = Map.get(r, "status")
 
-      first != second ->
-        {:refused,
-         "REPLAY_HASH_DIVERGENCE:#{truncate(to_string(first))}!=#{truncate(to_string(second))}"}
+            cond do
+              status != "ADMITTED" ->
+                {:refused, "REPLAY:#{status}"}
 
-      true ->
-        {:ok, "replay=#{status}"}
+              not (hex_string?(first) and hex_string?(second)) ->
+                {:refused, "REPLAY_HASH_INVALID:#{truncate(first)}!=#{truncate(second)}"}
+
+              first != second ->
+                {:refused,
+                 "REPLAY_HASH_DIVERGENCE:#{truncate(to_string(first))}!=#{truncate(to_string(second))}"}
+
+              true ->
+                {:ok, "replay=#{status}"}
+            end
+
+          other ->
+            {:refused, "REPLAY:#{inspect(other)}"}
+        end
     end
   end
 
@@ -237,6 +248,13 @@ defmodule AshA2A.SA2A.StateMachine do
     do: byte_size(value) == 64 and String.match?(value, ~r/\A[0-9a-f]{64}\z/)
 
   defp hex64?(_), do: false
+
+  defp hex_string?(value) when is_binary(value),
+    do:
+      hex64?(value) or
+        (byte_size(value) == 135 and String.match?(value, ~r/\Asha512:[0-9a-f]{128}\z/))
+
+  defp hex_string?(_), do: false
 
   defp truncate(value) when is_binary(value), do: String.slice(value, 0, 80)
   defp truncate(value), do: value |> inspect() |> String.slice(0, 80)

@@ -132,33 +132,40 @@ defmodule Mix.Tasks.AshA2a.StandingReceipt.Verify do
     end
   end
 
-  defp check_digest(in_path, payload, claimed_hex) do
-    actual = Base.encode16(:crypto.hash(:sha256, payload), case: :lower)
+  defp check_digest(in_path, payload, "sha512:" <> claimed_hex)
+       when byte_size(claimed_hex) == 128 do
+    actual_hex = Base.encode16(:crypto.hash(:sha512, payload), case: :lower)
 
-    if actual == claimed_hex do
+    if String.match?(claimed_hex, ~r/\A[0-9a-f]{128}\z/) and
+         :crypto.hash_equals(actual_hex, claimed_hex) do
       :ok
     else
       {:refused,
-       "payload digest mismatch for #{in_path}: claimed #{claimed_hex}, actual #{actual}"}
+       "payload_sha512 digest mismatch for #{in_path}: claimed sha512:#{claimed_hex}, actual sha512:#{actual_hex}"}
     end
   end
 
-  # blake3-era attestations (graphlaw-attest v26.10.28+) carry `payload_blake3`
-  # instead of `payload_sha256`; this runtime has no blake3 primitive, so the
-  # integrity check defers to the signature stage (graphlaw-attest verifies the
-  # payload_blake3 binding itself). sha256 attestations still check exactly as
-  # before.
-  defp digest_stage(att, in_path, payload) do
-    case Map.fetch(att, "payload_sha256") do
-      {:ok, claimed} ->
-        check_digest(in_path, payload, claimed)
+  defp check_digest(in_path, _payload, claimed) do
+    {:refused,
+     "0xE820: malformed or legacy payload digest for #{in_path} (#{inspect(claimed)}); expected sha512:<128 lowercase hex>"}
+  end
 
-      :error ->
-        if Map.has_key?(att, "payload_blake3") do
-          :ok
-        else
-          {:refused, "attestation missing field \"payload_sha256\" (or \"payload_blake3\")"}
-        end
+  defp digest_stage(att, in_path, payload) do
+    legacy_fields =
+      att
+      |> Map.keys()
+      |> Enum.filter(&(&1 != "payload_sha512" and String.starts_with?(&1, "payload_")))
+
+    cond do
+      legacy_fields != [] ->
+        {:refused,
+         "0xE820: forbidden legacy 32-byte payload digest field(s) #{Enum.join(legacy_fields, ", ")}; strict payload_sha512 required"}
+
+      Map.has_key?(att, "payload_sha512") ->
+        check_digest(in_path, payload, Map.fetch!(att, "payload_sha512"))
+
+      true ->
+        {:refused, "attestation missing required field \"payload_sha512\""}
     end
   end
 

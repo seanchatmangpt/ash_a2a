@@ -171,9 +171,10 @@ if Code.ensure_loaded?(Req) do
       Req.cancel_async_response(response)
       :ok
     rescue
-      _ -> :ok
+      _e in [ArgumentError, FunctionClauseError, MatchError, ErlangError] -> :ok
     catch
-      _, _ -> :ok
+      :exit, _reason -> :ok
+      :throw, _reason -> :ok
     end
 
     # -- helpers ----------------------------------------------------------------

@@ -26,4 +26,12 @@ defmodule AshA2A.Identity.Canonical do
       {:ok, "sha256:" <> Base.encode16(:crypto.hash(:sha256, bytes), case: :lower)}
     end
   end
+
+  @doc "Lowercase `sha512:` digest of the canonical JCS bytes of `value`."
+  @spec digest_sha512(term()) :: {:ok, String.t()} | {:error, atom()}
+  def digest_sha512(value) do
+    with {:ok, bytes} <- encode(value) do
+      {:ok, "sha512:" <> Base.encode16(:crypto.hash(:sha512, bytes), case: :lower)}
+    end
+  end
 end

@@ -4,14 +4,14 @@ defmodule Sa2aCrypto.SignedMessageTest do
 
   # Frozen vector. The JSON literal is hand-written in RFC 8785 order (sorted keys, no
   # whitespace) and the digest was computed with an independent tool (python hashlib).
-  @frozen_json ~s({"alg":"ES256","audience":"actuator:test","effect_digest":"sha256:#{String.duplicate("ab", 32)}","expires":1800000300,"generation":11,"kid":"kid-fixed","nonce":"nonce-0001","not_before":1799999940,"policy_epoch":3,"principal":"agent:alice","revocation_epoch":7,"v":1})
-  @frozen_sha256 "5e31ee4bf99a08c6351ac10039a8bfd2e04cba1f55704e3f0e9c911d7ee36493"
+  @frozen_json ~s({"alg":"ES256","audience":"actuator:test","effect_digest":"sha512:#{String.duplicate("ab", 64)}","expires":1800000300,"generation":11,"kid":"kid-fixed","nonce":"nonce-0001","not_before":1799999940,"policy_epoch":3,"principal":"agent:alice","revocation_epoch":7,"v":1})
+  @frozen_sha512 "738de2e447efe25393524ae309182d80134e04fe6cd72d745feb5cff8deeeda17d5d693045d830e06f243b8d913f73c6dadbde2d07f86a10becbebd261a072ea"
 
-  test "frozen JCS + sha256 vector" do
+  test "frozen JCS + sha512 vector" do
     {:ok, bytes} = SignedMessage.build(Fixtures.base_fields("ES256", "kid-fixed"))
     assert bytes == "SA2A-C2-APPROVAL-v1" <> <<0>> <> @frozen_json
-    assert Base.encode16(:crypto.hash(:sha256, bytes), case: :lower) == @frozen_sha256
-    assert SignedMessage.digest(bytes) == "sha256:" <> @frozen_sha256
+    assert Base.encode16(:crypto.hash(:sha512, bytes), case: :lower) == @frozen_sha512
+    assert SignedMessage.digest(bytes) == "sha512:" <> @frozen_sha512
   end
 
   test "atom-keyed input encodes identically to string-keyed" do

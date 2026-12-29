@@ -110,13 +110,9 @@ defmodule AshA2A.Chicago.Fixtures.CrossRuntime do
   @doc """
   Writes the degenerate GraphLaw artifact to `dir` and returns its path.
 
-  A hand-assembled, valid WebAssembly 1.0 module with the export surface
-  every GraphLaw host requires (`memory`, `__wbindgen_add_to_stack_pointer`,
-  `__wbindgen_export2..4`, `graphlaw_version`, `validate_all`, `graph_hash`,
-  `run_hooks`, `blake3_hex`): a real stack pointer, a real bump allocator, and
-  string-returning exports that write `(ptr, len)` of the data segment `{}`
-  at `retptr`. Every host that speaks the `wasm-bindgen` string ABI decodes
-  exactly `{}` from every call.
+  A hand-assembled, valid WebAssembly 1.0 module with the WASI ABI v1 export
+  surface (`memory`, `gl_alloc`, `gl_call`, `gl_free`): returns `"{}"` for
+  every call so every host fails closed with `:sa2a_degenerate_result`.
   """
   @spec degenerate_wasm!(Path.t()) :: Path.t()
   def degenerate_wasm!(dir) do
@@ -127,6 +123,7 @@ defmodule AshA2A.Chicago.Fixtures.CrossRuntime do
   end
 
   @i32 0x7F
+  @i64 0x7E
   @data_offset 16
   @result "{}"
   # 64 pages; the shadow stack starts at the top of linear memory.
@@ -137,34 +134,21 @@ defmodule AshA2A.Chicago.Fixtures.CrossRuntime do
   @doc false
   @spec degenerate_wasm_bytes() :: binary()
   def degenerate_wasm_bytes do
+    import Bitwise
+
     types = [
       {[@i32], [@i32]},
-      {[@i32, @i32], [@i32]},
-      {[@i32, @i32, @i32, @i32], [@i32]},
-      {[@i32, @i32, @i32], []},
-      {[@i32], []},
-      {List.duplicate(@i32, 5), []},
-      {List.duplicate(@i32, 11), []}
+      {[@i32, @i32], [@i64]},
+      {[@i32, @i32], []}
     ]
 
-    # {export name, type index, body}
-    returns_result =
-      <<0x20, 0x00, 0x41>> <>
-        sleb(@data_offset) <>
-        <<0x36, 0x02, 0x00, 0x20, 0x00, 0x41>> <>
-        sleb(byte_size(@result)) <> <<0x36, 0x02, 0x04>>
+    packed = (@data_offset <<< 32) ||| byte_size(@result)
+    returns_packed = <<0x42>> <> sleb(packed)
 
     functions = [
-      {"__wbindgen_add_to_stack_pointer", 0,
-       <<0x23, 0x00, 0x20, 0x00, 0x6A, 0x24, 0x00, 0x23, 0x00>>},
-      {"__wbindgen_export2", 1, <<0x23, 0x01, 0x23, 0x01, 0x20, 0x00, 0x6A, 0x24, 0x01>>},
-      {"__wbindgen_export3", 2, <<0x23, 0x01, 0x23, 0x01, 0x20, 0x02, 0x6A, 0x24, 0x01>>},
-      {"__wbindgen_export4", 3, <<>>},
-      {"graphlaw_version", 4, returns_result},
-      {"validate_all", 6, returns_result},
-      {"graph_hash", 3, returns_result},
-      {"run_hooks", 5, returns_result},
-      {"blake3_hex", 3, returns_result}
+      {"gl_alloc", 0, <<0x23, 0x01, 0x23, 0x01, 0x20, 0x00, 0x6A, 0x24, 0x01>>},
+      {"gl_call", 1, returns_packed},
+      {"gl_free", 2, <<>>}
     ]
 
     type_section =

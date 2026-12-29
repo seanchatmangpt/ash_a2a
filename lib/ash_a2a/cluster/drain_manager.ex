@@ -4,14 +4,15 @@
 
 defmodule AshA2A.Cluster.DrainManager do
   @moduledoc """
-  Two-phase graceful drain (FR-04 / ARD 3.4): trap `:sigterm`, cordon,
+  Two-phase graceful drain (FR-04 / ARD 3.4): intercept `SIGTERM`, cordon,
   drain, evacuate, exit clean -- all inside Kubernetes' 30s grace period.
 
   ## Phases
 
-    * **Phase 1 -- Cordon (immediate)**: `handle_info(:sigterm)` (the OS
-      `SIGTERM` delivered as a message by `:os.set_signal(:sigterm, :handle)`
-      -- the flag is installed in `init/1`) flips the manager to `:cordoned`.
+    * **Phase 1 -- Cordon (immediate)**: OS `SIGTERM` (intercepted by
+      `AshA2A.Cluster.DrainManager.SignalHandler` installed on
+      `:erl_signal_server` in `init/1`, or a direct `:sigterm` message /
+      `drain/2` call) flips the manager to `:cordoned`.
       From this moment the drain-aware health surface
       (`AshA2A.Cluster.HealthPlug`) answers `503` + `Retry-After` on new
       requests, and new work is refused with `{:error, :cordoned}`, while
@@ -117,7 +118,7 @@ defmodule AshA2A.Cluster.DrainManager do
     checkpointed: MapSet.new()
   ]
 
-  @type phase :: :serving | :cordoned | :draining | :exiting
+  @type phase :: :serving | :cordoned | :exiting
 
   # -- Supervision
 
@@ -159,8 +160,14 @@ defmodule AshA2A.Cluster.DrainManager do
   """
   @spec start_link(keyword()) :: {:ok, pid()} | {:error, term()}
   def start_link(opts) when is_list(opts) do
-    name = Keyword.get(opts, :name, __MODULE__)
-    GenServer.start_link(__MODULE__, opts, name: name)
+    case validate_task_store(Keyword.get(opts, :task_store)) do
+      {:ok, _store} ->
+        name = Keyword.get(opts, :name, __MODULE__)
+        GenServer.start_link(__MODULE__, opts, name: name)
+
+      {:error, _reason} = error ->
+        error
+    end
   end
 
   # -- Public API
@@ -190,9 +197,36 @@ defmodule AshA2A.Cluster.DrainManager do
     :exit, _reason -> {:error, :drain_manager_unavailable}
   end
 
-  defp server_alive?(pid) when is_pid(pid), do: Process.alive?(pid)
-  defp server_alive?(name) when is_atom(name), do: Process.whereis(name) != nil
-  defp server_alive?(_other), do: false
+  @doc false
+  def server_alive?(nil), do: false
+  def server_alive?(pid) when is_pid(pid), do: pid_alive?(pid)
+  def server_alive?(name) when is_atom(name), do: Process.whereis(name) != nil
+  def server_alive?({:global, _} = server), do: registered_alive?(server)
+  def server_alive?({:via, mod, _} = server) when is_atom(mod), do: registered_alive?(server)
+  def server_alive?(_other), do: false
+
+  defp registered_alive?(server) do
+    case GenServer.whereis(server) do
+      pid when is_pid(pid) -> pid_alive?(pid)
+      _other -> false
+    end
+  rescue
+    _ -> false
+  catch
+    _, _ -> false
+  end
+
+  defp pid_alive?(pid) when is_pid(pid) and node(pid) == node(), do: Process.alive?(pid)
+
+  defp pid_alive?(pid) when is_pid(pid) do
+    :erpc.call(node(pid), Process, :alive?, [pid], 1_000) == true
+  rescue
+    _ -> false
+  catch
+    _, _ -> false
+  end
+
+  defp pid_alive?(_other), do: false
 
   @doc """
   Registers the calling process as the worker for `task_id`.
@@ -206,7 +240,7 @@ defmodule AshA2A.Cluster.DrainManager do
   end
 
   @doc "Publishes the calling task's current resumable execution frame."
-  @spec update_frame(GenServer.server(), String.t(), term()) :: :ok
+  @spec update_frame(GenServer.server(), String.t(), term()) :: :ok | {:error, :untracked_frame}
   def update_frame(server \\ __MODULE__, task_id, frame) do
     GenServer.call(server, {:update_frame, task_id, frame}, @call_timeout_ms)
   end
@@ -225,8 +259,13 @@ defmodule AshA2A.Cluster.DrainManager do
 
   @doc "IDs of tasks whose frames were durably checkpointed at the drain deadline."
   @spec checkpointed(GenServer.server()) :: {:ok, [String.t()]}
-  def checkpointed(server \\ __MODULE__),
-    do: GenServer.call(server, :checkpointed, @call_timeout_ms)
+  def checkpointed(server \\ __MODULE__)
+      when is_atom(server) or is_pid(server) or is_tuple(server) do
+    case GenServer.call(server, :checkpointed, @call_timeout_ms) do
+      {:ok, _} = ok -> ok
+      other -> other
+    end
+  end
 
   @doc """
   Initiates the drain (Phase 1) without an OS `SIGTERM` -- the exact state
@@ -252,48 +291,94 @@ defmodule AshA2A.Cluster.DrainManager do
 
   @impl true
   def init(opts) do
-    # Trap exits so `terminate/2` runs on supervisor shutdown and erases the
-    # persistent_term flag.
-    Process.flag(:trap_exit, true)
-    install_signal_handler? = Keyword.get(opts, :install_signal_handler, true)
-    state = base_state(opts)
-    {:ok, checkpoint_sup} = Task.Supervisor.start_link()
-    state = %{state | checkpoint_sup: checkpoint_sup}
+    case base_state(opts) do
+      {:ok, state} ->
+        # Trap exits so `terminate/2` runs on supervisor shutdown and erases the
+        # persistent_term flag.
+        Process.flag(:trap_exit, true)
+        install_signal_handler? = Keyword.get(opts, :install_signal_handler, true)
 
-    {signal_handler, handler_owner} =
-      if install_signal_handler? do
-        install_signal_handler(state.name)
-      else
-        {:not_installed, nil}
-      end
+        handler_result =
+          if install_signal_handler? do
+            install_signal_handler(state.name)
+          else
+            {:not_installed, nil}
+          end
 
-    state = %{state | signal_handler: signal_handler, handler_owner: handler_owner}
-    set_cordoned_flag(state.name, false)
+        case handler_result do
+          {{:error, reason}, nil} ->
+            {:stop, {:signal_handler_install_failed, reason}}
 
-    :telemetry.execute([:ash_a2a, :cluster, :drain, :init], %{count: 1}, %{
-      drain_manager: state.name,
-      drain_timeout_ms: state.drain_timeout_ms,
-      signal_handler: install_signal_handler?
-    })
+          {signal_handler, handler_owner} ->
+            {:ok, checkpoint_sup} = Task.Supervisor.start_link()
 
-    {:ok, state}
+            state = %{
+              state
+              | checkpoint_sup: checkpoint_sup,
+                signal_handler: signal_handler,
+                handler_owner: handler_owner
+            }
+
+            set_cordoned_flags(state, false)
+
+            :telemetry.execute([:ash_a2a, :cluster, :drain, :init], %{count: 1}, %{
+              drain_manager: state.name,
+              drain_timeout_ms: state.drain_timeout_ms,
+              signal_handler: install_signal_handler?
+            })
+
+            {:ok, state}
+        end
+
+      {:error, reason} ->
+        {:stop, reason}
+    end
   end
 
   defp base_state(opts) do
-    %__MODULE__{
-      name: Keyword.get(opts, :name, __MODULE__),
-      task_supervisor: Keyword.get(opts, :task_supervisor),
-      task_store: Keyword.get(opts, :task_store),
-      checkpoint_timeout_ms:
-        Keyword.get(opts, :checkpoint_timeout_ms, @default_checkpoint_timeout_ms),
-      drain_timeout_ms: Keyword.get(opts, :drain_timeout_ms, @default_drain_timeout_ms),
-      retry_after_s: Keyword.get(opts, :retry_after_s, @default_retry_after_s),
-      exit_grace_ms: Keyword.get(opts, :exit_grace_ms, @default_exit_grace_ms),
-      halt_after_drain: Keyword.get(opts, :halt_after_drain, false),
-      halt_fun: Keyword.get(opts, :halt_fun, &System.halt/1),
-      stop_fun: Keyword.get(opts, :stop_fun, &System.stop/1)
-    }
+    with {:ok, task_store} <- validate_task_store(Keyword.get(opts, :task_store)),
+         {:ok, checkpoint_timeout_ms} <-
+           validate_non_neg_int(
+             opts,
+             :checkpoint_timeout_ms,
+             @default_checkpoint_timeout_ms
+           ),
+         {:ok, drain_timeout_ms} <-
+           validate_non_neg_int(opts, :drain_timeout_ms, @default_drain_timeout_ms),
+         {:ok, retry_after_s} <-
+           validate_non_neg_int(opts, :retry_after_s, @default_retry_after_s),
+         {:ok, exit_grace_ms} <-
+           validate_non_neg_int(opts, :exit_grace_ms, @default_exit_grace_ms) do
+      {:ok,
+       %__MODULE__{
+         name: Keyword.get(opts, :name, __MODULE__),
+         task_supervisor: Keyword.get(opts, :task_supervisor),
+         task_store: task_store,
+         checkpoint_timeout_ms: checkpoint_timeout_ms,
+         drain_timeout_ms: drain_timeout_ms,
+         retry_after_s: retry_after_s,
+         exit_grace_ms: exit_grace_ms,
+         halt_after_drain: Keyword.get(opts, :halt_after_drain, false),
+         halt_fun: Keyword.get(opts, :halt_fun, &System.halt/1),
+         stop_fun: Keyword.get(opts, :stop_fun, &System.stop/1)
+       }}
+    end
   end
+
+  defp validate_non_neg_int(opts, key, default) do
+    case Keyword.get(opts, key, default) do
+      value when is_integer(value) and value >= 0 -> {:ok, value}
+      other -> {:error, {:invalid_option, key, other}}
+    end
+  end
+
+  defp validate_task_store(nil), do: {:error, :missing_task_store}
+
+  defp validate_task_store({store_mod, _store_ref} = task_store)
+       when is_atom(store_mod) and not is_nil(store_mod),
+       do: {:ok, task_store}
+
+  defp validate_task_store(other), do: {:error, {:invalid_task_store, other}}
 
   # OTP 26+: SIGTERM is handled by the kernel's `:erl_signal_handler` (which
   # calls `init:stop()` outright) and never reaches `:os.set_signal/2`. The
@@ -373,10 +458,36 @@ defmodule AshA2A.Cluster.DrainManager do
   # kernel disposition itself.
   defp restore_signal_handler(%__MODULE__{handler_owner: owner, name: name})
        when owner in [:swapped, :added, :registered] do
-    :gen_event.call(:erl_signal_server, __MODULE__.SignalHandler, {:unregister, name})
-    :ok
+    case :gen_event.call(:erl_signal_server, __MODULE__.SignalHandler, {:unregister, name}) do
+      reply when reply in [:restored, :removed, :remaining] ->
+        :ok
+
+      {:error, :bad_module} ->
+        :ok
+
+      {:error, reason} ->
+        Logger.warning(
+          "ash_a2a drain #{inspect(name)}: could not restore signal handler: #{inspect(reason)}"
+        )
+
+        :ok
+    end
   catch
-    _kind, _value -> :ok
+    :exit, {:noproc, _} ->
+      :ok
+
+    :exit, {reason, _} when reason in [:normal, :shutdown] ->
+      :ok
+
+    :exit, {{:shutdown, _}, _} ->
+      :ok
+
+    :exit, reason ->
+      Logger.warning(
+        "ash_a2a drain #{inspect(name)}: signal handler restore exited: #{inspect(reason)}"
+      )
+
+      :ok
   end
 
   defp restore_signal_handler(_state), do: :ok
@@ -412,7 +523,7 @@ defmodule AshA2A.Cluster.DrainManager do
         {:reply, :ok, %{state | tracked: Map.put(tracked, task_id, %{entry | frame: frame})}}
 
       :error ->
-        {:reply, :ok, state}
+        {:reply, {:error, :untracked_frame}, state}
     end
   end
 
@@ -468,7 +579,7 @@ defmodule AshA2A.Cluster.DrainManager do
         finish_drain(state, now)
 
       true ->
-        Process.send_after(self(), :drain_tick, @tick_interval_ms)
+        Process.send_after(self(), :drain_tick, min(@tick_interval_ms, state.drain_timeout_ms))
         {:noreply, state}
     end
   end
@@ -492,11 +603,21 @@ defmodule AshA2A.Cluster.DrainManager do
     {:noreply, state}
   end
 
+  def handle_info({:EXIT, pid, reason}, %__MODULE__{checkpoint_sup: pid} = state) do
+    case reason do
+      :normal -> {:noreply, state}
+      :shutdown -> {:noreply, state}
+      {:shutdown, _} -> {:noreply, state}
+      other -> {:stop, {:checkpoint_sup_exit, other}, state}
+    end
+  end
+
   def handle_info(_other, state), do: {:noreply, state}
 
   @impl true
   def terminate(_reason, %__MODULE__{name: name} = state) do
     :persistent_term.erase({__MODULE__, :cordoned, name})
+    if name != self(), do: :persistent_term.erase({__MODULE__, :cordoned, self()})
     restore_signal_handler(state)
     :ok
   end
@@ -507,9 +628,9 @@ defmodule AshA2A.Cluster.DrainManager do
 
   defp begin_drain(%__MODULE__{} = state, reason, halt?) do
     now = System.monotonic_time(:millisecond)
-    set_cordoned_flag(state.name, true)
+    set_cordoned_flags(state, true)
 
-    Process.send_after(self(), :drain_tick, @tick_interval_ms)
+    Process.send_after(self(), :drain_tick, min(@tick_interval_ms, state.drain_timeout_ms))
 
     :telemetry.execute([:ash_a2a, :cluster, :drain, :cordon], %{count: 1}, %{
       drain_manager: state.name,
@@ -551,11 +672,17 @@ defmodule AshA2A.Cluster.DrainManager do
     outcomes = checkpoint_all(state)
 
     # Checkpointing is over: the wedged-store allowance is no longer needed, so
-    # shorten the fuse to the post-drain grace PLUS the handover loop's worst
-    # case: each tracked worker may cost a full stop_worker budget (shutdown
-    # wait + post-kill DOWN wait) before its handover event is emitted.
+    # rearm the fuse to the post-drain grace PLUS the handover loop's worst
+    # case (capped at the remaining `drain_timeout_ms` budget).
+    checkpoint_elapsed = max(System.monotonic_time(:millisecond) - now, 0)
+    remaining_drain_ms = max(state.drain_timeout_ms - checkpoint_elapsed, 0)
+
     if is_pid(watcher),
-      do: send(watcher, {:rearm, force_halt_delay(state, handover_budget_ms(state))})
+      do:
+        send(
+          watcher,
+          {:rearm, force_halt_delay(state, handover_budget_ms(state, remaining_drain_ms))}
+        )
 
     {checkpointed, state} =
       outcomes
@@ -569,6 +696,9 @@ defmodule AshA2A.Cluster.DrainManager do
             {acc, %{st | tracked: Map.delete(st.tracked, task_id)}}
         end
       end)
+
+    if is_pid(watcher),
+      do: send(watcher, {:rearm, force_halt_delay(state, 0)})
 
     state = %{state | phase: :exiting, drained_at: now, checkpointed: checkpointed}
 
@@ -591,25 +721,55 @@ defmodule AshA2A.Cluster.DrainManager do
   # own timer: the graceful stop shuts the manager down, which would silently
   # cancel a `send_after` to itself and leave the node up forever.
   defp arm_force_halt(%__MODULE__{halt_fun: halt_fun} = state, extra_ms) do
-    spawn(fn -> force_halt_wait(halt_fun, force_halt_delay(state, extra_ms)) end)
+    parent = self()
+    deadline = System.monotonic_time(:millisecond) + force_halt_delay(state, extra_ms)
+
+    {watcher, _mref} =
+      spawn_monitor(fn ->
+        parent_ref = Process.monitor(parent)
+        force_halt_wait(halt_fun, parent_ref, deadline)
+      end)
+
+    watcher
   end
 
   # Worst-case wall time of the sequential handover loop: per worker, the
-  # `stop_worker/2` shutdown wait (capped at 500ms) plus its 1_000ms post-kill wait.
-  defp handover_budget_ms(%__MODULE__{tracked: tracked, exit_grace_ms: grace}) do
-    map_size(tracked) * (min(grace || @default_exit_grace_ms, 500) + 1_000)
+  # `stop_worker/2` shutdown wait (capped at 500ms) plus its 1_000ms post-kill
+  # wait, capped against the remaining `drain_timeout_ms` budget.
+  defp handover_budget_ms(%__MODULE__{tracked: tracked, exit_grace_ms: grace}, remaining_drain_ms) do
+    per_worker_ms = min(grace || @default_exit_grace_ms, 500) + 1_000
+    min(map_size(tracked) * per_worker_ms, remaining_drain_ms)
   end
 
   defp force_halt_delay(%__MODULE__{exit_grace_ms: grace}, extra_ms),
     do: extra_ms + @halt_message_delay_ms + (grace || @default_exit_grace_ms)
 
-  # `{:rearm, ms}` restarts the fuse with a (shorter) delay once checkpointing
-  # has finished; otherwise the fuse fires `halt_fun`.
-  defp force_halt_wait(halt_fun, delay) do
+  # `{:rearm, ms}` resets the fuse deadline (first to the capped handover
+  # budget once checkpointing finishes, then to `force_halt_delay(state, 0)`
+  # once the handover loop completes); graceful parent exits preserve the
+  # monotonic deadline so `stop_fun` can finish, while unexpected parent
+  # crashes disarm cleanly.
+  defp force_halt_wait(halt_fun, parent_ref, deadline) do
+    remaining = max(deadline - System.monotonic_time(:millisecond), 0)
+
     receive do
-      {:rearm, new_delay} -> force_halt_wait(halt_fun, new_delay)
+      {:rearm, new_delay} ->
+        force_halt_wait(halt_fun, parent_ref, System.monotonic_time(:millisecond) + new_delay)
+
+      {:DOWN, ^parent_ref, :process, _pid, reason} ->
+        case reason do
+          r when r in [:normal, :shutdown, :noproc] ->
+            force_halt_wait(halt_fun, parent_ref, deadline)
+
+          {:shutdown, _} ->
+            force_halt_wait(halt_fun, parent_ref, deadline)
+
+          _crash ->
+            :ok
+        end
     after
-      delay -> halt_fun.(0)
+      remaining ->
+        halt_fun.(0)
     end
   end
 
@@ -692,19 +852,32 @@ defmodule AshA2A.Cluster.DrainManager do
   # The try covers ONLY the store landing. Whatever happens after the frame is
   # durable can never be reported as "not handed over".
   defp land_checkpoint(%__MODULE__{} = state, task_id, entry) do
-    {:landed,
-     Checkpoint.land(state.task_store, task_id, entry.frame,
-       source_node: node(),
-       reason: :drain_deadline,
-       drain_manager: state.name
-     )}
+    case Checkpoint.land(state.task_store, task_id, entry.frame,
+           source_node: node(),
+           reason: :drain_deadline,
+           drain_manager: state.name
+         ) do
+      %AshA2A.Protocol.Task{} = landed ->
+        {:landed, landed}
+
+      {:ok, landed} ->
+        {:landed, landed}
+
+      {:error, reason} ->
+        Logger.error(
+          "ash_a2a drain #{inspect(state.name)}: checkpoint of task " <>
+            "#{inspect(task_id)} failed: #{inspect(reason)}"
+        )
+
+        :failed
+    end
   rescue
     error ->
       # One failing store write must not abort the drain of every other
       # task: record it, leave the worker alive, and continue.
       Logger.error(
         "ash_a2a drain #{inspect(state.name)}: checkpoint of task " <>
-          "#{inspect(task_id)} failed: " <> Exception.format(:error, error, __STACKTRACE__)
+          "#{inspect(task_id)} failed: " <> Exception.message(error)
       )
 
       :failed
@@ -722,13 +895,22 @@ defmodule AshA2A.Cluster.DrainManager do
 
   # The frame is durably landed: stop the local worker and confirm its :DOWN
   # BEFORE emitting handover so a peer cannot concurrently execute the task
-  # while this worker is still running. A failure in either step is logged but
-  # the task IS handed over (the checkpoint is the handover), so it is still
-  # counted as checkpointed.
+  # while this worker is still running. If worker exit cannot be confirmed,
+  # handover is NOT emitted and the task is skipped.
   defp handed_over(%__MODULE__{} = state, task_id, entry) do
-    stop_worker(entry, state.exit_grace_ms)
-    safe_emit(state, task_id)
-    :ok
+    case stop_worker(entry, state.exit_grace_ms) do
+      :ok ->
+        safe_emit(state, task_id)
+        :ok
+
+      {:error, reason} ->
+        Logger.error(
+          "ash_a2a drain #{inspect(state.name)}: worker exit unconfirmed for task " <>
+            "#{inspect(task_id)} (#{inspect(reason)}); handover skipped"
+        )
+
+        skip_task(state, task_id, reason)
+    end
   end
 
   # The guard covers ONLY the broadcast boundary (`Handover.emit/2`); option
@@ -738,7 +920,18 @@ defmodule AshA2A.Cluster.DrainManager do
     emit_opts = [source_node: node(), reason: :drain, checkpointed_at: DateTime.utc_now()]
 
     try do
-      Handover.emit(task_id, emit_opts)
+      case Handover.emit(task_id, emit_opts) do
+        :ok ->
+          :ok
+
+        {:error, reason} ->
+          Logger.error(
+            "ash_a2a drain #{inspect(state.name)}: handover emit for task " <>
+              "#{inspect(task_id)} returned error (checkpoint is durable): #{inspect(reason)}"
+          )
+
+          :ok
+      end
     rescue
       error ->
         Logger.error(
@@ -759,31 +952,63 @@ defmodule AshA2A.Cluster.DrainManager do
     end
   end
 
-  defp set_cordoned_flag(name, cordoned?) do
+  defp set_cordoned_flags(%__MODULE__{name: name}, cordoned?) do
     :persistent_term.put({__MODULE__, :cordoned, name}, cordoned?)
+    if name != self(), do: :persistent_term.put({__MODULE__, :cordoned, self()}, cordoned?)
     :ok
   end
 
   defp stop_worker(%{pid: pid, monitor_ref: mref}, grace_ms) do
-    if pid != self() and Process.alive?(pid) do
+    if pid == self() do
+      Process.demonitor(mref, [:flush])
+      {:error, :worker_exit_unconfirmed}
+    else
+      do_stop_worker(pid, mref, grace_ms)
+    end
+  end
+
+  defp do_stop_worker(pid, mref, grace_ms) do
+    if pid_alive?(pid) do
       shutdown_wait = min(grace_ms || @default_exit_grace_ms, 500)
       Process.exit(pid, :shutdown)
-
+      await_worker_down(pid, mref, shutdown_wait)
+    else
       receive do
+        {:DOWN, ^mref, :process, ^pid, :noconnection} ->
+          {:error, :worker_exit_unconfirmed}
+
         {:DOWN, ^mref, :process, ^pid, _reason} ->
           :ok
       after
-        shutdown_wait ->
-          Process.exit(pid, :kill)
-
-          receive do
-            {:DOWN, ^mref, :process, ^pid, _reason} -> :ok
-          after
-            1_000 -> Process.demonitor(mref, [:flush])
-          end
+        0 ->
+          Process.demonitor(mref, [:flush])
+          if node(pid) == node(), do: :ok, else: {:error, :worker_exit_unconfirmed}
       end
-    else
-      Process.demonitor(mref, [:flush])
+    end
+  end
+
+  defp await_worker_down(pid, mref, shutdown_wait) do
+    receive do
+      {:DOWN, ^mref, :process, ^pid, :noconnection} ->
+        {:error, :worker_exit_unconfirmed}
+
+      {:DOWN, ^mref, :process, ^pid, _reason} ->
+        :ok
+    after
+      shutdown_wait ->
+        Process.exit(pid, :kill)
+
+        receive do
+          {:DOWN, ^mref, :process, ^pid, :noconnection} ->
+            {:error, :worker_exit_unconfirmed}
+
+          {:DOWN, ^mref, :process, ^pid, _reason} ->
+            :ok
+        after
+          1_000 ->
+            Process.demonitor(mref, [:flush])
+            {:error, :worker_exit_unconfirmed}
+        end
     end
   end
 
@@ -1021,9 +1246,7 @@ defmodule AshA2A.Cluster.DrainManager.SignalHandler do
   # installed (or hold routing) forever.
   defp prune(names), do: Enum.filter(names, &manager_alive?/1)
 
-  defp manager_alive?(name) when is_atom(name), do: Process.whereis(name) != nil
-  defp manager_alive?(pid) when is_pid(pid), do: Process.alive?(pid)
-  defp manager_alive?(_other), do: true
+  defp manager_alive?(server), do: AshA2A.Cluster.DrainManager.server_alive?(server)
 
   @impl :gen_event
   def terminate(_reason, _name), do: :ok

@@ -209,7 +209,11 @@ defmodule AshA2A.FM.Limiter do
   end
 
   defp payload_ni(payload) do
-    {:ok, ni} = DigestCanon.encode_canon(:crypto.hash(:sha512, :erlang.term_to_binary(payload)))
+    {:ok, ni} =
+      DigestCanon.encode_canon(
+        :crypto.hash(:sha512, :erlang.term_to_binary(payload, [:deterministic]))
+      )
+
     ni
   end
 

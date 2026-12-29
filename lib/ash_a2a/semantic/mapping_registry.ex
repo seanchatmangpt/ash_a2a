@@ -121,8 +121,12 @@ defmodule AshA2A.Semantic.MappingRegistry do
   @spec register(t(), term()) :: {:ok, t()} | {:error, refusal()}
   def register(%__MODULE__{} = registry, mapping) do
     result = decide_register(registry, mapping)
-    admitted? = match?({:ok, _}, result)
-    code = with({:error, %{code: code}} <- result, do: code, else: (_ -> nil))
+
+    {admitted?, code} =
+      case result do
+        {:ok, _registry} -> {true, nil}
+        {:error, %{code: code}} -> {false, code}
+      end
 
     # Boundary evidence for independent observers (RFC-SA2A-002 §12): the
     # decision this function just made, never an input to it.
@@ -229,10 +233,16 @@ defmodule AshA2A.Semantic.MappingRegistry do
   def reconcile(%__MODULE__{} = registry, %{} = peer_a, %{} = peer_b) do
     result = do_reconcile(registry, peer_a, peer_b)
 
+    {outcome, code} =
+      case result do
+        {:ok, %{outcome: outcome}} -> {outcome, nil}
+        {:error, %{code: code}} -> {:refused, code}
+      end
+
     # RFC-SA2A-002 §12 attempt evidence, emitted where the S47 decision is made.
     :telemetry.execute([:ash_a2a, :semantic, :mapping_registry, :reconcile], %{}, %{
-      outcome: with({:ok, %{outcome: outcome}} <- result, do: outcome, else: (_ -> :refused)),
-      code: with({:error, %{code: code}} <- result, do: code, else: (_ -> nil)),
+      outcome: outcome,
+      code: code,
       labels_match: labels_match?(peer_a, peer_b)
     })
 

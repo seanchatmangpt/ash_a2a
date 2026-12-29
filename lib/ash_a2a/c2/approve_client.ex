@@ -72,21 +72,48 @@ defmodule AshA2A.C2.ApproveClient do
     case Transport.connect(path, ctx, [:binary, packet: :raw, active: false], timeout) do
       {:ok, s} ->
         try do
-          with :ok <- Transport.send(s, <<byte_size(body)::32, body::binary>>),
-               {:ok, <<len::32>>} <- Transport.recv(s, 4, timeout),
-               true <- len <= @max_reply,
-               {:ok, resp} <- Transport.recv(s, len, timeout),
-               {:ok, %{} = m} <- Jason.decode(resp) do
-            {:ok, m}
-          else
-            _ -> {:error, :authority_transport_refused}
-          end
+          send_and_recv(s, body, timeout)
         after
           Transport.close(s)
         end
 
-      {:error, _} ->
+      {:error, _reason} ->
         {:error, :authority_transport_refused}
+    end
+  end
+
+  defp send_and_recv(s, body, timeout) do
+    case Transport.send(s, <<byte_size(body)::32, body::binary>>) do
+      :ok -> recv_reply(s, timeout)
+      {:error, _reason} -> {:error, :authority_transport_refused}
+    end
+  end
+
+  defp recv_reply(s, timeout) do
+    case Transport.recv(s, 4, timeout) do
+      {:ok, <<len::32>>} when len <= @max_reply ->
+        read_and_decode(s, len, timeout)
+
+      {:ok, _frame_header} ->
+        {:error, :authority_transport_refused}
+
+      {:error, _reason} ->
+        {:error, :authority_transport_refused}
+    end
+  end
+
+  defp read_and_decode(s, len, timeout) do
+    case Transport.recv(s, len, timeout) do
+      {:ok, resp} -> decode_json_map(resp)
+      {:error, _reason} -> {:error, :authority_transport_refused}
+    end
+  end
+
+  defp decode_json_map(resp) do
+    case Jason.decode(resp) do
+      {:ok, %{} = m} -> {:ok, m}
+      {:ok, _non_map} -> {:error, :authority_transport_refused}
+      {:error, _reason} -> {:error, :authority_transport_refused}
     end
   end
 end

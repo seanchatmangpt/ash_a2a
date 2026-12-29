@@ -194,10 +194,13 @@ defmodule AshA2A.Transformers.BuildCapabilityIndex do
          true <- Ash.Resource.Info.resource?(resource) do
       :ok
     else
-      _ ->
-        {:error,
-         "skill `#{override.name}` names `#{inspect(resource)}`, which is not a compiled Ash resource"}
+      {:error, _reason} -> {:error, not_a_resource_error(override, resource)}
+      false -> {:error, not_a_resource_error(override, resource)}
     end
+  end
+
+  defp not_a_resource_error(override, resource) do
+    "skill `#{override.name}` names `#{inspect(resource)}`, which is not a compiled Ash resource"
   end
 
   # A domain-level skill override may only target a resource that the domain
@@ -237,7 +240,7 @@ defmodule AshA2A.Transformers.BuildCapabilityIndex do
   defp spark_is(module) do
     Module.get_attribute(module, :spark_is)
   rescue
-    _ -> nil
+    ArgumentError -> nil
   end
 
   defp unknown_kind_error(module) do

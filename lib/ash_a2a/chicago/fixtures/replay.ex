@@ -160,11 +160,13 @@ defmodule AshA2A.Chicago.Fixtures.Replay do
 
       [first | _] = specs
 
+      double_actuation? = Keyword.get(opts, :double_actuation, false)
+
       retries =
         [
           Keyword.get(opts, :dedup_retry, true) &&
             {%{first | command_id: "#{prefix}retry"}, []},
-          Keyword.get(opts, :double_actuation, false) &&
+          double_actuation? &&
             {%{first | command_id: "#{prefix}double"}, [actuation_dedup: :off]}
         ]
         |> Enum.filter(& &1)
@@ -181,7 +183,7 @@ defmodule AshA2A.Chicago.Fixtures.Replay do
         end)
 
       with {:ok, chain} <- chain,
-           {:ok, seal} <- EvidenceChain.write(chain, dir) do
+           {:ok, seal} <- persist_chain(chain, dir, double_actuation?) do
         {:ok,
          %{
            seal: seal,
@@ -196,6 +198,60 @@ defmodule AshA2A.Chicago.Fixtures.Replay do
 
       if Process.alive?(broker_pid), do: GenServer.stop(broker_pid, :normal)
     end
+  end
+
+  defp persist_chain(chain, dir, true), do: write_unsealed_chain(chain, dir)
+  defp persist_chain(chain, dir, _double_actuation), do: EvidenceChain.write(chain, dir)
+
+  # Double-actuation fixtures are negative test artifacts that must not pass
+  # through EvidenceChain.write/2 or emit the producer-side :chain_sealed event.
+  defp write_unsealed_chain(%EvidenceChain{} = chain, dir) do
+    dir = Path.expand(dir)
+    File.mkdir_p!(Path.join(dir, "links"))
+
+    links =
+      chain.entries
+      |> Enum.reverse()
+      |> Enum.with_index(1)
+      |> Enum.map(fn {entry, seq} ->
+        file =
+          Path.join(
+            "links",
+            String.pad_leading(Integer.to_string(seq), 6, "0") <> "-#{entry.kind}.#{entry.ext}"
+          )
+
+        File.write!(Path.join(dir, file), entry.bytes, [:binary, :sync])
+
+        %{
+          "seq" => seq,
+          "kind" => entry.kind,
+          "command_id" => entry.command_id,
+          "file" => file,
+          "sha512" => EvidenceChain.sha512(entry.bytes),
+          "bytes" => byte_size(entry.bytes)
+        }
+      end)
+
+    manifest =
+      EvidenceChain.relink(%{
+        "schema" => EvidenceChain.schema(),
+        "chain_id" => chain.chain_id,
+        "genesis" => EvidenceChain.genesis(),
+        "links" => links
+      })
+
+    reconstruction = OfflineReplay.reconstruct_dir(dir, manifest)
+    manifest = Map.put(manifest, "basis_root", reconstruction.basis_root)
+
+    File.write!(
+      Path.join(dir, EvidenceChain.manifest_file()),
+      EvidenceChain.canonical_json(manifest),
+      [:binary, :sync]
+    )
+
+    {:ok, nil}
+  rescue
+    exception -> {:error, {:chain_write_failed, Exception.message(exception)}}
   end
 
   defp record_command(env, chain, spec, broker, bus_opts) do
@@ -429,7 +485,7 @@ defmodule AshA2A.Chicago.Fixtures.Replay do
       Enum.map(m["links"], fn link ->
         case File.read(Path.join(dir, link["file"])) do
           {:ok, bytes} ->
-            %{link | "sha256" => EvidenceChain.sha256(bytes), "bytes" => byte_size(bytes)}
+            %{link | "sha512" => EvidenceChain.sha512(bytes), "bytes" => byte_size(bytes)}
 
           _ ->
             link

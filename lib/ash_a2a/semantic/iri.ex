@@ -118,6 +118,7 @@ defmodule AshA2A.Semantic.Iri do
   @placeholder_versions ["", "latest", "LATEST", "head", "HEAD", "main", "master", "*"]
   @private_scopes [:organization_private, :deployment_private]
   @mapping_kinds [:exact_match, :close_match, :broad_match, :narrow_match, :related_match]
+  @bare_receipt_allowed_keys ~w(receipt_id fingerprint status terminal_status standing verified)
 
   @doc """
   Validates an absolute IRI.
@@ -249,12 +250,17 @@ defmodule AshA2A.Semantic.Iri do
   def resolve(%{} = concept, opts) do
     result = do_resolve(concept, opts)
 
+    {outcome, step, code} =
+      case result do
+        {:ok, %Resolution{outcome: outcome, step: step}} -> {outcome, step, nil}
+        {:error, %{code: code}} -> {:refused, nil, code}
+      end
+
     # RFC-SA2A-002 §12 attempt evidence, emitted where the resolution is decided.
     :telemetry.execute([:ash_a2a, :semantic, :iri, :resolve], %{}, %{
-      outcome:
-        with({:ok, %Resolution{outcome: outcome}} <- result, do: outcome, else: (_ -> :refused)),
-      step: with({:ok, %Resolution{step: step}} <- result, do: step, else: (_ -> nil)),
-      code: with({:error, %{code: code}} <- result, do: code, else: (_ -> nil))
+      outcome: outcome,
+      step: step,
+      code: code
     })
 
     result
@@ -314,10 +320,16 @@ defmodule AshA2A.Semantic.Iri do
           result
       end
 
+    {outcome, code} =
+      case result do
+        {:ok, _term} -> {:minted, nil}
+        {:error, %{code: code}} -> {:refused, code}
+      end
+
     # RFC-SA2A-002 §12 attempt evidence, emitted where the mint is decided.
     :telemetry.execute([:ash_a2a, :semantic, :iri, :mint_private], %{}, %{
-      outcome: if(match?({:ok, _}, result), do: :minted, else: :refused),
-      code: with({:error, %{code: code}} <- result, do: code, else: (_ -> nil))
+      outcome: outcome,
+      code: code
     })
 
     result
@@ -340,27 +352,41 @@ defmodule AshA2A.Semantic.Iri do
   defp do_mint_private(%{} = attrs) do
     required = PrivateTerm.__struct__() |> Map.from_struct() |> Map.keys()
 
-    missing =
-      Enum.filter(required, fn key ->
-        is_nil(Map.get(attrs, key)) and is_nil(Map.get(attrs, Atom.to_string(key)))
+    {conflicts, missing, normalized} =
+      Enum.reduce(required, {[], [], %{}}, fn key, {conflicts_acc, missing_acc, norm_acc} ->
+        case fetch_map_field(attrs, key) do
+          {:error, _reason} ->
+            {[key | conflicts_acc], missing_acc, norm_acc}
+
+          {:ok, nil} ->
+            {conflicts_acc, [key | missing_acc], norm_acc}
+
+          {:ok, value} ->
+            {conflicts_acc, missing_acc, Map.put(norm_acc, key, value)}
+        end
       end)
 
-    if missing == [] do
-      normalized =
-        Enum.reduce(required, %{}, fn key, acc ->
-          Map.put(acc, key, Map.get(attrs, key) || Map.get(attrs, Atom.to_string(key)))
-        end)
+    cond do
+      conflicts != [] ->
+        {:error,
+         refusal(
+           :private_term_incomplete,
+           "private term attributes contain conflicting atom and string keys: " <>
+             "#{conflicts |> Enum.sort() |> Enum.map_join(", ", &inspect/1)}"
+         )}
 
-      do_mint_private(struct!(PrivateTerm, normalized))
-    else
-      {:error,
-       refusal(
-         :private_term_incomplete,
-         "a private term is not mintable without " <>
-           "#{missing |> Enum.sort() |> Enum.map_join(", ", &inspect/1)} (RFC S7.2 requires " <>
-           "provenance, scope, owning namespace, definition, mappings, version and an " <>
-           "admission receipt)"
-       )}
+      missing != [] ->
+        {:error,
+         refusal(
+           :private_term_incomplete,
+           "a private term is not mintable without " <>
+             "#{missing |> Enum.sort() |> Enum.map_join(", ", &inspect/1)} (RFC S7.2 requires " <>
+             "provenance, scope, owning namespace, definition, mappings, version and an " <>
+             "admission receipt)"
+         )}
+
+      true ->
+        do_mint_private(struct!(PrivateTerm, normalized))
     end
   end
 
@@ -420,13 +446,31 @@ defmodule AshA2A.Semantic.Iri do
   # `meaning_A == meaning_B` (RFC S47, RFC-SA2A-002 §51 SA2A-NS-003). One
   # equivalent is reused only when an explicit, admitted mapping names it.
   defp adopt_equivalent(equivalent, mappings, exact, attempted) do
-    admitted =
-      Enum.filter(List.wrap(mappings), fn mapping ->
-        is_map(mapping) and (mapping[:target] || mapping["target"]) in equivalent and
-          check_receipt(mapping[:admission_receipt] || mapping["admission_receipt"]) == :ok
+    {admitted, rejected_details} =
+      Enum.reduce(List.wrap(mappings), {[], []}, fn mapping, {ok_acc, err_acc} ->
+        with true <- is_map(mapping) and not is_struct(mapping),
+             {:ok, target} <- mapping_field(mapping, :target),
+             true <- target in equivalent do
+          case mapping_field(mapping, :admission_receipt) do
+            {:ok, receipt} ->
+              case check_receipt(receipt) do
+                :ok -> {[mapping | ok_acc], err_acc}
+                {:error, %{detail: detail}} -> {ok_acc, ["#{target}: #{detail}" | err_acc]}
+              end
+
+            {:error, reason} ->
+              {ok_acc, ["#{target}: #{reason}" | err_acc]}
+          end
+        else
+          false -> {ok_acc, err_acc}
+          {:error, reason} -> {ok_acc, ["#{inspect(reason)}" | err_acc]}
+        end
       end)
 
-    case admitted |> Enum.map(&(&1[:target] || &1["target"])) |> Enum.uniq() do
+    admitted = Enum.reverse(admitted)
+    rejected_details = Enum.reverse(rejected_details)
+
+    case admitted |> Enum.map(&elem(mapping_field(&1, :target), 1)) |> Enum.uniq() do
       [iri] ->
         with :ok <- check_mappings(admitted) do
           {:ok,
@@ -442,6 +486,12 @@ defmodule AshA2A.Semantic.Iri do
         end
 
       named ->
+        rejection_note =
+          case rejected_details do
+            [] -> ""
+            details -> "; rejected candidate mapping receipt(s): " <> Enum.join(details, "; ")
+          end
+
         {:error,
          refusal(
            :equivalent_requires_admitted_mapping,
@@ -449,7 +499,7 @@ defmodule AshA2A.Semantic.Iri do
              Enum.join(equivalent, ", ") <>
              "); similarity is not semantic identity, so exactly one of them must be named by " <>
              "an explicit mapping carrying an admission receipt (admitted mappings named " <>
-             "#{length(named)}), or pass accept_equivalent?: false"
+             "#{length(named)})#{rejection_note}, or pass accept_equivalent?: false"
          )}
     end
   end
@@ -667,30 +717,42 @@ defmodule AshA2A.Semantic.Iri do
        )}
 
   defp check_mappings(mappings) when is_list(mappings) do
-    Enum.reduce_while(mappings, :ok, fn mapping, :ok ->
-      target = mapping[:target] || mapping["target"]
-      kind = mapping[:kind] || mapping["kind"]
+    Enum.reduce_while(mappings, :ok, fn
+      mapping, :ok when is_map(mapping) and not is_struct(mapping) ->
+        with {:ok, target} <- mapping_field(mapping, :target),
+             {:ok, kind} <- mapping_field(mapping, :kind) do
+          cond do
+            not valid?(target) ->
+              {:halt,
+               {:error,
+                refusal(
+                  :private_term_mapping_invalid,
+                  "mapping target is not a valid IRI: #{inspect(target)}"
+                )}}
 
-      cond do
-        not valid?(target) ->
-          {:halt,
-           {:error,
-            refusal(
-              :private_term_mapping_invalid,
-              "mapping target is not a valid IRI: #{inspect(target)}"
-            )}}
+            kind not in @mapping_kinds ->
+              {:halt,
+               {:error,
+                refusal(
+                  :private_term_mapping_invalid,
+                  "mapping kind #{inspect(kind)} must be one of #{inspect(@mapping_kinds)}"
+                )}}
 
-        kind not in @mapping_kinds ->
-          {:halt,
-           {:error,
-            refusal(
-              :private_term_mapping_invalid,
-              "mapping kind #{inspect(kind)} must be one of #{inspect(@mapping_kinds)}"
-            )}}
+            true ->
+              {:cont, :ok}
+          end
+        else
+          {:error, reason} ->
+            {:halt, {:error, refusal(:private_term_mapping_invalid, reason)}}
+        end
 
-        true ->
-          {:cont, :ok}
-      end
+      mapping, :ok ->
+        {:halt,
+         {:error,
+          refusal(
+            :private_term_mapping_invalid,
+            "mapping must be a bare map carrying :target and :kind, got #{inspect(mapping)}"
+          )}}
     end)
   end
 
@@ -703,23 +765,63 @@ defmodule AshA2A.Semantic.Iri do
            "equivalent exists), got #{inspect(mappings)}"
        )}
 
-  defp check_receipt(%AshA2A.Receipt{receipt_id: id, fingerprint: fp})
-       when not is_nil(id) and not is_nil(fp),
-       do: :ok
+  defp check_receipt(%AshA2A.Receipt{} = receipt) do
+    cond do
+      not valid_receipt_id?(receipt.receipt_id) or not non_empty_string?(receipt.fingerprint) ->
+        {:error,
+         refusal(
+           :private_term_receipt_missing,
+           "admission_receipt %AshA2A.Receipt{} must carry a non-empty :receipt_id and " <>
+             ":fingerprint, got #{inspect(receipt)}"
+         )}
 
-  defp check_receipt(%{} = receipt) do
-    id = receipt[:receipt_id] || receipt["receipt_id"]
-    fingerprint = receipt[:fingerprint] || receipt["fingerprint"]
+      receipt.status == :pending or is_nil(receipt.terminal_status) ->
+        {:error,
+         refusal(
+           :private_term_receipt_missing,
+           "admission_receipt %AshA2A.Receipt{} is still :pending and has not been finalized"
+         )}
 
-    if is_binary(id) and id != "" and is_binary(fingerprint) and fingerprint != "" do
-      :ok
-    else
-      {:error,
-       refusal(
-         :private_term_receipt_missing,
-         "admission_receipt must carry a non-empty :receipt_id and :fingerprint (or be an " <>
-           "%AshA2A.Receipt{}), got #{inspect(receipt)}"
-       )}
+      receipt.status in [:refused, :failed, :unknown_outcome] or
+          receipt.terminal_status not in [:executed, :reconciled] ->
+        {:error,
+         refusal(
+           :private_term_receipt_missing,
+           "admission_receipt %AshA2A.Receipt{} is not executed " <>
+             "(status=#{inspect(receipt.status)}, terminal_status=#{inspect(receipt.terminal_status)})"
+         )}
+
+      true ->
+        case AshA2A.Receipt.Binding.verify(receipt) do
+          {:ok, _report} ->
+            :ok
+
+          {:error, %{code: code, detail: detail}} ->
+            {:error,
+             refusal(
+               :private_term_receipt_missing,
+               "admission_receipt %AshA2A.Receipt{} failed binding verification " <>
+                 "(#{code}: #{inspect(detail)})"
+             )}
+        end
+    end
+  end
+
+  defp check_receipt(%{} = receipt) when not is_struct(receipt) do
+    with :ok <- check_bare_receipt_keys(receipt),
+         {:ok, id} <- receipt_map_field(receipt, :receipt_id),
+         {:ok, fingerprint} <- receipt_map_field(receipt, :fingerprint),
+         :ok <- check_bare_receipt_posture(receipt) do
+      if non_empty_string?(id) and non_empty_string?(fingerprint) do
+        :ok
+      else
+        {:error,
+         refusal(
+           :private_term_receipt_missing,
+           "admission_receipt must carry a non-empty :receipt_id and :fingerprint, got " <>
+             inspect(receipt)
+         )}
+      end
     end
   end
 
@@ -728,9 +830,160 @@ defmodule AshA2A.Semantic.Iri do
       {:error,
        refusal(
          :private_term_receipt_missing,
-         "admission_receipt must be an %AshA2A.Receipt{} or a map with :receipt_id and " <>
-           ":fingerprint, got #{inspect(receipt)}"
+         "admission_receipt must be a verified %AshA2A.Receipt{} or a bare map with non-empty " <>
+           ":receipt_id and :fingerprint, got #{inspect(receipt)}"
        )}
+
+  defp check_bare_receipt_keys(receipt) do
+    keys = Map.keys(receipt)
+    names = Enum.map(keys, &receipt_key_name/1)
+
+    cond do
+      Enum.any?(names, &is_nil/1) ->
+        {:error,
+         refusal(
+           :private_term_receipt_missing,
+           "admission_receipt contains non-atom/non-string key(s) in #{inspect(receipt)}"
+         )}
+
+      names -- Enum.uniq(names) != [] ->
+        {:error,
+         refusal(
+           :private_term_receipt_missing,
+           "admission_receipt contains conflicting atom and string keys: " <>
+             inspect(Enum.uniq(names -- Enum.uniq(names)))
+         )}
+
+      Map.has_key?(receipt, :binding) or Map.has_key?(receipt, "binding") ->
+        {:error,
+         refusal(
+           :private_term_receipt_missing,
+           "admission_receipt carrying a binding must be an %AshA2A.Receipt{} verified by " <>
+             "AshA2A.Receipt.Binding.verify/1, not a bare map"
+         )}
+
+      unknown = Enum.find(keys, &(receipt_key_name(&1) not in @bare_receipt_allowed_keys)) ->
+        {:error,
+         refusal(
+           :private_term_receipt_missing,
+           "bare admission_receipt map carries unverified field #{inspect(unknown)}; pass a " <>
+             "verified %AshA2A.Receipt{} instead"
+         )}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp check_bare_receipt_posture(receipt) do
+    with {:ok, status} <- optional_receipt_field(receipt, :status),
+         :ok <- validate_bare_status(status),
+         {:ok, terminal_status} <- optional_receipt_field(receipt, :terminal_status),
+         :ok <- validate_bare_terminal_status(terminal_status),
+         {:ok, standing} <- optional_receipt_field(receipt, :standing),
+         :ok <- validate_bare_standing(standing),
+         {:ok, verified} <- optional_receipt_field(receipt, :verified) do
+      validate_bare_verified(verified)
+    end
+  end
+
+  defp validate_bare_status(:absent), do: :ok
+  defp validate_bare_status(status) when status in [:executed, "executed"], do: :ok
+
+  defp validate_bare_status(other),
+    do:
+      {:error,
+       refusal(
+         :private_term_receipt_missing,
+         "bare admission_receipt has non-executed status #{inspect(other)}"
+       )}
+
+  defp validate_bare_terminal_status(:absent), do: :ok
+
+  defp validate_bare_terminal_status(status)
+       when status in [:executed, :reconciled, "executed", "reconciled"],
+       do: :ok
+
+  defp validate_bare_terminal_status(other),
+    do:
+      {:error,
+       refusal(
+         :private_term_receipt_missing,
+         "bare admission_receipt has non-executed terminal_status #{inspect(other)}"
+       )}
+
+  defp validate_bare_standing(:absent), do: :ok
+
+  defp validate_bare_standing(standing)
+       when standing in [:observed, :durable, "observed", "durable"],
+       do: :ok
+
+  defp validate_bare_standing(other),
+    do:
+      {:error,
+       refusal(
+         :private_term_receipt_missing,
+         "bare admission_receipt has invalid standing #{inspect(other)}"
+       )}
+
+  defp validate_bare_verified(:absent), do: :ok
+  defp validate_bare_verified(true), do: :ok
+
+  defp validate_bare_verified(other),
+    do:
+      {:error,
+       refusal(
+         :private_term_receipt_missing,
+         "bare admission_receipt is unverified (verified=#{inspect(other)})"
+       )}
+
+  defp receipt_map_field(receipt, key) do
+    case optional_receipt_field(receipt, key) do
+      {:ok, :absent} -> {:ok, nil}
+      {:ok, value} -> {:ok, value}
+    end
+  end
+
+  defp optional_receipt_field(receipt, key) do
+    string_key = Atom.to_string(key)
+
+    cond do
+      Map.has_key?(receipt, key) -> {:ok, Map.fetch!(receipt, key)}
+      Map.has_key?(receipt, string_key) -> {:ok, Map.fetch!(receipt, string_key)}
+      true -> {:ok, :absent}
+    end
+  end
+
+  defp receipt_key_name(key) when is_atom(key), do: Atom.to_string(key)
+  defp receipt_key_name(key) when is_binary(key), do: key
+  defp receipt_key_name(_key), do: nil
+
+  defp valid_receipt_id?(%AshA2A.Identity{value: value}), do: non_empty_string?(value)
+  defp valid_receipt_id?(value), do: non_empty_string?(value)
+
+  defp non_empty_string?(value), do: is_binary(value) and String.trim(value) != ""
+
+  defp mapping_field(mapping, key), do: fetch_map_field(mapping, key)
+
+  defp fetch_map_field(map, key) when is_map(map) and is_atom(key) do
+    string_key = Atom.to_string(key)
+    has_atom = Map.has_key?(map, key)
+    has_string = Map.has_key?(map, string_key)
+
+    cond do
+      has_atom and has_string ->
+        {:error, "conflicting atom and string keys for #{inspect(key)}"}
+
+      has_atom ->
+        {:ok, Map.fetch!(map, key)}
+
+      has_string ->
+        {:ok, Map.fetch!(map, string_key)}
+
+      true ->
+        {:ok, nil}
+    end
+  end
 
   defp all_public?(index, iris) do
     case Enum.reject(iris, &TermRegistry.member?(index, &1)) do
@@ -747,40 +1000,68 @@ defmodule AshA2A.Semantic.Iri do
     end
   end
 
-  defp mappings_cover(composition, mappings) do
-    covered = MapSet.new(mappings, fn m -> m[:target] || m["target"] end)
+  defp mappings_cover(composition, mappings) when is_list(mappings) do
+    with :ok <- check_mappings(mappings) do
+      covered =
+        MapSet.new(mappings, fn m ->
+          {:ok, target} = mapping_field(m, :target)
+          target
+        end)
 
-    case Enum.reject(composition, &MapSet.member?(covered, &1)) do
-      [] ->
-        with :ok <- check_mappings(mappings), do: mappings_admitted(mappings)
+      case Enum.reject(composition, &MapSet.member?(covered, &1)) do
+        [] ->
+          mappings_admitted(mappings)
 
-      uncovered ->
-        {:error,
-         refusal(
-           :composition_mappings_required,
-           "RFC S7.2 step 4 requires an explicit mapping for every composed public model; " <>
-             "missing mappings for " <> Enum.map_join(Enum.sort(uncovered), ", ", & &1)
-         )}
+        uncovered ->
+          {:error,
+           refusal(
+             :composition_mappings_required,
+             "RFC S7.2 step 4 requires an explicit mapping for every composed public model; " <>
+               "missing mappings for " <> Enum.map_join(Enum.sort(uncovered), ", ", & &1)
+           )}
+      end
     end
   end
+
+  defp mappings_cover(_composition, mappings), do: check_mappings(mappings)
 
   # RFC-SA2A-002 §51: explicit mappings are admitted before cross-identity
   # composition -- a mapping without an admission receipt is an assertion.
   defp mappings_admitted(mappings) do
-    case Enum.reject(
-           mappings,
-           &(check_receipt(&1[:admission_receipt] || &1["admission_receipt"]) == :ok)
-         ) do
+    unadmitted =
+      Enum.reduce(mappings, [], fn mapping, acc ->
+        target =
+          case mapping_field(mapping, :target) do
+            {:ok, t} -> t
+            {:error, _} -> mapping[:target] || mapping["target"]
+          end
+
+        case mapping_field(mapping, :admission_receipt) do
+          {:ok, receipt} ->
+            case check_receipt(receipt) do
+              :ok -> acc
+              {:error, %{detail: detail}} -> [{target, detail} | acc]
+            end
+
+          {:error, reason} ->
+            [{target, reason} | acc]
+        end
+      end)
+      |> Enum.reverse()
+
+    case unadmitted do
       [] ->
         :ok
 
-      unadmitted ->
+      _ ->
         {:error,
          refusal(
            :composition_mapping_unadmitted,
-           "RFC S7.2 step 4 composes public models only through admitted mappings; no admission " <>
-             "receipt on the mapping(s) to " <>
-             Enum.map_join(unadmitted, ", ", &inspect(&1[:target] || &1["target"]))
+           "RFC S7.2 step 4 composes public models only through admitted mappings; invalid or " <>
+             "missing admission receipt on the mapping(s) to " <>
+             Enum.map_join(unadmitted, ", ", fn {target, detail} ->
+               "#{inspect(target)} (#{detail})"
+             end)
          )}
     end
   end

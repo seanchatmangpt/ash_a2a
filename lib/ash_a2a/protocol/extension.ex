@@ -266,7 +266,7 @@ defmodule AshA2A.Protocol.Extension do
   be versioned this way.
   """
   @spec versioned_uri?(String.t()) :: boolean()
-  def versioned_uri?(uri) when is_binary(uri), do: Regex.match?(~r{/v\d+(\.\d+)*/?$}, uri)
+  def versioned_uri?(uri) when is_binary(uri), do: Regex.match?(~r{/v\d+(\.\d+)*/?\z}, uri)
   def versioned_uri?(_), do: false
 
   defp compile_entry(module) when is_atom(module), do: compile_entry({module, []})

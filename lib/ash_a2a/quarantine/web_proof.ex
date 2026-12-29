@@ -116,7 +116,12 @@ defmodule AshA2A.Quarantine.WebProof do
       not Regex.match?(@seal_format, seal) ->
         refuse(:refused_witness_invalid, "seal must be 64 lowercase hex characters")
 
-      digest(aod <> receipt) != seal ->
+      not (case digest(aod <> receipt) do
+             expected ->
+               is_binary(expected) and is_binary(seal) and
+                 byte_size(expected) == byte_size(seal) and
+                 :crypto.hash_equals(expected, seal)
+           end) ->
         refuse(
           :refused_witness_invalid,
           "seal does not reproduce over the presented artifacts (tampered)"

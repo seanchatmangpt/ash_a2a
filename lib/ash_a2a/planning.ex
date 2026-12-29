@@ -30,11 +30,11 @@ defmodule AshA2A.Planning.Candidate do
     # `fingerprint` is a legacy_digest (RFC-SA2A-007 E-F): plain
     # :erlang.term_to_binary/1 is not canonical across OTP versions or large
     # maps. Kept byte-stable so stored digests do not change silently.
-    # `canonical_fingerprint` is the JCS sha256 path (nil when the plan holds
+    # `canonical_fingerprint` is the JCS sha512 path (nil when the plan holds
     # terms the canonical form refuses, e.g. floats, tuples, non-boolean atoms).
     fingerprint =
       {planner, Keyword.get(opts, :formalism), capability_ids, plan}
-      |> :erlang.term_to_binary()
+      |> :erlang.term_to_binary([:deterministic])
       |> then(&:crypto.hash(:sha256, &1))
       |> Base.encode16(case: :lower)
 
@@ -60,7 +60,7 @@ defmodule AshA2A.Planning.Candidate do
       "plan" => plan
     }
 
-    case AshA2A.Identity.Canonical.digest(body) do
+    case AshA2A.Identity.Canonical.digest_sha512(body) do
       {:ok, d} -> d
       {:error, _} -> nil
     end

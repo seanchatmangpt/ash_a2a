@@ -136,12 +136,15 @@ defmodule AshA2A.Genesis.Ingress do
   """
   @doc since: "26.12.13"
   @spec check_affordance(term(), term()) :: :ok | McpAffordance.affordance_refusal()
-  def check_affordance(pinned, %{presented: presented, task_state: task_state}) do
+  def check_affordance(pinned, %{presented: presented, task_state: task_state} = request)
+      when is_map(pinned) and not is_map_key(request, :pinned) and
+             not is_map_key(request, :pinned_affordances) do
     McpAffordance.validate(%{pinned: pinned, presented: presented, task_state: task_state})
   end
 
-  def check_affordance(pinned_affordances, %{action: action, task_state: task_state})
-      when is_map(pinned_affordances) do
+  def check_affordance(pinned_affordances, %{action: action, task_state: task_state} = request)
+      when is_map(pinned_affordances) and not is_map_key(request, :pinned) and
+             not is_map_key(request, :pinned_affordances) do
     McpAffordance.validate(%{
       pinned_affordances: pinned_affordances,
       action: action,
@@ -149,7 +152,7 @@ defmodule AshA2A.Genesis.Ingress do
     })
   end
 
-  def check_affordance(_pinned, other), do: McpAffordance.validate(other)
+  def check_affordance(_pinned, _other), do: {:error, :"0xE847"}
 
   @doc """
   Slot 6 (A2A) delegation-graph law (`0xE843` acyclicity / `0xE844` depth
@@ -171,7 +174,7 @@ defmodule AshA2A.Genesis.Ingress do
   @spec check_delegation([A2aDelegation.edge()], keyword()) ::
           :ok | A2aDelegation.cycle_refusal() | A2aDelegation.depth_refusal()
   def check_delegation(edges, opts \\ []) do
-    if is_list(edges) and is_list(opts) do
+    if is_list(edges) and Keyword.keyword?(opts) do
       A2aDelegation.check(edges, opts)
     else
       {:error, :"0xE843"}
@@ -199,7 +202,7 @@ defmodule AshA2A.Genesis.Ingress do
   @doc since: "26.12.22"
   @spec check_task_transition(term(), term()) :: :ok | ProtocolGuards.task_fsm_refusal()
   def check_task_transition(from, to) do
-    if (is_atom(from) or is_nil(from)) and is_atom(to) do
+    if is_atom(from) and not is_nil(from) and is_atom(to) and not is_nil(to) do
       ProtocolGuards.check_task_transition(from, to)
     else
       {:error, :"0xE842"}
@@ -224,21 +227,44 @@ defmodule AshA2A.Genesis.Ingress do
 
   @doc """
   Slot 6 (A2A) peer attestation and protocol version guard (`0xE846`) through
-  the ingress. Delegates to `AshA2A.Genesis.ProtocolGuards.check_a2a_guard/2`.
+  the ingress. Delegates to `check_a2a_guard/3` for binary `min_version`, or
+  `AshA2A.Genesis.ProtocolGuards.check_a2a_guard/2` for keyword options.
   """
   @doc since: "26.12.22"
-  @spec check_a2a_guard(term(), String.t()) :: :ok | ProtocolGuards.a2a_guard_refusal()
-  def check_a2a_guard(attestation, min_version \\ "1.0.0") do
-    if is_map(attestation) and is_binary(min_version) and
-         Map.get(attestation, :attested) == true and
-         is_binary(Map.get(attestation, :peer_id)) and
-         is_binary(Map.get(attestation, :attestation_digest)) and
-         is_binary(Map.get(attestation, :protocol_version)) do
-      ProtocolGuards.check_a2a_guard(attestation, min_version)
+  @spec check_a2a_guard(term(), String.t() | keyword()) ::
+          :ok | ProtocolGuards.a2a_guard_refusal()
+  def check_a2a_guard(attestation, min_version_or_opts \\ "1.0.0")
+
+  def check_a2a_guard(attestation, opts) when is_map(attestation) and is_list(opts) do
+    if Keyword.keyword?(opts) do
+      ProtocolGuards.check_a2a_guard(attestation, opts)
     else
       {:error, :"0xE846"}
     end
   end
+
+  def check_a2a_guard(attestation, min_version) do
+    if is_map(attestation) and is_binary(min_version) do
+      check_a2a_guard(attestation, min_version, [])
+    else
+      {:error, :"0xE846"}
+    end
+  end
+
+  @doc """
+  Slot 6 (A2A) peer attestation and protocol version guard (`0xE846`) with
+  options through the ingress. Delegates to
+  `AshA2A.Genesis.ProtocolGuards.check_a2a_guard/3`.
+  """
+  @doc since: "26.12.26"
+  @spec check_a2a_guard(term(), String.t(), keyword()) ::
+          :ok | ProtocolGuards.a2a_guard_refusal()
+  def check_a2a_guard(attestation, min_version, opts)
+      when is_map(attestation) and is_binary(min_version) and is_list(opts) do
+    ProtocolGuards.check_a2a_guard(attestation, min_version, opts)
+  end
+
+  def check_a2a_guard(_attestation, _min_version, _opts), do: {:error, :"0xE846"}
 
   @doc """
   The PccfV2 envelope bound on the ingress cross-compartment proof path
@@ -286,7 +312,7 @@ defmodule AshA2A.Genesis.Ingress do
   certifies one heuristic output by delegating to
   `AshA2A.Genesis.HeuristicQuarantine.admit/1`.
 
-      iex> proof = String.duplicate("ab", 64)
+      iex> proof = "sha512:" <> String.duplicate("ab", 64)
       iex> {:admit, output} = AshA2A.Genesis.Ingress.quarantine(%{earl_outcome: :passed, proof_digest: proof})
       iex> output[:earl_outcome]
       :passed
@@ -318,14 +344,28 @@ defmodule AshA2A.Genesis.Ingress do
           | HeuristicQuarantine.quarantine_refusal()
           | HeuristicQuarantine.malformed_proof_refusal()
           | pccf_len_refusal()
-  def quarantine(%{proof_envelope: envelope} = output) do
-    case check_proof_envelope(envelope) do
-      :ok -> HeuristicQuarantine.admit(output)
-      {:error, _reason} = refusal -> refusal
+  def quarantine(output) when is_map(output) do
+    with :ok <- check_proof_envelope_keys(output) do
+      HeuristicQuarantine.admit(output)
     end
   end
 
   def quarantine(output), do: HeuristicQuarantine.admit(output)
+
+  defp check_proof_envelope_keys(output) do
+    Enum.reduce_while([:proof_envelope, "proof_envelope"], :ok, fn key, :ok ->
+      case Map.fetch(output, key) do
+        :error ->
+          {:cont, :ok}
+
+        {:ok, envelope} ->
+          case check_proof_envelope(envelope) do
+            :ok -> {:cont, :ok}
+            {:error, _reason} = refusal -> {:halt, refusal}
+          end
+      end
+    end)
+  end
 
   @doc """
   Records one output into the quarantine registry through the ingress

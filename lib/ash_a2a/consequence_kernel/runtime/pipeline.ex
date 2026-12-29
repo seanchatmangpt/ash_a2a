@@ -12,18 +12,18 @@ defmodule AshA2A.ConsequenceKernel.Runtime.Pipeline do
   `:independent_effect_claim_store_required` before the apply boundary. The claim moves
   claimed -> doing before DO and to completed / unknown_outcome after it.
 
-  When `opts` carries `:key_provider`, the prepared record is sealed with
-  `PreparedEffectStore.AuthenticatedRecord` (MAC under the provider's key) before anything else
-  happens, a duplicate prepare is admitted only if the stored record verifies, and a completed
-  outcome is recorded with `PreparedEffectStore.complete/4`. An effector that raises or throws
-  after the applying boundary is an unknown outcome (replay-blocking), never a success and never
-  a retry.
+  `:key_provider` is mandatory (fail closed with `:prepared_key_unavailable`): the prepared
+  record is sealed with `PreparedEffectStore.AuthenticatedRecord` (MAC under the provider's
+  key) before anything else happens, a duplicate prepare is admitted only if the stored record
+  verifies, and a completed outcome is recorded with `PreparedEffectStore.complete/4`. An
+  effector that raises or throws after the applying boundary is an unknown outcome
+  (replay-blocking), never a success and never a retry.
   """
+  alias AshA2A.ConsequenceClass
   alias AshA2A.ConsequenceKernel.{PreparedEffectStore, UnknownOutcome}
 
   alias AshA2A.ConsequenceKernel.Runtime.{
     StoreHandle,
-    PrepareStage,
     ClaimStage,
     AuthorityStage,
     ApplyingStage,
@@ -43,15 +43,16 @@ defmodule AshA2A.ConsequenceKernel.Runtime.Pipeline do
     a = Keyword.fetch!(opts, :authority)
     e = Keyword.fetch!(opts, :effector)
 
-    with :ok <- prepare(s, {store, handle}, p, opts),
-         :ok <- ClaimStage.run(s, p, owner),
+    with :ok <- require_key_provider(opts),
+         {:ok, _digest} <- PreparedDigest.fetch(p),
+         true <- ConsequenceClass.normalize(Map.get(p, :consequence_class)) in [:change, :external_do],
          :ok <- AuthorityStage.run(a, Keyword.fetch!(opts, :principal), p),
-         true <- AshA2A.ConsequenceClass.admitted?(p.consequence_class),
+         :ok <- prepare(s, {store, handle}, p, opts),
+         :ok <- ClaimStage.run(s, p, owner),
          {:ok, ctx} <- ClaimProtocol.claim(p, owner, opts),
+         %EffectorToken{} = token <- EffectorToken.issue(p, owner),
          :ok <- ClaimProtocol.begin_do(ctx),
          :ok <- ApplyingStage.run(s, p) do
-      token = EffectorToken.issue(p, owner)
-
       raw = apply_effect(p, e, token)
 
       outcome =
@@ -84,16 +85,22 @@ defmodule AshA2A.ConsequenceKernel.Runtime.Pipeline do
     end
   end
 
-  defp prepare(s, _store, p, opts) do
-    if Keyword.has_key?(opts, :key_provider),
-      do: PreparedEffectStore.prepare({s.module, s.server}, p, opts),
-      else: PrepareStage.run(s, p)
+  defp require_key_provider(opts) do
+    case Keyword.fetch(opts, :key_provider) do
+      {:ok, provider} when is_atom(provider) and provider not in [nil, false] -> :ok
+      _ -> {:error, :prepared_key_unavailable}
+    end
   end
+
+  defp prepare(s, _store, p, opts),
+    do: PreparedEffectStore.prepare({s.module, s.server}, p, opts)
 
   # An exception or throw from the effector happens after the applying boundary: the effect may
   # or may not have happened, so it is an unknown outcome carrying the reason as evidence.
   defp apply_effect(p, e, token) do
-    if function_exported?(e, :apply, 2), do: e.apply(p, token), else: e.apply(p)
+    if Code.ensure_loaded?(e) and function_exported?(e, :apply, 2),
+      do: e.apply(p, token),
+      else: e.apply(p)
   rescue
     error -> {:unknown, UnknownOutcome.new(p, {:effector_exception, error})}
   catch
@@ -109,12 +116,11 @@ defmodule AshA2A.ConsequenceKernel.Runtime.Pipeline do
   defp after_effect(outcome, _raw, _p), do: outcome
 
   defp record_completion({:ok, outcome} = ok, s, p, opts) do
-    if Keyword.has_key?(opts, :key_provider) do
-      with {:ok, digest} <- PreparedDigest.fetch(p),
-           :ok <- PreparedEffectStore.complete({s.module, s.server}, digest, outcome, opts),
-           do: ok
-    else
-      ok
+    with {:ok, digest} <- PreparedDigest.fetch(p) do
+      case PreparedEffectStore.complete({s.module, s.server}, digest, outcome, opts) do
+        :ok -> ok
+        other -> {:error, {:complete_failed, other}}
+      end
     end
   end
 

@@ -118,7 +118,7 @@ defmodule AshA2A.Transport.Live do
   @spec open(GenServer.server(), map(), pid() | (term() -> any())) ::
           {:ok, pid()} | {:error, term()}
   def open(agent, ctx, downlink) when is_pid(downlink) or is_function(downlink, 1) do
-    ctx = normalize(ctx)
+    ctx = ctx |> normalize() |> scrub_uplink_ctx()
 
     with {:ok, card} <- card(agent, ctx),
          true <- capability?(card, :streaming) || {:error, :unsupported_operation} do
@@ -140,6 +140,7 @@ defmodule AshA2A.Transport.Live do
   @doc "Applies one `StreamRequest` map to the session. See the moduledoc."
   @spec uplink(pid(), map()) :: :ok | {:error, term()}
   def uplink(session, request) do
+    request = scrub_uplink_request(request)
     GenServer.call(session, {:uplink, request}, 120_000)
   catch
     :exit, _ -> {:error, :closed}
@@ -234,18 +235,23 @@ defmodule AshA2A.Transport.Live do
   @doc false
   def principal(ctx) do
     case Map.get(ctx, :principal) do
-      nil -> Principal.from_metadata(Map.get(ctx, :metadata, %{}))
-      key -> key
+      nil ->
+        metadata = Map.get(ctx, :metadata, %{})
+        metadata |> Principal.from_metadata() |> Principal.scope(Principal.tenant(metadata))
+
+      key ->
+        key
     end
   end
 
-  @reserved_uplink_keys ["a2a.auth", "ash_a2a.owner"]
+  @reserved_uplink_keys ["a2a.auth", "ash_a2a.owner", "ash_a2a.tenant", "a2a.tenant"]
 
   @doc """
   Merges caller-supplied uplink metadata (`ctx[:uplink]`, a map with optional
   `:metadata` / `"metadata"` / `:params` keys) into `ctx.metadata` after dropping the
-  reserved keys `"a2a.auth"` and `"ash_a2a.owner"`. The authenticated metadata already
-  in `ctx.metadata` (bound at session open / by the transport) is never overridden.
+  reserved keys `"a2a.auth"`, `"ash_a2a.owner"`, `"ash_a2a.tenant"`, and `"a2a.tenant"`.
+  The authenticated metadata already in `ctx.metadata` (bound at session open / by the
+  transport) is never overridden.
   """
   @spec scrub_uplink_ctx(map()) :: map()
   def scrub_uplink_ctx(ctx) do
@@ -273,19 +279,37 @@ defmodule AshA2A.Transport.Live do
   end
 
   defp scrub_uplink_request(%{} = request) do
-    Enum.reduce(["metadata", :metadata], request, fn key, acc ->
-      case Map.get(acc, key) do
-        %{} = m -> Map.put(acc, key, Map.drop(m, @reserved_uplink_keys))
-        _ -> acc
-      end
+    request
+    |> scrub_metadata_keys()
+    |> update_map_keys(["sendMessage", :sendMessage], fn send ->
+      update_map_keys(send, ["message", :message], &scrub_metadata_keys/1)
     end)
   end
 
   defp scrub_uplink_request(request), do: request
 
+  defp scrub_metadata_keys(%{} = map) do
+    update_map_keys(map, ["metadata", :metadata], &Map.drop(&1, @reserved_uplink_keys))
+  end
+
+  defp update_map_keys(%{} = map, keys, fun) do
+    Enum.reduce(keys, map, fn key, acc ->
+      case Map.get(acc, key) do
+        %{} = inner -> Map.put(acc, key, fun.(inner))
+        _ -> acc
+      end
+    end)
+  end
+
   # -- internals ----------------------------------------------------------------
 
-  defp normalize(ctx) when is_map(ctx), do: Map.put_new(ctx, :metadata, %{})
+  defp normalize(ctx) when is_map(ctx) do
+    case Map.get(ctx, :metadata) do
+      %{} -> ctx
+      _ -> Map.put(ctx, :metadata, %{})
+    end
+  end
+
   defp normalize(_), do: %{metadata: %{}}
 
   defp card(agent, ctx) do
@@ -311,9 +335,13 @@ defmodule AshA2A.Transport.Live do
         if sid, do: {:error, :unknown_session}, else: :none
 
       is_binary(sid) ->
-        case Registry.lookup(@registry, {:session, sid}) do
-          [{pid, _} | _] -> {:ok, pid}
-          [] -> {:error, :unknown_session}
+        case @registry
+             |> Registry.lookup({:session, sid})
+             |> Enum.find(fn {pid, owner} ->
+               owner == principal and session_matches?(pid, agent)
+             end) do
+          {pid, _owner} -> {:ok, pid}
+          nil -> {:error, :unknown_session}
         end
 
       true ->
@@ -324,8 +352,35 @@ defmodule AshA2A.Transport.Live do
              {pid, _} <- Enum.find(entries, fn {_pid, owner} -> owner == principal end) do
           {:ok, pid}
         else
-          _ -> :none
+          {:ok, %StreamRequest{}} -> :none
+          {:error, _reason} -> :none
+          [] -> :none
+          nil -> :none
         end
+    end
+  end
+
+  defp session_matches?(pid, agent) when is_pid(pid) do
+    if pid == self() do
+      false
+    else
+      try do
+        case :sys.get_state(pid, 5_000) do
+          %{agent: session_agent} -> same_agent?(session_agent, agent)
+          _other -> true
+        end
+      catch
+        :exit, _ -> false
+      end
+    end
+  end
+
+  defp same_agent?(agent, agent), do: true
+
+  defp same_agent?(session_agent, agent) do
+    case {GenServer.whereis(session_agent), GenServer.whereis(agent)} do
+      {pid, pid} when is_pid(pid) -> true
+      _ -> false
     end
   end
 

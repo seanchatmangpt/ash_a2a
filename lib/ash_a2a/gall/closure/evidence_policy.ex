@@ -5,7 +5,6 @@
 defmodule AshA2A.Gall.Closure.EvidencePolicy do
   @moduledoc "Preserves evidence class and binds evidence to an admitted digest set."
 
-  @digest ~r/\Asha256:[0-9a-f]{64}\z/
   @classes ~w(conformance prediction attribution postcondition)
 
   def admit(candidate, allowed_digests) when is_map(candidate) and is_list(allowed_digests) do
@@ -13,7 +12,7 @@ defmodule AshA2A.Gall.Closure.EvidencePolicy do
     class = AshA2A.Gall.Fields.get(candidate, :finding_class)
 
     cond do
-      not is_binary(digest) or not Regex.match?(@digest, digest) ->
+      not AshA2A.Gall.Fields.digest?(digest) ->
         {:error, {:refused_gall, :evidence_policy, :invalid_digest}}
 
       digest not in allowed_digests ->

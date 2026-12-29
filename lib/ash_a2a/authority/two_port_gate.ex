@@ -10,7 +10,7 @@ defmodule AshA2A.Authority.TwoPortGate do
         Admitted  if H(Scope_Lease) == H(Scope_Cmd)
                   and Root_Lease == H(RDFC10(S_t))
                   and Clock_mono ∈ [T_start, T_exp]
-                  and Verify_Ed25519(sigma_Lease, PK_Auth) = 1
+                  and Verify_ML_DSA_87(sigma_Lease, PK_Auth) = 1
         Refused   otherwise
 
   ## Branchless evaluation
@@ -45,8 +45,8 @@ defmodule AshA2A.Authority.TwoPortGate do
   ## Conjunct (a) — scope
 
   `Lease.scope_digest == Actuation.digest(scope_of(command))`:
-  `AshA2A.Actuation.digest/1` (deterministic term SHA-256, prefixed
-  `sha256:`) over the command's target scope map. `Actuation.digest/1` is
+  `AshA2A.Actuation.digest/1` (deterministic term SHA-512, prefixed
+  `sha512:`) over the command's target scope map. `Actuation.digest/1` is
   the right digest here, not `AshA2A.Semantic.CanonicalGraph`: the scope map
   is a plain term, not RDF.
 
@@ -60,7 +60,7 @@ defmodule AshA2A.Authority.TwoPortGate do
   `semantic_subject.graph_digest` is compared as an opaque string. Fail
   closed: an RDF state that fails canonicalization refuses. Digest FORMS are
   compared like-for-like — an RDFC bare-hex digest never equals a
-  `sha256:`-prefixed one — so a lease must pin the root in the form of the
+  `sha512:`- or `sha256:`-prefixed one — so a lease must pin the root in the form of the
   source it was issued from.
 
   ## Conjunct (c) — clock (the hybrid law)
@@ -74,9 +74,9 @@ defmodule AshA2A.Authority.TwoPortGate do
 
   ## Conjunct (d) — signature
 
-  `AshA2A.Authority.Lease.verify/3` over the lease with
-  `opts[:lease_public_key]`. Missing signature or missing key refuses (fail
-  closed).
+  `AshA2A.Authority.Lease.verify/4` over the lease with
+  `opts[:lease_public_key]` and `Keyword.take(opts, [:alg, :profile])`.
+  Missing signature or missing key refuses (fail closed).
 
   ## Opt-in at the CommandBus
 
@@ -98,6 +98,7 @@ defmodule AshA2A.Authority.TwoPortGate do
 
   @type mask :: 0x0..0xF
   @type refusal :: {:refused_lease, mask(), %{codes: [atom()]}}
+  @type clock_error :: :invalid_now_mono | :invalid_now_wall
 
   @conjuncts [
     {:scope, 0x1, :lease_scope_mismatch},
@@ -143,54 +144,65 @@ defmodule AshA2A.Authority.TwoPortGate do
     * `:rdf_state` — Turtle binary; when present the root conjunct recomputes
       the RDFC-1.0 canonical digest of this state instead of comparing the
       carried `semantic_subject.graph_digest` opaquely.
-    * `:lease_public_key` — the Ed25519 public key of the authorizing
-      authority (`PK_Auth`). Required for the signature conjunct to pass.
+    * `:lease_public_key` — the public key of the authorizing authority
+      (`PK_Auth`). Required for the signature conjunct to pass.
+    * `:alg` — signature suite passed through to `Lease.verify/4`
+      (`:ml_dsa_87`, `:eddsa`, `:es256`; defaults to `:ml_dsa_87` under
+      profile `0x0014`).
+    * `:profile` — cryptographic profile passed through to `Lease.verify/4`
+      (`0x0014`, `0x0015`, or `:classical`; defaults to `0x0014`).
     * `:conjunct_hook` — evidence-only `fun.(conjunct_name, failed?)` invoked
       UNCONDITIONALLY for each of the four conjuncts, in table order, before
       the mask is selected. It can never influence the mask. This is the
       branchless witness the CHI-TWO-PORT court asserts on.
+    * `:now_mono` — optional integer monotonic clock reading in milliseconds
+      for deterministic evaluation (defaults to the current VM monotonic
+      millisecond clock).
+    * `:now_wall` — optional `DateTime.t()` UTC wall-clock reading for
+      deterministic evaluation (defaults to the current UTC wall clock).
   """
-  @spec evaluate(Command.t(), Lease.t(), keyword()) :: :admitted | {:error, refusal()}
+  @spec evaluate(Command.t(), Lease.t(), keyword()) ::
+          :admitted | {:error, refusal() | clock_error()}
   def evaluate(%Command{} = command, %Lease{} = lease, opts \\ []) when is_list(opts) do
-    now_mono = System.monotonic_time(:millisecond)
-    now_wall = DateTime.utc_now()
+    with {:ok, now_mono} <- resolve_now_mono(opts),
+         {:ok, now_wall} <- resolve_now_wall(opts) do
+      # Branchless: every conjunct is evaluated, unconditionally. No early exit.
+      scope_failed? = scope_failed?(command, lease)
+      root_failed? = root_failed?(command, lease, opts)
+      clock_failed? = clock_failed?(lease, now_mono, now_wall)
+      signature_failed? = signature_failed?(lease, opts)
 
-    # Branchless: every conjunct is evaluated, unconditionally. No early exit.
-    scope_failed? = scope_failed?(command, lease)
-    root_failed? = root_failed?(command, lease, opts)
-    clock_failed? = clock_failed?(lease, now_mono, now_wall)
-    signature_failed? = signature_failed?(lease, opts)
+      conjunct_results = [
+        {:scope, scope_failed?},
+        {:root, root_failed?},
+        {:clock, clock_failed?},
+        {:signature, signature_failed?}
+      ]
 
-    conjunct_results = [
-      {:scope, scope_failed?},
-      {:root, root_failed?},
-      {:clock, clock_failed?},
-      {:signature, signature_failed?}
-    ]
+      case Keyword.get(opts, :conjunct_hook) do
+        hook when is_function(hook, 2) ->
+          # Evidence-only; the return value is discarded. The fold over ALL
+          # results (not a filtered subset) is what makes the witness real:
+          # a gate that short-circuits would call the hook fewer than four
+          # times on a multi-bit refusal. A raising hook can never alter or
+          # abort the verdict.
+          Enum.each(conjunct_results, fn {name, failed?} -> run_hook(hook, name, failed?) end)
+          :ok
 
-    case Keyword.get(opts, :conjunct_hook) do
-      hook when is_function(hook, 2) ->
-        # Evidence-only; the return value is discarded. The fold over ALL
-        # results (not a filtered subset) is what makes the witness real:
-        # a gate that short-circuits would call the hook fewer than four
-        # times on a multi-bit refusal. A raising hook can never alter or
-        # abort the verdict.
-        Enum.each(conjunct_results, fn {name, failed?} -> run_hook(hook, name, failed?) end)
-        :ok
+        _none_or_invalid ->
+          :ok
+      end
 
-      _none_or_invalid ->
-        :ok
-    end
+      mask =
+        Enum.reduce(conjunct_results, 0x0, fn {name, failed?}, acc ->
+          if failed?, do: Bitwise.bor(acc, bit_for(name)), else: acc
+        end)
 
-    mask =
-      Enum.reduce(conjunct_results, 0x0, fn {name, failed?}, acc ->
-        if failed?, do: Bitwise.bor(acc, bit_for(name)), else: acc
-      end)
-
-    if mask == 0x0 do
-      :admitted
-    else
-      {:error, {:refused_lease, mask, %{codes: Enum.map(decode(mask), & &1.code)}}}
+      if mask == 0x0 do
+        :admitted
+      else
+        {:error, {:refused_lease, mask, %{codes: Enum.map(decode(mask), & &1.code)}}}
+      end
     end
   end
 
@@ -207,11 +219,11 @@ defmodule AshA2A.Authority.TwoPortGate do
   defp root_failed?(%Command{} = command, %Lease{} = lease, opts) do
     case Keyword.get(opts, :rdf_state) do
       nil ->
-        Lease.root_of(command) != lease.root_digest
+        not root_match?(Lease.root_of(command), lease.root_digest)
 
       rdf_state when is_binary(rdf_state) ->
         case AshA2A.Semantic.CanonicalGraph.canonical_digest(rdf_state) do
-          {:ok, digest} -> digest != lease.root_digest
+          {:ok, digest} -> not root_match?(digest, lease.root_digest)
           {:error, _reason} -> true
         end
 
@@ -220,6 +232,13 @@ defmodule AshA2A.Authority.TwoPortGate do
         true
     end
   end
+
+  # Both digests must be non-empty binaries and equal; nil == nil and "" == "" fail closed.
+  defp root_match?(expected, actual)
+       when is_binary(expected) and expected != "" and is_binary(actual) and actual != "",
+       do: expected == actual
+
+  defp root_match?(_expected, _actual), do: false
 
   # A lease carried in from outside may hold non-DateTime bounds; those are
   # unjudgeable and fail closed.
@@ -233,39 +252,78 @@ defmodule AshA2A.Authority.TwoPortGate do
   defp clock_failed?(%Lease{}, _now_mono, _now_wall), do: true
 
   defp clock_window_failed?(%Lease{issued_monotonic_ms: nil} = lease, _now_mono, now_wall) do
-    DateTime.compare(lease.not_before, now_wall) not in [:lt, :eq] or
-      DateTime.compare(now_wall, lease.expires_at) == :gt
+    wall_window_failed?(lease, now_wall)
   end
 
-  defp clock_window_failed?(%Lease{issued_monotonic_ms: t_start} = lease, now_mono, _now_wall)
+  defp clock_window_failed?(%Lease{issued_monotonic_ms: t_start} = lease, now_mono, now_wall)
        when is_integer(t_start) do
     duration_ms = DateTime.diff(lease.expires_at, lease.not_before, :millisecond)
 
-    t_start > now_mono or
+    wall_window_failed?(lease, now_wall) or
+      t_start > now_mono or
       duration_ms <= 0 or
-      now_mono > t_start + duration_ms
+      now_mono >= t_start + duration_ms
   end
 
   defp clock_window_failed?(%Lease{}, _now_mono, _now_wall), do: true
+
+  defp wall_window_failed?(%Lease{not_before: not_before, expires_at: expires_at}, now_wall) do
+    DateTime.compare(not_before, now_wall) not in [:lt, :eq] or
+      DateTime.compare(now_wall, expires_at) != :lt
+  end
 
   defp run_hook(hook, name, failed?) do
     hook.(name, failed?)
     :ok
   rescue
-    _ -> :ok
+    e in [
+      RuntimeError,
+      ArgumentError,
+      ErlangError,
+      FunctionClauseError,
+      UndefinedFunctionError,
+      BadArityError,
+      KeyError,
+      MatchError,
+      CaseClauseError,
+      ArithmeticError,
+      Protocol.UndefinedError
+    ] ->
+      {:error, {:hook_raised, e.__struct__}}
   catch
-    _kind, _reason -> :ok
+    :exit, reason -> {:error, {:hook_exited, reason}}
+    :throw, value -> {:error, {:hook_thrown, value}}
   end
 
   defp signature_failed?(%Lease{} = lease, opts) do
     public_key = Keyword.get(opts, :lease_public_key)
+    verify_opts = Keyword.take(opts, [:alg, :profile])
 
     cond do
       is_nil(public_key) -> true
       is_nil(lease.signature) -> true
-      true -> Lease.verify(lease, lease.signature, public_key) != :ok
+      true -> Lease.verify(lease, lease.signature, public_key, verify_opts) != :ok
     end
   end
 
   defp bit_for(name), do: elem(List.keyfind!(@conjuncts, name, 0), 1)
+
+  defp resolve_now_mono(opts) do
+    case Keyword.fetch(opts, :now_mono) do
+      :error -> {:ok, read_monotonic_ms()}
+      {:ok, mono} when is_integer(mono) -> {:ok, mono}
+      {:ok, _invalid} -> {:error, :invalid_now_mono}
+    end
+  end
+
+  defp resolve_now_wall(opts) do
+    case Keyword.fetch(opts, :now_wall) do
+      :error -> {:ok, read_wall_utc()}
+      {:ok, %DateTime{} = wall} -> {:ok, wall}
+      {:ok, _invalid} -> {:error, :invalid_now_wall}
+    end
+  end
+
+  defp read_monotonic_ms, do: System.monotonic_time(:millisecond)
+  defp read_wall_utc, do: DateTime.utc_now()
 end

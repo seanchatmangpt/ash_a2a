@@ -18,7 +18,7 @@ defmodule AshA2A.C2.ActuatorProfile do
                        "resource_bounds", "params"}
       policy_epoch (request context)   v = 1
 
-  The digest that certificates bind is `sha256:` over these bytes. It is NOT
+  The digest that certificates bind is `sha512:` over these bytes. It is NOT
   `PreparedEffect.digest` (that one is over the five-key control-plane view); the framed
   clients carry the actuator digest in the certificate and refuse a certificate whose digest
   differs from the bytes they are about to send.
@@ -42,28 +42,34 @@ defmodule AshA2A.C2.ActuatorProfile do
           {:ok, actuator_effect()} | {:error, atom()}
   def effect(%PreparedEffect{} = e, policy_epoch)
       when is_integer(policy_epoch) and policy_epoch >= 0 do
-    with {:ok, view} <- PreparedEffect.portable_view(e),
-         %{"payload" => %{} = payload, "subject" => subject} when is_binary(subject) <- view,
-         true <-
-           Enum.sort(Map.keys(payload)) == Enum.sort(@effect_keys) or {:error, :payload_profile} do
-      map = %{
-        "v" => 1,
-        "principal" => view["principal"],
-        "subject" => subject,
-        "capability" => view["capability"],
-        "consequence_class" => payload["consequence_class"],
-        "effect_type" => payload["effect_type"],
-        "effect_instance_id" => payload["effect_instance_id"],
-        "resource_bounds" => payload["resource_bounds"],
-        "policy_epoch" => policy_epoch,
-        "params" => payload["params"]
-      }
+    case PreparedEffect.portable_view(e) do
+      {:ok, %{"payload" => %{} = payload, "subject" => subject} = view}
+      when is_binary(subject) ->
+        if Enum.sort(Map.keys(payload)) == Enum.sort(@effect_keys) do
+          map = %{
+            "v" => 1,
+            "principal" => view["principal"],
+            "subject" => subject,
+            "capability" => view["capability"],
+            "consequence_class" => payload["consequence_class"],
+            "effect_type" => payload["effect_type"],
+            "effect_instance_id" => payload["effect_instance_id"],
+            "resource_bounds" => payload["resource_bounds"],
+            "policy_epoch" => policy_epoch,
+            "params" => payload["params"]
+          }
 
-      bytes = Jcs.encode(map)
-      {:ok, %{map: map, bytes: bytes, digest: SignedMessage.digest(bytes)}}
-    else
-      {:error, _} = e -> e
-      _ -> {:error, :payload_profile}
+          bytes = Jcs.encode(map)
+          {:ok, %{map: map, bytes: bytes, digest: SignedMessage.digest(bytes)}}
+        else
+          {:error, :payload_profile}
+        end
+
+      {:ok, _other_view} ->
+        {:error, :payload_profile}
+
+      {:error, _} = err ->
+        err
     end
   rescue
     _ -> {:error, :payload_profile}
@@ -83,8 +89,13 @@ defmodule AshA2A.C2.ActuatorProfile do
              {:error, :envelope_message_mismatch},
          {:ok, m} <- SignedMessage.parse(bytes) |> tag(:malformed_certificate),
          true <-
-           (m["kid"] == envelope.kid and m["alg"] == envelope.alg and m["nonce"] == envelope.nonce) or
+           (m["v"] == envelope.v and m["kid"] == envelope.kid and m["alg"] == envelope.alg and
+              m["nonce"] == envelope.nonce and m["not_before"] == envelope.not_before and
+              m["expires"] == envelope.expires and m["audience"] == envelope.audience) or
              {:error, :envelope_message_mismatch},
+         true <-
+           (non_empty_binary?(m["effect_digest"]) and non_empty_binary?(m["principal"])) or
+             {:error, :malformed_certificate},
          {:ok, nb} <- seconds(m["not_before"]),
          {:ok, ex} <- seconds(m["expires"]) do
       {:ok,
@@ -122,7 +133,10 @@ defmodule AshA2A.C2.ActuatorProfile do
   @doc "Actuator certificate JSON (JCS bytes): signed-message seconds, per-signature kid/alg/nonce."
   @spec certificate_json(Certificate.t()) :: {:ok, binary()} | {:error, atom()}
   def certificate_json(%Certificate{} = c) do
-    with {:ok, {nb, ex}} <- Certificate.window_seconds(c),
+    with true <-
+           (non_empty_binary?(c.effect_digest) and non_empty_binary?(c.principal) and
+              non_empty_binary?(c.audience)) or {:error, :malformed_certificate},
+         {:ok, {nb, ex}} <- Certificate.window_seconds(c),
          {:ok, sigs} <- signatures(c) do
       {:ok,
        Jcs.encode(%{
@@ -149,7 +163,8 @@ defmodule AshA2A.C2.ActuatorProfile do
       nonce = g(s, :nonce) || c.nonce
       raw = g(s, :signature)
 
-      if is_binary(kid) and is_binary(alg) and is_binary(nonce) and is_binary(raw) do
+      if non_empty_binary?(kid) and non_empty_binary?(alg) and non_empty_binary?(nonce) and
+           non_empty_binary?(raw) do
         {:cont,
          {:ok,
           [
@@ -181,4 +196,6 @@ defmodule AshA2A.C2.ActuatorProfile do
 
   defp tag({:ok, _} = ok, _), do: ok
   defp tag(_, code), do: {:error, code}
+
+  defp non_empty_binary?(v), do: is_binary(v) and byte_size(v) > 0
 end

@@ -244,7 +244,7 @@ defmodule AshA2A.A2ATransport.SSE do
   defp put_present(map, k, v), do: Map.put(map, k, v)
 
   defp negotiated_version(conn, sse_opts),
-    do: Keyword.get(sse_opts, :version) || AshA2A.Protocol.Version.get_negotiated(conn) || "1.0"
+    do: Keyword.get(sse_opts, :version) || AshA2A.Protocol.Version.get_negotiated(conn)
 
   @doc false
   def stream_error({:error, reason}), do: stream_error(reason)
@@ -277,8 +277,10 @@ defmodule AshA2A.A2ATransport.SSE do
   def resubscribe(conn, transport, agent, params, id, sse_opts) do
     task_id = params["id"]
 
+    principal = resubscribe_principal(sse_opts)
+
     with true <- is_binary(task_id) || {:error, Error.invalid_params("\"id\" is required")},
-         {:ok, task} <- get_task(agent, task_id, Keyword.get(sse_opts, :principal, :anonymous)),
+         {:ok, task} <- get_task(agent, task_id, principal),
          :ok <- Ownership.authorize(Keyword.get(sse_opts, :authorize), :resubscribe, task),
          {:ok, last_gen} <- last_seen_generation(params) do
       version = negotiated_version(conn, sse_opts)
@@ -306,7 +308,8 @@ defmodule AshA2A.A2ATransport.SSE do
                  |> TaskEvents.replay_from_generation(gen, Map.get(task, :generation)) do
             {TaskEvents.visible(replay, version), cursor, false}
           else
-            _ -> {backlog, last_event_id(conn), true}
+            nil -> {backlog, last_event_id(conn), true}
+            :unavailable -> {backlog, last_event_id(conn), true}
           end
 
         retained_final? =
@@ -408,7 +411,16 @@ defmodule AshA2A.A2ATransport.SSE do
   defp run_on_task(nil, _task), do: :ok
   defp run_on_task(fun, task) when is_function(fun, 1), do: fun.(task)
 
+  defp resubscribe_principal(sse_opts) do
+    case Keyword.get(sse_opts, :principal) do
+      nil -> if Keyword.get(sse_opts, :allow_anonymous) == true, do: :anonymous
+      principal -> principal
+    end
+  end
+
   # Owner-scoped: a foreign task is -32001, indistinguishable from a missing one.
+  defp get_task(_agent, _task_id, nil), do: {:error, Error.task_not_found()}
+
   defp get_task(agent, task_id, principal) do
     case Ownership.fetch_strict(agent, task_id, principal) do
       {:ok, task} ->
@@ -474,8 +486,8 @@ defmodule AshA2A.A2ATransport.SSE do
           {:ok, done} ->
             {final_status(done), AshA2A.Protocol.Task.terminal?(done), task_gen(done)}
 
-          {:error, _} ->
-            {status_event(task, :completed, nil), true, []}
+          {:error, _reason} ->
+            {status_event(task, :failed, nil), true, []}
         end
 
       # The stream closes at TERMINAL states only (spec 3.1.2/3.1.6 + proto
@@ -484,8 +496,14 @@ defmodule AshA2A.A2ATransport.SSE do
       # continuation.
       # `once`: a subscriber riding the agent fan-out may already have
       # published this status at the same generation.
-      gen_opts = if gen_opts == [], do: [], else: Keyword.put(gen_opts, :once, true)
-      TaskEvents.publish(transport, task.id, "status-update", final, terminal?, gen_opts)
+      TaskEvents.publish(
+        transport,
+        task.id,
+        "status-update",
+        final,
+        terminal?,
+        once_gen_opts(gen_opts)
+      )
     rescue
       e ->
         publish_failed(transport, task, failure_text(:stream_raised, e, __STACKTRACE__))
@@ -494,7 +512,13 @@ defmodule AshA2A.A2ATransport.SSE do
       # subscriber must still get a final frame, never a silent hang. The exit
       # reason is logged under a ref; only the fixed text + ref reaches the wire.
       kind, reason when kind in [:exit, :throw] ->
-        publish_failed(transport, task, failure_text(:"stream_#{kind}", reason, __STACKTRACE__))
+        code =
+          case kind do
+            :exit -> :stream_exit
+            :throw -> :stream_throw
+          end
+
+        publish_failed(transport, task, failure_text(code, reason, __STACKTRACE__))
     end
   end
 
@@ -752,11 +776,21 @@ defmodule AshA2A.A2ATransport.SSE do
       |> encode_event()
 
     unless latest_state(transport, task_id) == status_state(encoded) do
-      TaskEvents.publish(transport, task_id, "status-update", encoded, terminal?, task_gen(task))
+      TaskEvents.publish(
+        transport,
+        task_id,
+        "status-update",
+        encoded,
+        terminal?,
+        once_gen_opts(task_gen(task))
+      )
     end
 
     follow(conn, transport, task_id, id, last, opts, idle)
   end
+
+  defp once_gen_opts([]), do: []
+  defp once_gen_opts(gen_opts), do: Keyword.put(gen_opts, :once, true)
 
   defp latest_state(transport, task_id) do
     transport
@@ -795,6 +829,7 @@ defmodule AshA2A.A2ATransport.SSE do
 
   defp chunk_frame(conn, id, seq, payload) do
     id_line = if is_nil(seq), do: "", else: "id: #{seq}\n"
+    payload = Ownership.strip_wire(payload)
     # SSE frames are JSON-RPC envelopes; downgrade the whole envelope.
     case AshA2A.Protocol.DowngradeWire.frame(conn, Response.success(id, payload)) do
       :drop ->
@@ -821,7 +856,9 @@ defmodule AshA2A.A2ATransport.SSE do
          {n, ""} <- Integer.parse(value) do
       n
     else
-      _ -> 0
+      [] -> 0
+      :error -> 0
+      {_n, rest} when is_binary(rest) and rest != "" -> 0
     end
   end
 
@@ -859,6 +896,6 @@ defmodule AshA2A.A2ATransport.SSE do
   # the webhook body are both the payload encoded as-is.
   defp encode_event(event) do
     {:ok, wrapped} = AshA2A.Protocol.JSON.encode_stream_response(event)
-    wrapped
+    Ownership.strip_wire(wrapped)
   end
 end

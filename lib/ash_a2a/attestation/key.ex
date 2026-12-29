@@ -97,7 +97,9 @@ defmodule AshA2A.Attestation.Key do
           false -> {:error, :bad_signature}
           {:error, :bad_signature} = err -> err
           {:error, :non_canonical_signature} = err -> err
-          _ -> {:error, :malformed_token}
+          :error -> {:error, :malformed_token}
+          {:error, _reason} -> {:error, :malformed_token}
+          {:ok, _non_map} -> {:error, :malformed_token}
         end
 
       _ ->
@@ -137,7 +139,7 @@ defmodule AshA2A.Attestation.Key do
         <<0x30, byte_size(body2), body2::binary>>
       end
     else
-      _ -> der
+      :error -> der
     end
   end
 
@@ -164,7 +166,7 @@ defmodule AshA2A.Attestation.Key do
 
       # (r is length-checked but otherwise unused: canonicality is s-only)
     else
-      _ -> :error
+      <<_::binary>> -> :error
     end
   end
 

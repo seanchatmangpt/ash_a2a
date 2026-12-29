@@ -230,11 +230,15 @@ defmodule AshA2A.BurnIn.Soak do
     baseline_pid_count = length(Process.list())
 
     acc =
-      Enum.reduce(1..cfg.cycles, fresh_acc(), fn cycle, acc ->
-        acc = lease_phase(cycle, cfg, acc)
-        acc = breaker_phase(acc, cfg.now_fn)
-        quorum_phase(acc)
-      end)
+      if cfg.cycles == 0 do
+        fresh_acc()
+      else
+        Enum.reduce(1..cfg.cycles//1, fresh_acc(), fn cycle, acc ->
+          acc = lease_phase(cycle, cfg, acc)
+          acc = breaker_phase(acc, cfg.now_fn)
+          quorum_phase(acc)
+        end)
+      end
 
     summary_base = %{cycles: cfg.cycles, churns: acc.churns, replay_events: cfg.replay_events}
     {summary, leaks} = replay_and_audit(summary_base, baseline_ets, baseline_pid_count, acc)
@@ -359,7 +363,7 @@ defmodule AshA2A.BurnIn.Soak do
   defp replay_and_audit(summary_base, baseline_ets, baseline_pid_count, acc) do
     events =
       Enum.map(1..summary_base.replay_events, fn i ->
-        :erlang.term_to_binary({:burnin_event, i, rem(i, 7)})
+        :erlang.term_to_binary({:burnin_event, i, rem(i, 7)}, [:deterministic])
       end)
 
     chain = digest_chain(events)
@@ -400,30 +404,51 @@ defmodule AshA2A.BurnIn.Soak do
 
   defp fresh_acc, do: %{churns: 0, pids: [], prev_digest: nil}
 
-  defp verify_link(link, prev_raw) do
-    with {:ok, actual_raw} <- DigestCanon.decode(link.digest) do
-      expected_raw = :crypto.hash(:sha512, prev_raw <> link.event)
+  defp verify_link(%{digest: digest, event: event, index: index}, prev_raw)
+       when is_binary(event) do
+    case DigestCanon.decode(digest) do
+      {:ok, actual_raw} when is_binary(actual_raw) ->
+        expected_raw = :crypto.hash(:sha512, prev_raw <> event)
 
-      if expected_raw == actual_raw do
-        :ok
-      else
+        if expected_raw == actual_raw do
+          :ok
+        else
+          {:error,
+           %{
+             reason: :canonical_digest_mismatch,
+             index: index,
+             expected: elem(DigestCanon.encode_canon(expected_raw), 1),
+             got: digest
+           }}
+        end
+
+      {:error, reason} ->
         {:error,
          %{
            reason: :canonical_digest_mismatch,
-           index: link.index,
-           expected: elem(DigestCanon.encode_canon(expected_raw), 1),
-           got: link.digest
+           index: index,
+           detail: reason
          }}
-      end
-    else
-      {:error, {:malformed_digest, input}} ->
+
+      other ->
         {:error,
          %{
            reason: :canonical_digest_mismatch,
-           index: link.index,
-           detail: {:malformed_digest, input}
+           index: index,
+           detail: {:unexpected_decode_result, other}
          }}
     end
+  end
+
+  defp verify_link(malformed, _prev_raw) do
+    index = if is_map(malformed), do: Map.get(malformed, :index), else: nil
+
+    {:error,
+     %{
+       reason: :canonical_digest_mismatch,
+       index: index,
+       detail: :malformed_link
+     }}
   end
 
   defp link_raw(link, prev_raw), do: :crypto.hash(:sha512, prev_raw <> link.event)

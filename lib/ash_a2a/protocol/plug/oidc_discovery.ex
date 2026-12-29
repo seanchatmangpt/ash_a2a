@@ -5,8 +5,8 @@ if Code.ensure_loaded?(Plug) do
 
     Fetches `{issuer}/.well-known/openid-configuration`, checks the document's
     `issuer` equals the requested issuer (OIDC Discovery 1.0 section 4.3), resolves
-    `jwks_uri`, and fetches the JWKS. Documents and JWKS are cached in
-    `:persistent_term` (no owning process) for `:ttl` seconds (default 300).
+    `jwks_uri`, and fetches the JWKS. Documents and JWKS are cached in a bounded
+    ETS table (up to 128 entries) for `:ttl` seconds (default 300).
 
         {:ok, jwks} = OIDCDiscovery.jwks("https://idp.example.com")
 
@@ -28,6 +28,8 @@ if Code.ensure_loaded?(Plug) do
     alias AshA2A.Protocol.FetchPolicy
 
     @default_ttl 300
+    @max_entries 128
+    @cache_table __MODULE__
 
     @type error :: %{code: atom(), detail: term()}
 
@@ -73,26 +75,84 @@ if Code.ensure_loaded?(Plug) do
     @doc "Drops every cached discovery document and JWKS."
     @spec clear() :: :ok
     def clear do
-      for {{__MODULE__, _, _} = k, _} <- :persistent_term.get(), do: :persistent_term.erase(k)
-      :ok
+      case :ets.whereis(@cache_table) do
+        :undefined ->
+          :ok
+
+        table ->
+          :ets.delete_all_objects(table)
+          :ok
+      end
     end
 
     # -- internals ---------------------------------------------------------------
 
+    defp ensure_table do
+      case :ets.whereis(@cache_table) do
+        :undefined ->
+          try do
+            :ets.new(@cache_table, [:public, :named_table, :set, read_concurrency: true])
+          rescue
+            ArgumentError -> @cache_table
+          end
+
+        table ->
+          table
+      end
+    end
+
     defp cached(key, opts, fun) do
-      pt = {__MODULE__, elem(key, 0), elem(key, 1)}
+      table = ensure_table()
       ttl = Keyword.get(opts, :ttl, @default_ttl)
       now = System.monotonic_time(:second)
+      force? = Keyword.get(opts, :force, false)
 
-      case not Keyword.get(opts, :force, false) && :persistent_term.get(pt, nil) do
-        {value, at} when now - at < ttl ->
+      case not force? && :ets.lookup(table, key) do
+        [{^key, value, at, expires_at, _seq}] when now - at < ttl and expires_at > now ->
           {:ok, value}
 
         _ ->
           with {:ok, value} <- fun.() do
-            :persistent_term.put(pt, {value, now})
+            put_cached(table, key, value, now, ttl)
             {:ok, value}
           end
+      end
+    end
+
+    defp put_cached(table, key, value, now, ttl) do
+      if ttl > 0 do
+        seq = System.unique_integer([:monotonic])
+        :ets.insert(table, {key, value, now, now + ttl, seq})
+        prune_expired(table, key, now)
+        prune_to_cap(table, key)
+      else
+        :ets.delete(table, key)
+      end
+
+      :ok
+    end
+
+    defp prune_expired(table, keep_key, now) do
+      :ets.select_delete(table, [
+        {{:"$1", :_, :_, :"$2", :_}, [{:andalso, {:"=/=", :"$1", keep_key}, {:"=<", :"$2", now}}],
+         [true]}
+      ])
+    end
+
+    defp prune_to_cap(table, keep_key) do
+      case :ets.info(table, :size) do
+        size when is_integer(size) and size > @max_entries ->
+          over = size - @max_entries
+
+          table
+          |> :ets.tab2list()
+          |> Enum.reject(fn {k, _, _, _, _} -> k == keep_key end)
+          |> Enum.sort_by(fn {_, _, at, _, seq} -> {at, seq} end)
+          |> Enum.take(over)
+          |> Enum.each(fn {k, _, _, _, _} -> :ets.delete(table, k) end)
+
+        _ ->
+          :ok
       end
     end
 
@@ -126,8 +186,8 @@ if Code.ensure_loaded?(Plug) do
         {:ok, %Req.Response{status: 200, body: %{"issuer" => ^issuer} = doc}} ->
           {:ok, doc}
 
-        {:ok, %Req.Response{status: 200, body: %{"issuer" => other}}} ->
-          {:error, %{code: :discovery_error, detail: "issuer mismatch: #{inspect(other)}"}}
+        {:ok, %Req.Response{status: 200, body: %{"issuer" => _other}}} ->
+          {:error, %{code: :discovery_error, detail: "issuer mismatch"}}
 
         {:ok, %Req.Response{status: 200}} ->
           {:error, %{code: :discovery_error, detail: "invalid discovery document"}}
@@ -135,8 +195,8 @@ if Code.ensure_loaded?(Plug) do
         {:ok, %Req.Response{status: status}} ->
           {:error, %{code: :discovery_error, detail: "discovery endpoint returned #{status}"}}
 
-        {:error, err} ->
-          {:error, %{code: :discovery_error, detail: Exception.message(err)}}
+        {:error, _err} ->
+          {:error, %{code: :discovery_error, detail: "discovery fetch failed"}}
       end
     end
 
@@ -160,8 +220,8 @@ if Code.ensure_loaded?(Plug) do
         {:ok, %Req.Response{status: status}} ->
           {:error, %{code: :jwks_error, detail: "JWKS endpoint returned #{status}"}}
 
-        {:error, err} ->
-          {:error, %{code: :jwks_error, detail: Exception.message(err)}}
+        {:error, _err} ->
+          {:error, %{code: :jwks_error, detail: "jwks fetch failed"}}
       end
     end
   end

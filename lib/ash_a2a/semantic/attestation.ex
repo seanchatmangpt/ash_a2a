@@ -180,6 +180,7 @@ defmodule AshA2A.Semantic.Attestation do
          :ok <- same_receipt_set(attestation, rebuilt),
          :ok <- no_unbacked_claims(attestation, rebuilt),
          :ok <- unobserved_really_absent(attestation),
+         :ok <- same_basis_digest(attestation, rebuilt),
          :ok <- evidence_class_backed(attestation, rebuilt),
          :ok <- earned_evidence_class(attestation) do
       :ok
@@ -214,7 +215,6 @@ defmodule AshA2A.Semantic.Attestation do
     ids =
       receipts
       |> Enum.map(& &1.actuation_id)
-      |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
 
     if length(ids) <= 1 do
@@ -222,31 +222,60 @@ defmodule AshA2A.Semantic.Attestation do
     else
       refuse(
         :attestation_spans_multiple_actuations,
-        Enum.map(ids, &AshA2A.Identity.external/1)
+        Enum.map(ids, fn
+          %AshA2A.Identity{} = id -> AshA2A.Identity.external(id)
+          other -> other
+        end)
       )
     end
   end
 
   defp same_receipt_set(%__MODULE__{} = claimed, %__MODULE__{} = rebuilt) do
-    if claimed.receipt_set_digest == rebuilt.receipt_set_digest do
+    cond do
+      claimed.receipt_set_digest != rebuilt.receipt_set_digest ->
+        refuse(:attestation_receipt_set_mismatch, %{
+          claimed: claimed.receipt_set_digest,
+          observed: rebuilt.receipt_set_digest
+        })
+
+      claimed.receipt_set != rebuilt.receipt_set ->
+        refuse(:attestation_receipt_set_mismatch, %{
+          claimed: claimed.receipt_set,
+          observed: rebuilt.receipt_set
+        })
+
+      true ->
+        :ok
+    end
+  end
+
+  defp same_basis_digest(%__MODULE__{basis_digest: nil}, %__MODULE__{basis_digest: nil}), do: :ok
+
+  defp same_basis_digest(%__MODULE__{} = claimed, %__MODULE__{} = rebuilt) do
+    if is_binary(claimed.basis_digest) and byte_size(claimed.basis_digest) > 0 and
+         claimed.basis_digest == rebuilt.basis_digest do
       :ok
     else
-      refuse(:attestation_receipt_set_mismatch, %{
-        claimed: claimed.receipt_set_digest,
-        observed: rebuilt.receipt_set_digest
-      })
+      refuse(:attestation_claims_unobserved_evidence, :basis_digest)
     end
   end
 
   defp no_unbacked_claims(%__MODULE__{} = claimed, %__MODULE__{} = rebuilt) do
+    unobserved_fields = claimed.unobserved |> List.wrap() |> MapSet.new()
+
     Enum.reduce_while(@claimable, :ok, fn field, :ok ->
       claimed_value = Map.fetch!(claimed, field)
       observed_value = Map.fetch!(rebuilt, field)
 
       cond do
-        claimed_value == observed_value -> {:cont, :ok}
-        is_nil(claimed_value) -> {:cont, :ok}
-        true -> {:halt, refuse(:attestation_claims_unobserved_evidence, field)}
+        claimed_value == observed_value ->
+          {:cont, :ok}
+
+        is_nil(claimed_value) and MapSet.member?(unobserved_fields, field) ->
+          {:cont, :ok}
+
+        true ->
+          {:halt, refuse(:attestation_claims_unobserved_evidence, field)}
       end
     end)
   end
@@ -320,13 +349,25 @@ defmodule AshA2A.Semantic.Attestation do
   # is not enough -- the claimed class must be the very class value the
   # receipts carry (same class, same chain link). A Merge chain genuinely
   # earned for some other subject does not attest these receipts.
-  defp evidence_class_backed(%__MODULE__{evidence_class: nil}, _rebuilt), do: :ok
+  defp evidence_class_backed(%__MODULE__{evidence_class: nil}, %__MODULE__{evidence_class: nil}),
+    do: :ok
+
+  defp evidence_class_backed(
+         %__MODULE__{evidence_class: nil, unobserved: unobserved},
+         %__MODULE__{evidence_class: observed}
+       )
+       when not is_nil(observed) do
+    if :evidence_class in List.wrap(unobserved),
+      do: :ok,
+      else: refuse(:attestation_claims_unobserved_evidence, :evidence_class)
+  end
 
   defp evidence_class_backed(%__MODULE__{evidence_class: claimed}, %__MODULE__{
          evidence_class: observed
        }) do
     if Evidence.Class.value?(claimed) and Evidence.Class.value?(observed) and
          Evidence.Class.module(claimed) == Evidence.Class.module(observed) and
+         is_binary(claimed.chain_digest) and byte_size(claimed.chain_digest) > 0 and
          claimed.chain_digest == observed.chain_digest,
        do: :ok,
        else: refuse(:attestation_claims_unobserved_evidence, :evidence_class)

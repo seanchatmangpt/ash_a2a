@@ -104,6 +104,7 @@ defmodule AuthorityService.Listener do
       {:reuseaddr, true},
       {:backlog, @backlog},
       {:versions, [:"tlsv1.3"]},
+      {:supported_groups, [:secp384r1, :secp256r1]},
       {:certfile, Keyword.fetch!(tls, :certfile)},
       {:keyfile, Keyword.fetch!(tls, :keyfile)},
       {:cacertfile, Keyword.fetch!(tls, :cacertfile)},
@@ -212,7 +213,7 @@ defmodule AuthorityService.Listener do
         dispatch(req, st)
       else
         {:refuse, code} -> refusal(code, [])
-        _ -> refusal(:malformed_request, [])
+        false -> refusal(:malformed_request, [])
       end
 
     body = Jason.encode!(reply)
@@ -253,11 +254,24 @@ defmodule AuthorityService.Listener do
 
   defp dispatch(_, _), do: refusal(:unknown_op, [])
 
-  defp refusal(code, detail) do
+  defp refusal(code, detail) when is_list(detail) do
     %{
       "ok" => false,
-      "refusal" => Atom.to_string(code),
+      "refusal" => format_refusal_code(code),
       "detail" => Enum.map(detail, &if(is_atom(&1), do: Atom.to_string(&1), else: "other"))
     }
   end
+
+  defp refusal(code, detail), do: refusal(code, [detail])
+
+  defp format_refusal_code(code) when is_atom(code), do: Atom.to_string(code)
+
+  defp format_refusal_code(code) when is_tuple(code) and tuple_size(code) > 0,
+    do: code |> elem(0) |> format_refusal_code()
+
+  defp format_refusal_code(code) when is_binary(code) do
+    if String.valid?(code), do: code, else: inspect(code)
+  end
+
+  defp format_refusal_code(code), do: inspect(code)
 end

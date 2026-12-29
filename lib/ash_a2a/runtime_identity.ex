@@ -30,6 +30,8 @@ defmodule AshA2A.RuntimeIdentity do
   identity (§130 fail-closed).
   """
 
+  require Logger
+
   @max_depth 12
 
   @doc """
@@ -115,23 +117,32 @@ defmodule AshA2A.RuntimeIdentity do
         {:ok, target} ->
           to_string(target)
 
-        _ ->
+        {:error, _} ->
           case AshA2A.SafeExec.run(:ps, ["-o", "comm=", "-p", {:pid, pid}],
                  stderr_to_stdout: true
                ) do
-            {:ok, %{output: out, exit: 0}} -> String.trim(out)
-            _ -> ""
+            {:ok, %{output: out, exit: 0}} ->
+              String.trim(out)
+
+            {:ok, %{output: out, exit: code}} ->
+              trimmed = String.trim(out)
+
+              if trimmed != "" do
+                Logger.warning(
+                  "RuntimeIdentity.os_executable_path/1: ps exited #{code} for pid #{pid}: #{trimmed}"
+                )
+              end
+
+              ""
+
+            {:error, reason} ->
+              raise "AshA2A.SafeExec.run(:ps, ...) failed for pid #{inspect(pid)}: #{inspect(reason)}"
           end
       end
 
-    cond do
-      path == "" -> nil
-      Path.type(path) == :absolute and File.regular?(path) -> path
-      found = System.find_executable(path) -> found
-      true -> nil
-    end
-  rescue
-    _ -> nil
+    if path != "" and Path.type(path) == :absolute and File.regular?(path),
+      do: path,
+      else: nil
   end
 
   @doc "Streaming sha256 of a file's bytes (symlinks followed), or `nil`."
@@ -145,7 +156,16 @@ defmodule AshA2A.RuntimeIdentity do
       |> Base.encode16(case: :lower)
     end
   rescue
-    _ -> nil
+    _ in [
+      ArgumentError,
+      ErlangError,
+      File.Error,
+      FunctionClauseError,
+      IO.StreamError,
+      Protocol.UndefinedError,
+      UnicodeConversionError
+    ] ->
+      nil
   end
 
   # --- resource discovery ---------------------------------------------------
@@ -207,7 +227,11 @@ defmodule AshA2A.RuntimeIdentity do
   end
 
   defp unobservable?(%{"kind" => "beam_process"} = identity),
-    do: is_nil(identity["emulator_sha256"]) or is_nil(identity["engine_module"])
+    do:
+      is_nil(identity["emulator_sha256"]) or
+        is_nil(identity["engine_module"]) or
+        is_nil(identity["engine_module_md5"]) or
+        is_nil(identity["engine_native_sha256"])
 
   defp unobservable?(%{"kind" => "os_process"} = identity),
     do: is_nil(identity["executable_sha256"])

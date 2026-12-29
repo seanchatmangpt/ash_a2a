@@ -15,5 +15,5 @@ defmodule AshA2A.ConsequenceKernel.Wire do
   end
 
   @spec digest(term()) :: term()
-  def digest(value), do: AshA2A.Identity.Canonical.digest(value)
+  def digest(value), do: AshA2A.Identity.Canonical.digest_sha512(value)
 end

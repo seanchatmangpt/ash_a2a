@@ -28,7 +28,7 @@ defmodule AshA2A.Semantic.Vocabulary do
 
   # Single canonical `sa:` falsifier/admission namespace. Deliberately NOT in `@prefixes`
   # (that map is serialized into envelopes and pinned by tests); consumers use this constant.
-  @sa_namespace "http://seanchatmangpt.github.io/sa2a#"
+  @sa_namespace "urn:oid:1.3.6.1.4.1.0.20.99:ontology/SA2A/"
 
   @doc "The one canonical `sa:` namespace IRI."
   def sa_namespace, do: @sa_namespace

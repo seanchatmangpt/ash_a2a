@@ -209,5 +209,8 @@ defmodule AshA2A.Email.TokenLedgerStore do
   defp result_key(brief_id, mid), do: @result_prefix <> digest({brief_id, mid})
 
   defp digest(term),
-    do: :sha256 |> :crypto.hash(:erlang.term_to_binary(term)) |> Base.url_encode64(padding: false)
+    do:
+      :sha256
+      |> :crypto.hash(:erlang.term_to_binary(term, [:deterministic]))
+      |> Base.url_encode64(padding: false)
 end

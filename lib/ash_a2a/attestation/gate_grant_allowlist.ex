@@ -78,12 +78,13 @@ defmodule AshA2A.Attestation.GateGrantAllowlist do
 
   defp scoped?(_, _), do: false
 
-  defp field_ok?(_grant, _key, nil), do: true
+  defp field_ok?(_grant, _key, nil), do: false
 
   defp field_ok?(grant, key, want) do
     case Map.fetch(grant, key) do
+      {:ok, nil} -> false
       {:ok, have} -> have == want
-      :error -> true
+      :error -> false
     end
   end
 

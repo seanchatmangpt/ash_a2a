@@ -6,13 +6,22 @@ defmodule AshA2A.PQC.ChatmanConservation do
 
       ΔS_admitted + Φ_lease ≡ R_receipt (mod Σ)
 
-  with real Ed25519 (`:crypto.verify(:eddsa, :none, ...)`) signature verification
-  over the canonical conservation payload, explicit refusal of unsigned or
-  tampered receipts, and fail-closed `TenantLaw` cross-tenant isolation refusal.
+  with SHA-512 conservation digests and Ed25519 (`:crypto.verify(:eddsa, :none, ...)`)
+  signature verification over the canonical conservation payload, explicit refusal of
+  unsigned or tampered receipts, fail-closed `TenantLaw` cross-tenant isolation refusal,
+  and strict `0x0014` (`cnsa2-nss`, default) vs `0x0015` cryptographic profile gating.
+
+  Under the default `:"0x0014"` profile, `:ed25519` is forbidden and fails closed with
+  `{:error, {:"0xE820", :ed25519_forbidden_in_0x0014}}`. Pass `profile: :"0x0015"`
+  explicitly to permit `:ed25519`.
   """
 
   @equation "ΔS_admitted + Φ_lease ≡ R_receipt (mod Σ_PQC)"
   @domain_separator "ash_a2a:pqc:chatman_conservation:v27.1.1:ed25519"
+
+  @default_profile :"0x0014"
+  @hybrid_profile :"0x0015"
+  @refusal_alg :"0xE820"
 
   # Default 256-bit prime modulus for modular conservation arithmetic.
   @default_sigma_modulus Integer.pow(2, 256) - 189
@@ -48,6 +57,7 @@ defmodule AshA2A.PQC.ChatmanConservation do
           | :replay_attack_duplicate_nonce
 
   @type refusal :: {:error, {:refused, refusal_reason(), map()}}
+  @type pqc_refusal :: {:error, {:"0xE820", term()}}
 
   @type verification_receipt :: %{
           status: :conserved,
@@ -75,10 +85,22 @@ defmodule AshA2A.PQC.ChatmanConservation do
 
   @doc """
   Generates a real Ed25519 keypair `{public_key, private_key}` using `:crypto`.
+
+  Defaults to profile `:"0x0014"`, which forbids `:ed25519` and returns
+  `{:error, {:"0xE820", :ed25519_forbidden_in_0x0014}}`. Pass `profile: :"0x0015"`
+  explicitly to permit Ed25519 key generation.
   """
-  @spec generate_keypair() :: {binary(), binary()}
-  def generate_keypair do
-    :crypto.generate_key(:eddsa, :ed25519)
+  @spec generate_keypair(keyword()) :: {binary(), binary()} | pqc_refusal()
+  def generate_keypair(opts \\ [])
+
+  def generate_keypair(opts) when is_list(opts) do
+    with :ok <- check_ed25519_profile(Keyword.get(opts, :profile, @default_profile)) do
+      :crypto.generate_key(:eddsa, :ed25519)
+    end
+  end
+
+  def generate_keypair(other) do
+    {:error, {@refusal_alg, {:unsupported_crypto_profile, other}}}
   end
 
   @doc """
@@ -115,18 +137,22 @@ defmodule AshA2A.PQC.ChatmanConservation do
   end
 
   @doc """
-  Computes the deterministic SHA-256 conservation digest over the canonical signing payload.
+  Computes the deterministic SHA-512 conservation digest over the canonical signing payload.
   """
   @spec compute_digest(tenant_id(), integer(), integer(), pos_integer(), String.t() | nil) ::
           String.t()
   def compute_digest(tenant_id, delta_s_value, phi_lease_value, sigma_modulus, nonce \\ nil) do
     signing_payload(tenant_id, delta_s_value, phi_lease_value, sigma_modulus, nonce)
-    |> then(&:crypto.hash(:sha256, &1))
+    |> then(&:crypto.hash(:sha512, &1))
     |> Base.encode16(case: :lower)
   end
 
   @doc """
   Signs a conservation receipt using a real 32-byte Ed25519 private key.
+
+  Defaults to profile `:"0x0014"`, which forbids `:ed25519` and returns
+  `{:error, {:"0xE820", :ed25519_forbidden_in_0x0014}}`. Pass `profile: :"0x0015"`
+  explicitly to permit Ed25519 signing.
 
   Accepts optional `opts` with `nonce: non_empty_binary` to bind a replay-protection
   nonce into the signed payload and returned receipt.
@@ -135,7 +161,7 @@ defmodule AshA2A.PQC.ChatmanConservation do
   and (when provided) `:nonce`.
   """
   @spec sign_receipt(tenant_id(), integer(), integer(), pos_integer(), binary(), keyword()) ::
-          {:ok, map()} | {:error, {:refused, :invalid_conservation_input, map()}}
+          {:ok, map()} | {:error, {:refused, :invalid_conservation_input, map()}} | pqc_refusal()
   def sign_receipt(
         tenant_id,
         delta_s_value,
@@ -146,10 +172,33 @@ defmodule AshA2A.PQC.ChatmanConservation do
       )
 
   def sign_receipt(tenant_id, delta_s_value, phi_lease_value, sigma_modulus, private_key, opts)
-      when is_binary(tenant_id) and is_integer(delta_s_value) and is_integer(phi_lease_value) and
-             is_integer(sigma_modulus) and sigma_modulus > 1 and
-             is_binary(private_key) and byte_size(private_key) == @ed25519_sk_bytes and
-             is_list(opts) do
+      when is_list(opts) do
+    with :ok <- check_ed25519_profile(Keyword.get(opts, :profile, @default_profile)) do
+      do_sign_receipt(tenant_id, delta_s_value, phi_lease_value, sigma_modulus, private_key, opts)
+    end
+  end
+
+  def sign_receipt(
+        _tenant_id,
+        _delta_s_value,
+        _phi_lease_value,
+        _sigma_modulus,
+        _private_key,
+        _opts
+      ),
+      do: invalid_conservation_input_error()
+
+  defp do_sign_receipt(
+         tenant_id,
+         delta_s_value,
+         phi_lease_value,
+         sigma_modulus,
+         private_key,
+         opts
+       )
+       when is_binary(tenant_id) and is_integer(delta_s_value) and is_integer(phi_lease_value) and
+              is_integer(sigma_modulus) and sigma_modulus > 1 and
+              is_binary(private_key) and byte_size(private_key) == @ed25519_sk_bytes do
     nonce = Keyword.get(opts, :nonce)
 
     cond do
@@ -164,7 +213,7 @@ defmodule AshA2A.PQC.ChatmanConservation do
       true ->
         lhs_mod = Integer.mod(delta_s_value + phi_lease_value, sigma_modulus)
         payload = signing_payload(tenant_id, delta_s_value, phi_lease_value, sigma_modulus, nonce)
-        digest = :crypto.hash(:sha256, payload) |> Base.encode16(case: :lower)
+        digest = :crypto.hash(:sha512, payload) |> Base.encode16(case: :lower)
         signature = :crypto.sign(:eddsa, :none, payload, [private_key, :ed25519])
 
         receipt = %{
@@ -179,14 +228,17 @@ defmodule AshA2A.PQC.ChatmanConservation do
     end
   end
 
-  def sign_receipt(
-        _tenant_id,
-        _delta_s_value,
-        _phi_lease_value,
-        _sigma_modulus,
-        _private_key,
-        _opts
-      ) do
+  defp do_sign_receipt(
+         _tenant_id,
+         _delta_s_value,
+         _phi_lease_value,
+         _sigma_modulus,
+         _private_key,
+         _opts
+       ),
+       do: invalid_conservation_input_error()
+
+  defp invalid_conservation_input_error do
     {:error,
      {:refused, :invalid_conservation_input,
       %{
@@ -261,36 +313,49 @@ defmodule AshA2A.PQC.ChatmanConservation do
   end
 
   @doc """
-  Validates cryptographic verification parameters: requires Ed25519 algorithm,
-  a real 32-byte Ed25519 public key, and a valid integer modulus > 1.
+  Validates cryptographic verification parameters: requires Ed25519 algorithm
+  (permitted only under `profile: :"0x0015"`; refused under default `:"0x0014"`
+  with `{:error, {:"0xE820", :ed25519_forbidden_in_0x0014}}`), a real 32-byte
+  Ed25519 public key, and a valid integer modulus > 1.
   """
-  @spec validate_crypto_config(map()) ::
-          {:ok, %{algorithm: :ed25519, public_key: binary(), modulus: pos_integer()}} | refusal()
-  def validate_crypto_config(sigma_pqc) when is_map(sigma_pqc) do
+  @spec validate_crypto_config(map(), keyword()) ::
+          {:ok, %{algorithm: :ed25519, public_key: binary(), modulus: pos_integer()}}
+          | refusal()
+          | pqc_refusal()
+  def validate_crypto_config(sigma_pqc, opts \\ [])
+
+  def validate_crypto_config(sigma_pqc, opts) when is_map(sigma_pqc) and is_list(opts) do
     alg = Map.get(sigma_pqc, :algorithm, :ed25519)
     public_key = Map.get(sigma_pqc, :public_key)
     modulus = Map.get(sigma_pqc, :modulus, @default_sigma_modulus)
 
-    cond do
-      alg not in [:ed25519, "Ed25519"] ->
-        {:error, {:refused, :unsupported_crypto_algorithm, %{expected: :ed25519, observed: alg}}}
+    with {:ok, profile} <- resolve_profile(opts, nil, sigma_pqc) do
+      cond do
+        alg not in [:ed25519, "Ed25519"] ->
+          {:error, {:refused, :unsupported_crypto_algorithm, %{expected: :ed25519, observed: alg}}}
 
-      not (is_binary(public_key) and byte_size(public_key) == @ed25519_pk_bytes) ->
-        {:error,
-         {:refused, :missing_or_invalid_public_key,
-          %{requirement: "32-byte Ed25519 public key binary"}}}
+        true ->
+          with :ok <- check_ed25519_profile(profile) do
+            cond do
+              not (is_binary(public_key) and byte_size(public_key) == @ed25519_pk_bytes) ->
+                {:error,
+                 {:refused, :missing_or_invalid_public_key,
+                  %{requirement: "32-byte Ed25519 public key binary"}}}
 
-      not (is_integer(modulus) and modulus > 1) ->
-        {:error,
-         {:refused, :invalid_sigma_modulus,
-          %{observed_modulus: modulus, requirement: "integer > 1"}}}
+              not (is_integer(modulus) and modulus > 1) ->
+                {:error,
+                 {:refused, :invalid_sigma_modulus,
+                  %{observed_modulus: modulus, requirement: "integer > 1"}}}
 
-      true ->
-        {:ok, %{algorithm: :ed25519, public_key: public_key, modulus: modulus}}
+              true ->
+                {:ok, %{algorithm: :ed25519, public_key: public_key, modulus: modulus}}
+            end
+          end
+      end
     end
   end
 
-  def validate_crypto_config(other) do
+  def validate_crypto_config(other, _opts) do
     {:error,
      {:refused, :missing_or_invalid_public_key,
       %{reason: "sigma_pqc must be a map containing a 32-byte :public_key", observed: other}}}
@@ -301,15 +366,24 @@ defmodule AshA2A.PQC.ChatmanConservation do
 
       ΔS_admitted + Φ_lease ≡ R_receipt (mod Σ)
 
-  Checks `TenantLaw` isolation first, validates real Ed25519 public key and modulus,
-  verifies modular conservation, requires a matching SHA-256 digest, and verifies the
-  Ed25519 cryptographic signature via `:crypto.verify(:eddsa, :none, ...)`.
+  Checks `TenantLaw` isolation first, enforces `0x0014` vs `0x0015` profile gating
+  (default `:"0x0014"`, refusing `:ed25519` with
+  `{:error, {:"0xE820", :ed25519_forbidden_in_0x0014}}` unless `profile: :"0x0015"`
+  is explicitly passed via `opts`, `input.profile`, or `input.sigma_pqc.profile`),
+  validates real Ed25519 public key and modulus, verifies modular conservation,
+  requires a matching SHA-512 digest, and verifies the Ed25519 cryptographic
+  signature via `:crypto.verify(:eddsa, :none, ...)`.
   Unsigned or tampered receipts are explicitly refused.
   """
-  @spec verify(map()) :: {:ok, verification_receipt()} | refusal()
-  def verify(input) when is_map(input) do
+  @spec verify(map(), keyword()) :: {:ok, verification_receipt()} | refusal() | pqc_refusal()
+  def verify(input, opts \\ [])
+
+  def verify(input, opts) when is_map(input) and is_list(opts) do
+    sigma_pqc = Map.get(input, :sigma_pqc)
+
     with {:ok, tenant_id} <- check_tenant_law(input),
-         {:ok, cfg} <- validate_crypto_config(Map.get(input, :sigma_pqc)),
+         {:ok, profile} <- resolve_profile(opts, input, sigma_pqc),
+         {:ok, cfg} <- validate_crypto_config(sigma_pqc, profile: profile),
          {:ok, delta_val} <- fetch_integer(input.delta_s_admitted, :value, :delta_s_admitted),
          {:ok, lease_val} <- fetch_integer(input.phi_lease, :value, :phi_lease),
          {:ok, receipt_val} <- fetch_integer(input.r_receipt, :value, :r_receipt),
@@ -318,7 +392,7 @@ defmodule AshA2A.PQC.ChatmanConservation do
       lhs_mod = Integer.mod(delta_val + lease_val, modulus)
       rhs_mod = Integer.mod(receipt_val, modulus)
       payload = signing_payload(tenant_id, delta_val, lease_val, modulus, nonce)
-      expected_digest = :crypto.hash(:sha256, payload) |> Base.encode16(case: :lower)
+      expected_digest = :crypto.hash(:sha512, payload) |> Base.encode16(case: :lower)
       observed_digest = Map.get(input.r_receipt, :digest)
       signature = Map.get(input.r_receipt, :signature)
 
@@ -374,7 +448,7 @@ defmodule AshA2A.PQC.ChatmanConservation do
           case claim_nonce(Map.get(input, :nonce_store), tenant_id, nonce) do
             :ok ->
               pk_fingerprint =
-                :crypto.hash(:sha256, cfg.public_key) |> Base.encode16(case: :lower)
+                :crypto.hash(:sha512, cfg.public_key) |> Base.encode16(case: :lower)
 
               {:ok,
                %{
@@ -396,9 +470,56 @@ defmodule AshA2A.PQC.ChatmanConservation do
     end
   end
 
-  def verify(_other) do
+  def verify(_other, _opts) do
     {:error, {:refused, :invalid_conservation_input, %{reason: "input must be a map"}}}
   end
+
+  defp check_ed25519_profile(@hybrid_profile), do: :ok
+
+  defp check_ed25519_profile(@default_profile) do
+    {:error, {@refusal_alg, :ed25519_forbidden_in_0x0014}}
+  end
+
+  defp check_ed25519_profile(profile) do
+    {:error, {@refusal_alg, {:unsupported_crypto_profile, profile}}}
+  end
+
+  defp resolve_profile(opts, input, sigma_pqc) do
+    candidates =
+      [
+        fetch_opt_profile(opts),
+        fetch_map_profile(input),
+        fetch_map_profile(sigma_pqc)
+      ]
+      |> Enum.reject(&(&1 == :absent))
+
+    case Enum.uniq(candidates) do
+      [] ->
+        {:ok, @default_profile}
+
+      [profile] ->
+        {:ok, profile}
+
+      multiple ->
+        {:error, {@refusal_alg, {:conflicting_crypto_profiles, multiple}}}
+    end
+  end
+
+  defp fetch_opt_profile(opts) when is_list(opts) do
+    case Keyword.fetch(opts, :profile) do
+      {:ok, value} -> value
+      :error -> :absent
+    end
+  end
+
+  defp fetch_map_profile(map) when is_map(map) do
+    case Map.fetch(map, :profile) do
+      {:ok, value} -> value
+      :error -> :absent
+    end
+  end
+
+  defp fetch_map_profile(_), do: :absent
 
   defp valid_tenant_id?(v) when is_binary(v), do: String.trim(v) != ""
   defp valid_tenant_id?(_), do: false

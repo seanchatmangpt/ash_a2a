@@ -115,16 +115,25 @@ defmodule AshA2A.Gall.WorkLease do
   defp decode_capabilities(nil), do: {:ok, %{requires: [], forbids: []}}
 
   defp decode_capabilities(raw) when is_map(raw) do
-    requires = Fields.fetch(raw, :requires, "requires") || []
-    forbids = Fields.fetch(raw, :forbids, "forbids") || []
-
-    with {:ok, requires} <- decode_set(requires),
-         {:ok, forbids} <- decode_set(forbids) do
+    with {:ok, requires} <- decode_capability_field(raw, :requires),
+         {:ok, forbids} <- decode_capability_field(raw, :forbids),
+         true <- MapSet.disjoint?(MapSet.new(requires), MapSet.new(forbids)) do
       {:ok, %{requires: Enum.sort(requires), forbids: Enum.sort(forbids)}}
+    else
+      false -> {:refused, "REFUSED_CAPABILITY"}
+      {:refused, _} = refusal -> refusal
     end
   end
 
   defp decode_capabilities(_other), do: {:refused, "REFUSED_CAPABILITY"}
+
+  defp decode_capability_field(raw, key) do
+    case Fields.fetch(raw, key) do
+      :error -> {:ok, []}
+      {:ok, nil} -> {:ok, []}
+      {:ok, list} -> decode_set(list)
+    end
+  end
 
   defp decode_set(list) when is_list(list) do
     case Capability.decode_all(list) do

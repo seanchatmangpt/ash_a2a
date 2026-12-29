@@ -75,11 +75,17 @@ defmodule AshA2A.Semantic.TermRegistry do
   def from_cache(opts \\ []) do
     result = build_from_cache(opts)
 
+    {outcome, code, registry_size} =
+      case result do
+        {:ok, %__MODULE__{} = registry} -> {:built, nil, size(registry)}
+        {:error, %{code: code}} -> {:refused, code, nil}
+      end
+
     # RFC-SA2A-002 §12 attempt evidence, emitted where the admitted index is decided.
     :telemetry.execute([:ash_a2a, :semantic, :term_registry, :build], %{}, %{
-      outcome: if(match?({:ok, _}, result), do: :built, else: :refused),
-      code: with({:error, %{code: code}} <- result, do: code, else: (_ -> nil)),
-      size: with({:ok, registry} <- result, do: size(registry), else: (_ -> nil))
+      outcome: outcome,
+      code: code,
+      size: registry_size
     })
 
     result
@@ -199,11 +205,12 @@ defmodule AshA2A.Semantic.TermRegistry do
           {:ok, {:admitted | :candidate, String.t()}} | {:error, map()}
   def admit_operational_use(%__MODULE__{} = registry, iri, opts \\ []) do
     result = decide_operational_use(registry, iri, opts)
+    {outcome, code} = operational_use_telemetry_fields(result)
 
     # RFC-SA2A-002 §12 attempt evidence, emitted where the S7.3 decision is made.
     :telemetry.execute([:ash_a2a, :semantic, :term_registry, :operational_use], %{}, %{
-      outcome: with({:ok, {standing, _iri}} <- result, do: standing, else: (_ -> :refused)),
-      code: with({:error, %{code: code}} <- result, do: code, else: (_ -> nil)),
+      outcome: outcome,
+      code: code,
       profile: Keyword.get(opts, :profile, registry.profile),
       consequential: Keyword.get(opts, :consequential?, true)
     })
@@ -215,6 +222,7 @@ defmodule AshA2A.Semantic.TermRegistry do
     profile = Keyword.get(opts, :profile, registry.profile)
     consequential? = Keyword.get(opts, :consequential?, true)
     result = decide_operational_use(registry, iri, profile, consequential?)
+    {outcome, code} = operational_use_telemetry_fields(result)
 
     # Boundary evidence for independent observers (RFC-SA2A-002 §12): the
     # decision this function just made, never an input to it.
@@ -225,16 +233,19 @@ defmodule AshA2A.Semantic.TermRegistry do
         iri: if(is_binary(iri), do: iri),
         profile: profile,
         consequential: consequential?,
-        outcome:
-          case result do
-            {:ok, {standing, _iri}} -> standing
-            {:error, _} -> :refused
-          end,
-        code: with({:error, %{code: code}} <- result, do: code, else: (_ -> nil))
+        outcome: outcome,
+        code: code
       }
     )
 
     result
+  end
+
+  defp operational_use_telemetry_fields(result) do
+    case result do
+      {:ok, {standing, _iri}} -> {standing, nil}
+      {:error, %{code: code}} -> {:refused, code}
+    end
   end
 
   defp decide_operational_use(registry, iri, profile, consequential?) do

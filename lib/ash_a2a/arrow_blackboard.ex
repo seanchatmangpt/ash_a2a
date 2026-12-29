@@ -299,7 +299,8 @@ defmodule AshA2A.ArrowBlackboard do
           {:error, @refusal_code}
         end
       else
-        _ -> {:error, @refusal_code}
+        false -> {:error, @refusal_code}
+        {:error, @refusal_code} -> {:error, @refusal_code}
       end
     else
       {:error, @refusal_code}
@@ -326,7 +327,8 @@ defmodule AshA2A.ArrowBlackboard do
 
       {:ok, %{header: header, payload: payload, trailing_bytes: byte_size(tail)}}
     else
-      _ -> {:error, @refusal_code}
+      false -> {:error, @refusal_code}
+      {:error, @refusal_code} -> {:error, @refusal_code}
     end
   end
 
@@ -346,7 +348,8 @@ defmodule AshA2A.ArrowBlackboard do
 
       {:ok, payload}
     else
-      _ -> {:error, @refusal_code}
+      false -> {:error, @refusal_code}
+      {:error, @refusal_code} -> {:error, @refusal_code}
     end
   end
 

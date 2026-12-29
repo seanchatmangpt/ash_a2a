@@ -367,9 +367,15 @@ defmodule AshA2A.Semantic.PlanProjection do
 
   # RFC-SA2A-002 §12 attempt evidence, emitted where the S27 decision is made.
   defp emit_verify(result, mode) do
+    {outcome, code} =
+      case result do
+        {:ok, _projection} -> {:verified, nil}
+        {:error, %{code: code}} -> {:refused, code}
+      end
+
     :telemetry.execute([:ash_a2a, :semantic, :plan_projection, :verify], %{}, %{
-      outcome: if(match?({:ok, _}, result), do: :verified, else: :refused),
-      code: with({:error, %{code: code}} <- result, do: code, else: (_ -> nil)),
+      outcome: outcome,
+      code: code,
       mode: mode
     })
 

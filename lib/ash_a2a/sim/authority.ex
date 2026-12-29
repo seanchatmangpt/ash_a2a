@@ -48,7 +48,7 @@ if Code.ensure_loaded?(Bandit) do
     def revoke(authority, opts), do: InMemory.revoke(authority, opts)
 
     @impl AshA2A.Authority.Broker
-    def verify(authority, opts), do: InMemory.verify(authority, opts)
+    def verify(authority, opts) when is_list(opts), do: InMemory.verify(authority, opts)
 
     @impl AshA2A.Authority.Broker
     def granted?(subject, capability_id, opts) do
@@ -1259,8 +1259,8 @@ if Code.ensure_loaded?(Bandit) do
     # and the public key that is to verify it.
     defp gate_lease(agent, title, tamper) do
       command = gate_command(agent, title)
-      {pub, priv} = :crypto.generate_key(:eddsa, :ed25519)
-      other_pub = :crypto.generate_key(:eddsa, :ed25519) |> elem(0)
+      {pub, priv} = :crypto.generate_key(:mldsa87, [])
+      other_pub = :crypto.generate_key(:mldsa87, []) |> elem(0)
       zeros = "sha256:" <> String.duplicate("0", 64)
 
       lease =
@@ -1311,15 +1311,23 @@ if Code.ensure_loaded?(Bandit) do
     defp with_broker_under_test(:memory, fun), do: fun.(memory_broker())
     defp with_broker_under_test(:ekv, fun), do: with_ekv(fun)
 
+    # Bounded pool of compile-time literal EKV names so probes never allocate
+    # dynamic atoms while still isolating concurrent or back-to-back runs.
+    @ekv_pool [
+      :sim_authority_ekv_0,
+      :sim_authority_ekv_1,
+      :sim_authority_ekv_2,
+      :sim_authority_ekv_3,
+      :sim_authority_ekv_4,
+      :sim_authority_ekv_5,
+      :sim_authority_ekv_6,
+      :sim_authority_ekv_7
+    ]
+
     # A real on-disk EKV instance for one probe, and the durable broker on it.
     defp with_ekv(fun) do
-      name = :"sim_authority_ekv_#{System.unique_integer([:positive])}"
       dir = Path.join(System.tmp_dir!(), "ash_a2a_sim_authority_ekv_#{unique()}")
-
-      {:ok, sup} =
-        Supervisor.start_link([{EKV, name: name, data_dir: dir, cluster_size: 1}],
-          strategy: :one_for_one
-        )
+      {name, sup} = start_ekv!(@ekv_pool, dir)
 
       try do
         fun.(ekv_broker(name))
@@ -1328,6 +1336,31 @@ if Code.ensure_loaded?(Bandit) do
         File.rm_rf(dir)
       end
     end
+
+    defp start_ekv!([], _dir),
+      do: fail!("could not start sim EKV instance: all #{length(@ekv_pool)} pool slots in use")
+
+    defp start_ekv!([name | rest], dir) do
+      case Supervisor.start_link([{EKV, name: name, data_dir: dir, cluster_size: 1}],
+             strategy: :one_for_one
+           ) do
+        {:ok, sup} -> {name, sup}
+        {:error, reason} -> maybe_retry_ekv!(rest, dir, reason)
+      end
+    end
+
+    defp maybe_retry_ekv!(rest, dir, reason) do
+      if already_started?(reason),
+        do: start_ekv!(rest, dir),
+        else: fail!("could not start sim EKV instance: #{inspect(reason)}")
+    end
+
+    defp already_started?({:already_started, _pid}), do: true
+
+    defp already_started?({:shutdown, {:failed_to_start_child, _child, inner}}),
+      do: already_started?(inner)
+
+    defp already_started?(_other), do: false
 
     # Makes `broker` (a module or `{module, opts}`) the host's
     # `:authority_broker` for the length of `fun`.

@@ -70,8 +70,12 @@ defmodule AshA2A.Semantic.Ontology do
     # RFC-SA2A-002 §12 attempt evidence, emitted where canonical O* is manufactured.
     :telemetry.execute([:ash_a2a, :semantic, :ontology, :project], %{}, %{
       outcome: if(match?({:ok, _}, result), do: :projected, else: :refused),
-      code: with({:error, %{code: code}} <- result, do: code, else: (_ -> nil)),
-      input_standing: with(%IR{standing: standing} <- ir, do: standing, else: (_ -> nil))
+      code:
+        case result do
+          {:error, %{code: code}} -> code
+          {:ok, _} -> nil
+        end,
+      input_standing: if(match?(%IR{standing: _}, ir), do: ir.standing, else: nil)
     })
 
     result
@@ -136,7 +140,7 @@ defmodule AshA2A.Semantic.Ontology do
   # moduledoc. Local change-detection only; never portable identity.
   defp fingerprint(term) do
     term
-    |> :erlang.term_to_binary()
+    |> :erlang.term_to_binary([:deterministic])
     |> then(&:crypto.hash(:sha256, &1))
     |> Base.encode16(case: :lower)
   end

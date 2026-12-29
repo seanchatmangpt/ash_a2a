@@ -93,7 +93,13 @@ defmodule AshA2A.Gall.Message do
   `REFUSED_AUTHORITY`, `REFUSED_CAPABILITY`, `REFUSED_STRUCTURE`.
   """
   @spec validate(String.t() | map()) :: {:ok, struct()} | {:refused, String.t()}
-  def validate(payload), do: validate(payload, [])
+  def validate(payload) do
+    if is_binary(payload) or is_map(payload) do
+      validate(payload, [])
+    else
+      {:refused, "REFUSED_STRUCTURE"}
+    end
+  end
 
   @doc """
   Like `validate/1`, with the parent grant presented for the PRD §30
@@ -104,7 +110,7 @@ defmodule AshA2A.Gall.Message do
       ...>   "checkpoint" => "urn:gall:checkpoint:xaas:001",
       ...>   "epoch" => "urn:xaas:epoch:001",
       ...>   "lease" => "urn:xaas:lease:001",
-      ...>   "graphDigest" => "sha256:abc",
+      ...>   "graphDigest" => "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       ...>   "capabilities" => %{"requires" => ["Read"]}
       ...> }
       iex> {:ok, _lease} = AshA2A.Gall.Message.validate(child)
@@ -116,14 +122,14 @@ defmodule AshA2A.Gall.Message do
   @spec validate(String.t() | map(), keyword()) :: {:ok, struct()} | {:refused, String.t()}
   def validate(payload, opts)
 
-  def validate(payload, opts) when is_binary(payload) do
+  def validate(payload, opts) when is_binary(payload) and is_list(opts) do
     case Jason.decode(payload) do
       {:ok, decoded} when is_map(decoded) -> validate(decoded, opts)
       _other -> {:refused, "REFUSED_STRUCTURE"}
     end
   end
 
-  def validate(payload, opts) when is_map(payload) do
+  def validate(payload, opts) when is_map(payload) and is_list(opts) do
     with :ok <- refuse_authority_directives(payload, 0),
          {:ok, message} <- build_registered(payload) do
       enforce_child_subset({:ok, message}, opts)
@@ -179,6 +185,9 @@ defmodule AshA2A.Gall.Message do
     end)
   end
 
+  defp refuse_authority_directives(tuple, depth) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> refuse_authority_directives(depth)
+
   defp refuse_authority_directives(_scalar, _depth), do: :ok
 
   defp normalized_name(name) when is_atom(name),
@@ -216,7 +225,7 @@ defmodule AshA2A.Gall.Message do
   defp enforce_child_subset({:ok, message}, _opts), do: {:ok, message}
 
   defp grant_sets(%WorkLease{} = parent),
-    do: {:ok, %{requires: parent.capabilities.requires, forbids: parent.capabilities.forbids}}
+    do: ensure_disjoint_grant(parent.capabilities.requires, parent.capabilities.forbids)
 
   defp grant_sets(list) when is_list(list) do
     case Capability.decode_all(list) do
@@ -226,16 +235,29 @@ defmodule AshA2A.Gall.Message do
   end
 
   defp grant_sets(map) when is_map(map) do
-    requires = Fields.fetch(map, :requires, "requires") || []
-    forbids = Fields.fetch(map, :forbids, "forbids") || []
-
-    with {:ok, requires} <- decode_grant_set(requires),
-         {:ok, forbids} <- decode_grant_set(forbids) do
-      {:ok, %{requires: requires, forbids: forbids}}
+    with {:ok, requires} <- fetch_grant_set(map, :requires),
+         {:ok, forbids} <- fetch_grant_set(map, :forbids) do
+      ensure_disjoint_grant(requires, forbids)
     end
   end
 
   defp grant_sets(_other), do: {:refused, "REFUSED_STRUCTURE"}
+
+  defp fetch_grant_set(map, key) do
+    case Fields.fetch(map, key) do
+      :error -> {:ok, []}
+      {:ok, nil} -> {:ok, []}
+      {:ok, value} -> decode_grant_set(value)
+    end
+  end
+
+  defp ensure_disjoint_grant(requires, forbids) do
+    if MapSet.disjoint?(MapSet.new(requires), MapSet.new(forbids)) do
+      {:ok, %{requires: requires, forbids: forbids}}
+    else
+      {:refused, "REFUSED_CAPABILITY"}
+    end
+  end
 
   defp decode_grant_set(list) when is_list(list) do
     case Capability.decode_all(list) do

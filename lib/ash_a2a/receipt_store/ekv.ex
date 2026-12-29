@@ -61,6 +61,8 @@ defmodule AshA2A.ReceiptStore.Ekv do
 
   @behaviour AshA2A.ReceiptStore
 
+  require Logger
+
   alias AshA2A.{Actuation, Command, Identity, Receipt}
   alias AshA2A.ReceiptStore.{ActuationClaimLease, ClaimLease}
 
@@ -436,15 +438,31 @@ defmodule AshA2A.ReceiptStore.Ekv do
 
     case EKV.lookup(name, key) do
       {%{receipt: nil} = entry, vsn} ->
-        EKV.put(name, key, %{entry | receipt: receipt}, if_vsn: vsn)
+        case EKV.put(name, key, %{entry | receipt: receipt}, if_vsn: vsn) do
+          {:ok, _new_vsn} ->
+            :ok
+
+          :ok ->
+            :ok
+
+          {:error, reason} ->
+            Logger.warning(
+              "AshA2A.ReceiptStore.Ekv.heal_actuation failed key=#{inspect(key)} reason=#{inspect(reason)}"
+            )
+
+            :ok
+        end
 
       _ ->
         :ok
     end
-
-    :ok
   rescue
-    _error -> :ok
+    error in ArgumentError ->
+      Logger.warning(
+        "AshA2A.ReceiptStore.Ekv.heal_actuation raised ArgumentError actuation_id=#{inspect(actuation.actuation_id)} error=#{Exception.message(error)}"
+      )
+
+      :ok
   end
 
   # Fresh CAS read-then-write immediately before the reclaiming write, the
@@ -523,15 +541,23 @@ defmodule AshA2A.ReceiptStore.Ekv do
   end
 
   defp release(name, key, vsn) do
-    if function_exported?(EKV, :delete, 3) do
-      EKV.delete(name, key, if_vsn: vsn)
-    else
-      EKV.delete(name, key)
-    end
+    result =
+      if function_exported?(EKV, :delete, 3) do
+        EKV.delete(name, key, if_vsn: vsn)
+      else
+        EKV.delete(name, key)
+      end
 
-    :ok
+    case result do
+      :ok -> :ok
+      {:ok, _new_vsn} -> :ok
+      {:error, :conflict} -> {:error, :actuation_conflict}
+      {:error, _other} -> {:error, :actuation_store_unavailable}
+    end
   rescue
-    _error -> :ok
+    ArgumentError -> {:error, :actuation_store_unavailable}
+  catch
+    :exit, _reason -> {:error, :actuation_store_unavailable}
   end
 
   defp actuation_key(%Actuation{actuation_id: actuation_id}),

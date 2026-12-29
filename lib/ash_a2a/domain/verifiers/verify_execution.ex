@@ -49,8 +49,6 @@ defmodule AshA2A.Domain.Verifiers.VerifyExecution do
 
   defp persisted(dsl_state, key, default) do
     Spark.Dsl.Verifier.get_persisted(dsl_state, key, default)
-  rescue
-    _ -> default
   end
 
   defp check_skills(overrides, dsl_state, module) when is_list(overrides) do
@@ -104,7 +102,8 @@ defmodule AshA2A.Domain.Verifiers.VerifyExecution do
       _ -> nil
     end
   rescue
-    _ -> nil
+    _ in [ArgumentError, BadMapError, FunctionClauseError, KeyError, UndefinedFunctionError] ->
+      nil
   end
 
   @doc """

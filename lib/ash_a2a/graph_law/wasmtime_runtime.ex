@@ -119,8 +119,7 @@ defmodule AshA2A.GraphLaw.WasmtimeRuntime do
     graphlaw_version: 0,
     validate_all: 5,
     graph_hash: 1,
-    run_hooks: 2,
-    blake3_hex: 1
+    run_hooks: 2
   }
 
   @typedoc """
@@ -352,14 +351,10 @@ defmodule AshA2A.GraphLaw.WasmtimeRuntime do
 
   @doc """
   BLAKE3 hash of a graph's canonical N-Quads form (RFC S12 canonical graph
-  identity). Returns the hex digest as `:value`.
+  identity). Returns the canonical `"sha512:<128 hex>"` digest as `:value`.
   """
   @spec graph_hash(String.t(), keyword()) :: {:ok, result()} | {:error, error()}
   def graph_hash(ttl, opts \\ []) when is_binary(ttl), do: run_fn("graph_hash", [ttl], opts)
-
-  @doc "BLAKE3 hex digest of arbitrary UTF-8 bytes (no RDF parsing)."
-  @spec blake3_hex(String.t(), keyword()) :: {:ok, result()} | {:error, error()}
-  def blake3_hex(data, opts \\ []) when is_binary(data), do: run_fn("blake3_hex", [data], opts)
 
   @doc """
   Runs GraphLaw hooks over `base_ttl` with the delta `event_ttl`. `:value` is
@@ -389,7 +384,7 @@ defmodule AshA2A.GraphLaw.WasmtimeRuntime do
   wasm compile across all of them.
 
   `jobs` is a list of `{function_name, args}` tuples, e.g.
-  `[{"graph_hash", [ttl]}, {"blake3_hex", ["abc"]}]`.
+  `[{"graph_hash", [ttl]}, {"graphlaw_version", []}]`.
 
   Returns `{:ok, %{results: [{:ok, result()} | {:error, error()}], ...}}` where
   the outer map also carries the cross-checked artifact identity. An outer

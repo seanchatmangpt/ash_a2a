@@ -216,13 +216,16 @@ defmodule AshA2A.Chicago.FreshConsumer do
       remaining ->
         if os_pid, do: System.cmd("kill", ["-9", Integer.to_string(os_pid)])
 
-        try do
-          Port.close(port)
-        catch
-          _, _ -> :ok
-        end
+        timeout_reason =
+          try do
+            Port.close(port)
+            "fresh_consumer_timeout"
+          catch
+            kind, reason ->
+              "fresh_consumer_timeout:port_close_#{kind}:#{inspect(reason)}"
+          end
 
-        {:error, "fresh_consumer_timeout", IO.iodata_to_binary(acc)}
+        {:error, timeout_reason, IO.iodata_to_binary(acc)}
     end
   end
 
@@ -244,7 +247,7 @@ defmodule AshA2A.Chicago.FreshConsumer do
              [_ | _] = paths <- Path.wildcard(Path.join(lib, "*/ebin")) do
           {:ok, Enum.sort(paths)}
         else
-          _ -> {:error, "fresh_process_unavailable:code_path", ""}
+          reason -> {:error, "fresh_process_unavailable:code_path:#{inspect(reason)}", ""}
         end
     end
   end
@@ -269,10 +272,11 @@ defmodule AshA2A.Chicago.FreshConsumer do
           |> Map.put("fresh_process_accepted", false)
       end
     else
-      _ ->
+      reason ->
         local_refusal(dir, ["fresh_consumer_no_verdict"], output, %{
           "os_pid" => os_pid,
-          "exit_status" => status
+          "exit_status" => status,
+          "reason" => inspect(reason)
         })
     end
   end
@@ -991,15 +995,9 @@ defmodule AshA2A.Chicago.FreshConsumer do
     full = "Elixir." <> name
 
     module =
-      try do
-        String.to_existing_atom(full)
-      rescue
-        ArgumentError ->
-          if Regex.match?(~r/^[A-Z][A-Za-z0-9_]*(\.[A-Z][A-Za-z0-9_]*)*$/, name) and
-               :code.where_is_file(String.to_charlist(full <> ".beam")) != :non_existing,
-             do: String.to_atom(full),
-             else: nil
-      end
+      :ash_a2a
+      |> AshA2A.BeamFile.modules_exporting(:__chicago_court__, 0)
+      |> Enum.find(&(Atom.to_string(&1) == full))
 
     if module && Court.court?(module),
       do: {:ok, module},

@@ -370,15 +370,63 @@ defmodule AshA2A.Semantic.Conformance do
 
   @doc "Real check of a configured ShEx-capable semantic engine. See `engine_capability/2`."
   @spec check_shex_validation() :: requirement_status()
-  def check_shex_validation, do: engine_capability(:validate_shex, 3)
+  def check_shex_validation do
+    case semantic_engine() do
+      nil ->
+        engine_capability(:validate_shex, 3)
+
+      module when is_atom(module) ->
+        if Code.ensure_loaded?(module) and function_exported?(module, :validate_shex, 3) do
+          probe_engine(module, :validate_shex, 3)
+        else
+          {:unmet,
+           "configured :semantic_engine #{inspect(module)} does not export validate_shex/3"}
+        end
+
+      other ->
+        {:unmet, "configured :semantic_engine #{inspect(other)} is not a module atom"}
+    end
+  end
 
   @doc "Real check of a configured SHACL-capable semantic engine. See `engine_capability/2`."
   @spec check_shacl_validation() :: requirement_status()
-  def check_shacl_validation, do: engine_capability(:validate_shacl, 2)
+  def check_shacl_validation do
+    case semantic_engine() do
+      nil ->
+        engine_capability(:validate_shacl, 2)
+
+      module when is_atom(module) ->
+        if Code.ensure_loaded?(module) and function_exported?(module, :validate_shacl, 2) do
+          probe_engine(module, :validate_shacl, 2)
+        else
+          {:unmet,
+           "configured :semantic_engine #{inspect(module)} does not export validate_shacl/2"}
+        end
+
+      other ->
+        {:unmet, "configured :semantic_engine #{inspect(other)} is not a module atom"}
+    end
+  end
 
   @doc "Real check of a configured SPARQL-capable semantic engine. See `engine_capability/2`."
   @spec check_sparql_falsifiers() :: requirement_status()
-  def check_sparql_falsifiers, do: engine_capability(:query_sparql, 2)
+  def check_sparql_falsifiers do
+    case semantic_engine() do
+      nil ->
+        engine_capability(:query_sparql, 2)
+
+      module when is_atom(module) ->
+        if Code.ensure_loaded?(module) and function_exported?(module, :query_sparql, 2) do
+          probe_engine(module, :query_sparql, 2)
+        else
+          {:unmet,
+           "configured :semantic_engine #{inspect(module)} does not export query_sparql/2"}
+        end
+
+      other ->
+        {:unmet, "configured :semantic_engine #{inspect(other)} is not a module atom"}
+    end
+  end
 
   @doc """
   Real check: every semantic node the real `AshA2A.Semantic.Ontology`
@@ -456,11 +504,43 @@ defmodule AshA2A.Semantic.Conformance do
 
   @doc "Real check of a configured Datalog-capable semantic engine."
   @spec check_safe_finite_datalog() :: requirement_status()
-  def check_safe_finite_datalog, do: engine_capability(:datalog_closure, 2)
+  def check_safe_finite_datalog do
+    case semantic_engine() do
+      nil ->
+        engine_capability(:datalog_closure, 2)
+
+      module when is_atom(module) ->
+        if Code.ensure_loaded?(module) and function_exported?(module, :datalog_closure, 2) do
+          probe_engine(module, :datalog_closure, 2)
+        else
+          {:unmet,
+           "configured :semantic_engine #{inspect(module)} does not export datalog_closure/2"}
+        end
+
+      other ->
+        {:unmet, "configured :semantic_engine #{inspect(other)} is not a module atom"}
+    end
+  end
 
   @doc "Real check of a configured N3-rule-capable semantic engine."
   @spec check_admitted_n3_rules() :: requirement_status()
-  def check_admitted_n3_rules, do: engine_capability(:n3_closure, 2)
+  def check_admitted_n3_rules do
+    case semantic_engine() do
+      nil ->
+        engine_capability(:n3_closure, 2)
+
+      module when is_atom(module) ->
+        if Code.ensure_loaded?(module) and function_exported?(module, :n3_closure, 2) do
+          probe_engine(module, :n3_closure, 2)
+        else
+          {:unmet,
+           "configured :semantic_engine #{inspect(module)} does not export n3_closure/2"}
+        end
+
+      other ->
+        {:unmet, "configured :semantic_engine #{inspect(other)} is not a module atom"}
+    end
+  end
 
   @doc """
   Real check: deterministic closure requires a closure operation to exist in
@@ -600,13 +680,27 @@ defmodule AshA2A.Semantic.Conformance do
 
   @doc "Real check of an explicitly configured planning fan-out bound."
   @spec check_bounded_fan_out() :: requirement_status()
-  def check_bounded_fan_out,
-    do: planning_bound(:max_fan_out, "planning fan-out")
+  def check_bounded_fan_out do
+    bounds = planning_bounds()
+
+    if (is_list(bounds) and Keyword.keyword?(bounds)) or is_map(bounds) do
+      planning_bound(:max_fan_out, "planning fan-out")
+    else
+      {:unmet, "planning_bounds #{inspect(bounds)} is not a keyword list or map"}
+    end
+  end
 
   @doc "Real check of an explicitly configured planning resource envelope."
   @spec check_bounded_resource_envelope() :: requirement_status()
-  def check_bounded_resource_envelope,
-    do: planning_bound(:max_resource_units, "planning resource envelope")
+  def check_bounded_resource_envelope do
+    bounds = planning_bounds()
+
+    if (is_list(bounds) and Keyword.keyword?(bounds)) or is_map(bounds) do
+      planning_bound(:max_resource_units, "planning resource envelope")
+    else
+      {:unmet, "planning_bounds #{inspect(bounds)} is not a keyword list or map"}
+    end
+  end
 
   @doc """
   Real check: plan admission requires an admission gate a selected plan must
@@ -1013,8 +1107,15 @@ defmodule AshA2A.Semantic.Conformance do
 
   @doc "Real check of an explicitly configured bound on production planning iterations."
   @spec check_no_unbounded_production_planning_loop() :: requirement_status()
-  def check_no_unbounded_production_planning_loop,
-    do: planning_bound(:max_iterations, "production planning loop iterations")
+  def check_no_unbounded_production_planning_loop do
+    bounds = planning_bounds()
+
+    if (is_list(bounds) and Keyword.keyword?(bounds)) or is_map(bounds) do
+      planning_bound(:max_iterations, "production planning loop iterations")
+    else
+      {:unmet, "planning_bounds #{inspect(bounds)} is not a keyword list or map"}
+    end
+  end
 
   @doc """
   Real check: every production loop declares explicit finite resource bounds.

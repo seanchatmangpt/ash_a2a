@@ -70,7 +70,7 @@ defmodule AshA2A.Receipt.Replay do
     @enforce_keys [:decision]
     defstruct [:decision, :token_id, :subject, :capability_id, :source, :issued_at, :expires_at]
 
-    @type decision :: :admitted | :not_required | :absent
+    @type decision :: :admitted | :not_required | :absent | :malformed
     @type t :: %__MODULE__{decision: decision()}
   end
 
@@ -192,20 +192,24 @@ defmodule AshA2A.Receipt.Replay do
         replay_sorted(receipts)
 
       dups ->
-        {:error, %{code: :duplicate_receipts, detail: "duplicate receipt ids: #{inspect(dups)}"}}
+        {:error,
+         %{
+           code: :duplicate_receipts,
+           detail: "duplicate receipt ids: " <> Enum.map_join(dups, ", ", &to_string/1)
+         }}
     end
   end
 
   defp duplicate_ids(receipts) do
     receipts
-    |> Enum.frequencies_by(& &1.receipt_id)
+    |> Enum.frequencies_by(&external(&1.receipt_id))
     |> Enum.filter(fn {_id, n} -> n > 1 end)
     |> Enum.map(&elem(&1, 0))
   end
 
   defp replay_sorted(receipts) do
     receipts
-    |> Enum.sort_by(&{is_nil(&1.logical_clock), &1.logical_clock, &1.receipt_id})
+    |> Enum.sort_by(&{is_nil(&1.logical_clock), &1.logical_clock, external(&1.receipt_id)})
     |> Enum.reduce_while({:ok, []}, fn receipt, {:ok, acc} ->
       case basis(receipt) do
         {:ok, basis} -> {:cont, {:ok, [basis | acc]}}
@@ -229,7 +233,7 @@ defmodule AshA2A.Receipt.Replay do
   @spec same_basis?(Receipt.t(), Receipt.t()) :: boolean()
   def same_basis?(%Receipt{} = left, %Receipt{} = right) do
     case {basis(left), basis(right)} do
-      {{:ok, l}, {:ok, r}} -> l.basis_digest == r.basis_digest
+      {{:ok, l}, {:ok, r}} -> hash_equals?(l.basis_digest, r.basis_digest)
       _ -> false
     end
   end
@@ -248,7 +252,7 @@ defmodule AshA2A.Receipt.Replay do
           input_digest: receipt.input_digest,
           intended_effect: receipt.intended_effect
         ],
-        fn {_field, value} -> is_nil(value) end
+        fn {field, value} -> missing_value?(field, value) end
       )
       |> Enum.map(&elem(&1, 0))
 
@@ -263,6 +267,30 @@ defmodule AshA2A.Receipt.Replay do
              Enum.map_join(missing, ", ", &to_string/1)
        }}
     end
+  end
+
+  defp missing_value?(:consequence, value) do
+    not (is_atom(value) and value not in [nil, false, true, :""])
+  end
+
+  defp missing_value?(:intended_effect, value) do
+    not (is_map(value) and not is_struct(value) and map_size(value) > 0)
+  end
+
+  defp missing_value?(field, value) when field in [:fingerprint, :input_digest] do
+    not non_empty_binary?(value)
+  end
+
+  defp missing_value?(_field, %Identity{kind: kind, value: value}) do
+    not (is_atom(kind) and not is_nil(kind) and non_empty_binary?(value))
+  end
+
+  defp missing_value?(_field, value) do
+    not non_empty_binary?(value)
+  end
+
+  defp non_empty_binary?(value) do
+    is_binary(value) and String.trim(value) != ""
   end
 
   defp construction(%SemanticSubject{} = subject, _projection_digest) do
@@ -283,7 +311,8 @@ defmodule AshA2A.Receipt.Replay do
     }
   end
 
-  defp authorization(%Receipt{authority_grant: nil, consequence: :observe}) do
+  defp authorization(%Receipt{authority_grant: nil, consequence: consequence})
+       when consequence in [:observe, :read] do
     %AuthorityRecord{decision: :not_required}
   end
 
@@ -291,16 +320,30 @@ defmodule AshA2A.Receipt.Replay do
     %AuthorityRecord{decision: :absent}
   end
 
-  defp authorization(%Receipt{authority_grant: grant}) when is_map(grant) do
-    %AuthorityRecord{
-      decision: :admitted,
-      token_id: Map.get(grant, :token_id),
-      subject: Map.get(grant, :subject),
-      capability_id: Map.get(grant, :capability_id),
-      source: Map.get(grant, :source),
-      issued_at: Map.get(grant, :issued_at),
-      expires_at: Map.get(grant, :expires_at)
-    }
+  defp authorization(%Receipt{authority_grant: grant})
+       when is_map(grant) and not is_struct(grant) and map_size(grant) > 0 do
+    token_id = Map.get(grant, :token_id)
+    subject = Map.get(grant, :subject)
+    capability_id = Map.get(grant, :capability_id)
+
+    if non_empty_binary?(token_id) and non_empty_binary?(subject) and
+         non_empty_binary?(capability_id) do
+      %AuthorityRecord{
+        decision: :admitted,
+        token_id: token_id,
+        subject: subject,
+        capability_id: capability_id,
+        source: Map.get(grant, :source),
+        issued_at: Map.get(grant, :issued_at),
+        expires_at: Map.get(grant, :expires_at)
+      }
+    else
+      %AuthorityRecord{decision: :malformed}
+    end
+  end
+
+  defp authorization(%Receipt{}) do
+    %AuthorityRecord{decision: :malformed}
   end
 
   defp external(%Identity{} = identity), do: Identity.external(identity)
@@ -311,4 +354,9 @@ defmodule AshA2A.Receipt.Replay do
   defp reply_shape({tag, _}) when is_atom(tag), do: tag
   defp reply_shape(other) when is_atom(other), do: other
   defp reply_shape(_), do: :opaque
+
+  defp hash_equals?(a, b) when is_binary(a) and is_binary(b) and byte_size(a) == byte_size(b),
+    do: :crypto.hash_equals(a, b)
+
+  defp hash_equals?(_a, _b), do: false
 end

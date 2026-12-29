@@ -7,7 +7,7 @@ defmodule AshA2A.ConsequenceKernel.Claims.Identity do
 
   def bind(r, e, p, s) when is_binary(r) and is_binary(e) and is_binary(p) and is_binary(s),
     do:
-      Canonical.digest(%{
+      Canonical.digest_sha512(%{
         "schema" => "sa2a.effect-claim-identity.v1",
         "request_id" => r,
         "effect_id" => e,

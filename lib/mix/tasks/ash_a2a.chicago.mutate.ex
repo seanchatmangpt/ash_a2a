@@ -94,12 +94,19 @@ defmodule Mix.Tasks.AshA2a.Chicago.Mutate do
     {verdicts, _cache} =
       Enum.map_reduce(selected(only), %{}, fn m, cache ->
         {baseline_opts, cache} =
-          with {:ok, courts, _} <- Mutation.killer_courts(m),
-               {:ok, _plan} <- Mutation.prepare(m) do
-            {baseline, cache} = Mutation.cached_baseline(courts, root, cache)
-            {[baseline: baseline], cache}
-          else
-            _ -> {[], cache}
+          case Mutation.killer_courts(m) do
+            {:ok, courts, _missing} ->
+              case Mutation.prepare(m) do
+                {:ok, _plan} ->
+                  {baseline, cache} = Mutation.cached_baseline(courts, root, cache)
+                  {[baseline: baseline], cache}
+
+                {:error, %{code: _code, detail: _detail}} ->
+                  {[], cache}
+              end
+
+            {:error, %{code: _code, detail: _detail}} ->
+              {[], cache}
           end
 
         v = Mutation.qualify(m, [evidence_dir: Path.join(root, m.id)] ++ baseline_opts)

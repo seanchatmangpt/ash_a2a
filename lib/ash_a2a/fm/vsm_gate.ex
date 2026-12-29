@@ -215,26 +215,28 @@ defmodule AshA2A.FM.VsmGate do
   @doc since: "26.12.15"
   @spec admit(request(), [opt()]) :: verdict()
   def admit(request, opts) when is_map(request) and is_list(opts) do
-    now = Keyword.get(opts, :now)
-    plane = Map.get(request, :plane)
-    active_wip = Map.get(request, :active_wip)
-    breaker = Keyword.get(opts, :breaker, :closed)
-    breaker_pid = Keyword.get(opts, :breaker_pid)
+    with :ok <- opts_law(opts) do
+      now = Keyword.get(opts, :now)
+      plane = Map.get(request, :plane)
+      active_wip = Map.get(request, :active_wip)
+      breaker = Keyword.get(opts, :breaker, :closed)
+      breaker_pid = Keyword.get(opts, :breaker_pid)
 
-    both_breaker_opts? =
-      Keyword.has_key?(opts, :breaker) and Keyword.has_key?(opts, :breaker_pid)
+      both_breaker_opts? =
+        Keyword.has_key?(opts, :breaker) and Keyword.has_key?(opts, :breaker_pid)
 
-    wip_ceiling = Keyword.get(opts, :wip_ceiling, @default_wip_ceiling)
+      wip_ceiling = Keyword.get(opts, :wip_ceiling, @default_wip_ceiling)
 
-    with :ok <- clock_law(now),
-         :ok <- atom_field_law(:plane, plane, @planes),
-         :ok <- breaker_source_law(breaker, breaker_pid, both_breaker_opts?),
-         :ok <- int_field_law(:active_wip, active_wip, 0),
-         :ok <- int_field_law(:wip_ceiling, wip_ceiling, 1),
-         :ok <- breaker_law(breaker, breaker_pid),
-         :ok <- quiet_window_law(plane, now),
-         :ok <- wip_ceiling_law(active_wip, wip_ceiling) do
-      {:ok, %{plane: plane, pt_date: pt_date(now)}}
+      with :ok <- clock_law(now),
+           :ok <- atom_field_law(:plane, plane, @planes),
+           :ok <- breaker_source_law(breaker, breaker_pid, both_breaker_opts?),
+           :ok <- int_field_law(:active_wip, active_wip, 0),
+           :ok <- int_field_law(:wip_ceiling, wip_ceiling, 1),
+           :ok <- breaker_law(breaker, breaker_pid),
+           :ok <- quiet_window_law(plane, now),
+           :ok <- wip_ceiling_law(active_wip, wip_ceiling) do
+        {:ok, %{plane: plane, pt_date: pt_date(now)}}
+      end
     end
   end
 
@@ -251,7 +253,13 @@ defmodule AshA2A.FM.VsmGate do
   @doc since: "26.12.15"
   @spec pt_date(DateTime.t()) :: Date.t()
   def pt_date(%DateTime{} = now_dt) do
-    now_dt |> DateTime.add(@pt_utc_offset_seconds, :second) |> DateTime.to_date()
+    # Normalize to UTC first so non-UTC offsets (e.g. -08:00 or +14:00) do not
+    # double-shift or cross calendar boundaries before applying the fixed UTC-8 offset.
+    now_dt
+    |> DateTime.to_unix(:second)
+    |> DateTime.from_unix!(:second)
+    |> DateTime.add(@pt_utc_offset_seconds, :second)
+    |> DateTime.to_date()
   end
 
   @doc """
@@ -276,53 +284,50 @@ defmodule AshA2A.FM.VsmGate do
 
   # -- law implementations (private, pure)
 
+  # Options list law: must be a well-formed keyword list with unique keys so
+  # duplicate or malformed options cannot silently shadow earlier values.
+  defp opts_law(opts) do
+    if Keyword.keyword?(opts) do
+      keys = Keyword.keys(opts)
+
+      case keys -- Enum.uniq(keys) do
+        [] ->
+          :ok
+
+        duplicates ->
+          {:error,
+           %{
+             code: :fm_clip,
+             reason: :fm_clip,
+             law: :duplicate_opts,
+             field: :opts,
+             duplicates: Enum.uniq(duplicates)
+           }}
+      end
+    else
+      canonical_refusal(:canonical_type_forbidden, :opts, opts)
+    end
+  end
+
   # Injected-clock type law: DateTime only; a float literal is the typed
   # exact-integer refusal, any other type the type-class refusal.
   defp clock_law(%DateTime{}), do: :ok
 
   defp clock_law(value) when is_float(value),
-    do:
-      {:error,
-       %{
-         code: :canonical_float_forbidden,
-         reason: :canonical_float_forbidden,
-         field: :now,
-         value: value
-       }}
+    do: canonical_refusal(:canonical_float_forbidden, :now, value)
 
   defp clock_law(value),
-    do:
-      {:error,
-       %{
-         code: :canonical_type_forbidden,
-         reason: :canonical_type_forbidden,
-         field: :now,
-         value: value
-       }}
+    do: canonical_refusal(:canonical_type_forbidden, :now, value)
 
   # Exact-integer field law: exact integer >= minimum only; float refused as
   # canonical_float_forbidden, any other type as canonical_type_forbidden.
   defp int_field_law(_field, value, minimum) when is_integer(value) and value >= minimum, do: :ok
 
   defp int_field_law(field, value, _minimum) when is_float(value),
-    do:
-      {:error,
-       %{
-         code: :canonical_float_forbidden,
-         reason: :canonical_float_forbidden,
-         field: field,
-         value: value
-       }}
+    do: canonical_refusal(:canonical_float_forbidden, field, value)
 
   defp int_field_law(field, value, _minimum),
-    do:
-      {:error,
-       %{
-         code: :canonical_type_forbidden,
-         reason: :canonical_type_forbidden,
-         field: field,
-         value: value
-       }}
+    do: canonical_refusal(:canonical_type_forbidden, field, value)
 
   # Closed-vocabulary atom field law: anything outside the known atoms is a
   # typed refusal, never a raise. (:lists.member/2 -- not Kernel.in/2 --
@@ -334,20 +339,18 @@ defmodule AshA2A.FM.VsmGate do
   # A non-atom value (e.g. the breaker passed as "open") is a precision/type
   # violation, distinct from a well-typed but unknown atom.
   defp atom_field_law(field, value, _values) when not is_atom(value),
-    do:
-      {:error,
-       %{
-         code: :canonical_type_forbidden,
-         reason: :canonical_type_forbidden,
-         field: field,
-         value: value
-       }}
+    do: canonical_refusal(:canonical_type_forbidden, field, value)
 
   defp atom_field_law(_field, value, values) do
     if value in values,
       do: :ok,
       else:
         {:error, %{code: :fm_clip, reason: :fm_clip, law: :unknown_atom_field, value: value}}
+  end
+
+  # Shared constructor for canonical type/float refusal payloads.
+  defp canonical_refusal(code, field, value) do
+    {:error, %{code: code, reason: code, field: field, value: value}}
   end
 
   # Law 1 -- circuit-breaker precheck: a tripped breaker refuses everything.
@@ -371,14 +374,7 @@ defmodule AshA2A.FM.VsmGate do
   defp breaker_source_law(_breaker, breaker_pid, false) when is_pid(breaker_pid), do: :ok
 
   defp breaker_source_law(_breaker, breaker_pid, false),
-    do:
-      {:error,
-       %{
-         code: :canonical_type_forbidden,
-         reason: :canonical_type_forbidden,
-         field: :breaker_pid,
-         value: breaker_pid
-       }}
+    do: canonical_refusal(:canonical_type_forbidden, :breaker_pid, breaker_pid)
 
   # Law 1 -- circuit-breaker precheck, dispatched on the source form. Atom
   # form: the pinned precheck vocabulary above, unchanged. Live form:
@@ -413,13 +409,7 @@ defmodule AshA2A.FM.VsmGate do
          }}
 
       status ->
-        {:error,
-         %{
-           code: :canonical_type_forbidden,
-           reason: :canonical_type_forbidden,
-           field: :breaker_pid,
-           value: status
-         }}
+        canonical_refusal(:canonical_type_forbidden, :breaker_pid, status)
     end
   end
 

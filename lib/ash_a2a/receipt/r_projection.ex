@@ -58,6 +58,7 @@ defmodule AshA2A.Receipt.RProjection do
   alias AshA2A.Receipt
 
   @sha40 ~r/\A[0-9a-f]{40}\z/
+  @sha512_hex ~r/\A[0-9a-f]{128}\z/
 
   # No caller override anywhere: the ceiling is a pure function of the
   # receipt's own recorded consequence class.
@@ -114,7 +115,8 @@ defmodule AshA2A.Receipt.RProjection do
   def project(receipt, opts \\ [])
 
   def project(%Receipt{} = receipt, opts) do
-    with {:ok, _report} <- verified_binding(receipt),
+    with :ok <- valid_receipt_shape(receipt),
+         {:ok, _report} <- verified_binding(receipt),
          {:ok, anchors} <- anchors(opts),
          {:ok, work_order_id} <- work_order_id(receipt, opts),
          {:ok, ceiling} <- ceiling(receipt),
@@ -134,6 +136,42 @@ defmodule AshA2A.Receipt.RProjection do
   end
 
   # --- preconditions -----------------------------------------------------------
+
+  defp valid_receipt_shape(%Receipt{
+         receipt_id: receipt_id,
+         execution_id: execution_id,
+         terminal_status: terminal_status
+       }) do
+    cond do
+      is_nil(receipt_id) or not is_binary(external(receipt_id)) ->
+        {:error,
+         %{
+           code: :r_projection_receipt_required,
+           detail: "receipt.receipt_id must be non-nil and projectable to an external string"
+         }}
+
+      is_nil(execution_id) ->
+        {:error,
+         %{
+           code: :r_projection_receipt_required,
+           detail: "receipt.execution_id must be non-nil"
+         }}
+
+      terminal_status not in [nil | Receipt.terminal_statuses()] ->
+        {:error,
+         %{
+           code: :r_projection_receipt_required,
+           detail: %{
+             reason: "receipt.terminal_status is invalid",
+             observed: terminal_status,
+             allowed: [nil | Receipt.terminal_statuses()]
+           }
+         }}
+
+      true ->
+        :ok
+    end
+  end
 
   defp verified_binding(receipt) do
     case Receipt.Binding.verify(receipt) do
@@ -230,7 +268,8 @@ defmodule AshA2A.Receipt.RProjection do
      %{
        code: :r_projection_standing_not_durable,
        detail:
-         "terminal #{inspect(ts)} at standing #{inspect(standing)}: ALIVE/exit-0 requires " <>
+         "terminal #{inspect(ts, limit: 5, printable_limit: 64)} " <>
+           "at standing #{inspect(standing, limit: 5, printable_limit: 64)}: ALIVE/exit-0 requires " <>
            "receipt.standing == :durable (CommandBus over a store whose durable?/0 is true)"
      }}
   end
@@ -246,7 +285,7 @@ defmodule AshA2A.Receipt.RProjection do
       "authority" => authority(receipt, ceiling),
       "origin_authority" => origin_authority(receipt, ceiling),
       "provider" => provider(ceiling, opts),
-      "provider_execution_id" => Identity.external(receipt.execution_id),
+      "provider_execution_id" => external(receipt.execution_id),
       "consequence" => consequence(receipt, ceiling),
       "replay" => replay(receipt, anchors),
       "standing" => standing(receipt, anchors),
@@ -271,8 +310,11 @@ defmodule AshA2A.Receipt.RProjection do
 
   defp graph_hash(_receipt), do: nil
 
-  defp subject_digest(%Receipt{input_digest: "sha256:" <> hex}) when is_binary(hex),
-    do: %{"algorithm" => "sha256", "value" => hex}
+  defp subject_digest(%Receipt{input_digest: "sha512:" <> hex}) when byte_size(hex) == 128 do
+    if Regex.match?(@sha512_hex, hex),
+      do: %{"algorithm" => "sha512", "value" => hex},
+      else: nil
+  end
 
   defp subject_digest(_receipt), do: nil
 
@@ -385,6 +427,8 @@ defmodule AshA2A.Receipt.RProjection do
   defp standing_value(%Receipt{terminal_status: ts}) when ts in [:executed, :reconciled],
     do: {"ALIVE", nil}
 
+  defp standing_value(%Receipt{}), do: {"UNKNOWN", nil}
+
   defp refusal_code(%Receipt{reply: {:error, %{code: code}}}), do: code
   defp refusal_code(_receipt), do: nil
 
@@ -411,25 +455,46 @@ defmodule AshA2A.Receipt.RProjection do
   # the extension object -- is detectable by recompute. No wall-clock field
   # enters the map anywhere, so the same receipt always seals byte-identical.
   defp seal(r_map, %Receipt{} = receipt) do
-    ext =
-      %{
-        "projection_id" => "ash_a2a:r_projection:v1:" <> external(receipt.receipt_id),
-        "input_digest" => receipt.input_digest
-      }
-      |> maybe_put("plan_digest", receipt.plan_digest)
-      |> maybe_put("projection_digest", receipt.projection_digest)
+    with {:ok, input_digest} <- validate_input_digest(receipt.input_digest) do
+      ext =
+        %{
+          "projection_id" => "ash_a2a:r_projection:v1:" <> external(receipt.receipt_id),
+          "input_digest" => input_digest
+        }
+        |> maybe_put("plan_digest", receipt.plan_digest)
+        |> maybe_put("projection_digest", receipt.projection_digest)
 
-    without_self = Map.put(r_map, "provider_ext.ash_a2a", ext)
+      without_self = Map.put(r_map, "provider_ext.ash_a2a", ext)
 
-    case Canonical.digest(without_self) do
-      {:ok, self_digest} ->
-        {:ok,
-         Map.put(without_self, "provider_ext.ash_a2a", Map.put(ext, "self_digest", self_digest))}
+      case Canonical.digest_sha512(without_self) do
+        {:ok, self_digest} ->
+          {:ok,
+           Map.put(without_self, "provider_ext.ash_a2a", Map.put(ext, "self_digest", self_digest))}
 
-      {:error, reason} ->
-        {:error,
-         %{code: :r_projection_binding_unverified, detail: {:self_digest_unavailable, reason}}}
+        {:error, reason} ->
+          {:error,
+           %{code: :r_projection_binding_unverified, detail: {:self_digest_unavailable, reason}}}
+      end
     end
+  end
+
+  defp validate_input_digest("sha512:" <> hex = digest) when byte_size(hex) == 128 do
+    if Regex.match?(@sha512_hex, hex),
+      do: {:ok, digest},
+      else: invalid_input_digest(digest)
+  end
+
+  defp validate_input_digest(observed), do: invalid_input_digest(observed)
+
+  defp invalid_input_digest(observed) do
+    {:error,
+     %{
+       code: :r_projection_receipt_required,
+       detail: %{
+         reason: "receipt.input_digest must be a sha512:<128-hex> digest",
+         observed: observed
+       }
+     }}
   end
 
   @doc false

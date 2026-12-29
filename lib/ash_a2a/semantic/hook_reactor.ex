@@ -328,18 +328,20 @@ defmodule AshA2A.Semantic.HookReactor do
 
             {:ok, state} ->
               {state, routes} = route_all(state, intents)
-              {state, next} = feedback(state, routes)
 
               state =
                 if Enum.any?(routes, &(&1.outcome == :committed)),
                   do: update_result(state, &%{&1 | depth_reached: generation}),
                   else: state
 
-              case next do
-                [] ->
+              case feedback(state, routes) do
+                {:error, state, code} ->
+                  finish(state, :refused, code)
+
+                {:ok, state, []} ->
                   finish(state, :quiescent, nil)
 
-                deltas ->
+                {:ok, state, deltas} ->
                   graph =
                     Enum.reduce(deltas, graph, &RDF.Graph.add(&2, RDF.Graph.triples(&1.graph)))
 
@@ -597,34 +599,50 @@ defmodule AshA2A.Semantic.HookReactor do
   defp feedback(state, routes) do
     case state.cfg.project do
       nil ->
-        {state, []}
+        {:ok, state, []}
 
       project ->
-        deltas =
+        result =
           routes
           |> Enum.filter(&(&1.outcome == :committed))
           |> Enum.sort_by(& &1.intent.intent_id)
-          |> Enum.flat_map(fn route ->
+          |> Enum.reduce_while({:ok, []}, fn route, {:ok, acc} ->
             with {:ok, turtle} <- safe_project(project, route.intent, route.receipt),
                  {:ok, delta} <- Engine.canonical_delta(turtle) do
-              [delta]
+              {:cont, {:ok, [delta | acc]}}
             else
-              _ -> []
+              :none ->
+                {:cont, {:ok, acc}}
+
+              {:error, %{code: code}} ->
+                {:halt, {:error, code}}
+
+              {:error, code} when is_atom(code) ->
+                {:halt, {:error, code}}
             end
           end)
-          |> Enum.uniq_by(& &1.digest)
 
-        {state, deltas}
+        case result do
+          {:ok, deltas} ->
+            {:ok, state, deltas |> Enum.reverse() |> Enum.uniq_by(& &1.digest)}
+
+          {:error, code} ->
+            {:error, state, code}
+        end
     end
   end
 
   defp safe_project(project, intent, receipt) do
     case project.(intent, receipt) do
       {:ok, turtle} when is_binary(turtle) -> {:ok, turtle}
-      _ -> :none
+      :none -> :none
+      {:error, %{code: code}} when is_atom(code) -> {:error, code}
+      _other -> {:error, :hook_projection_invalid}
     end
   rescue
-    _ -> :none
+    _ -> {:error, :hook_projection_invalid}
+  catch
+    _, _ -> {:error, :hook_projection_invalid}
   end
 
   # --- terminal ---------------------------------------------------------------

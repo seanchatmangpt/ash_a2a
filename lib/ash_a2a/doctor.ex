@@ -55,10 +55,10 @@ defmodule AshA2A.Doctor do
 
   # Keys with no safe default that a deployment normally sets.
   @config_keys [
-    {:receipt_binding_key, :warn,
+    {:receipt_binding_key, :config_receipt_binding_key_unset, :warn,
      "receipt binding is refused (:receipt_binding_key_unavailable) until it is set",
      "Set `config :ash_a2a, receipt_binding_key: <32+ random bytes>`, identical on every node."},
-    {:standing_ledger_key, :info,
+    {:standing_ledger_key, :config_standing_ledger_key_unset, :info,
      "the standing ledger key is generated per node at boot, so standing chains do not cross nodes or restarts",
      "Set `config :ash_a2a, standing_ledger_key: <exactly 32 bytes>` on every node."}
   ]
@@ -105,7 +105,7 @@ defmodule AshA2A.Doctor do
   defp domain_resources(domain) do
     Ash.Domain.Info.resources(domain)
   rescue
-    _ -> []
+    _ in [ArgumentError, UndefinedFunctionError, FunctionClauseError] -> []
   end
 
   # `card_identity/1` is nil until the extension's transformer has run.
@@ -243,7 +243,7 @@ defmodule AshA2A.Doctor do
               _ -> nil
             end
           rescue
-            _ -> nil
+            _ in [ArgumentError, UndefinedFunctionError, FunctionClauseError] -> nil
           end
 
         case AshA2A.ConsequenceClass.classify(type) do
@@ -310,8 +310,8 @@ defmodule AshA2A.Doctor do
   end
 
   defp config_findings(ctx) do
-    for {key, severity, effect, fix} <- @config_keys, is_nil(ctx.env.(key)) do
-      finding(severity, :"config_#{key}_unset", ":#{key} is unset: #{effect}.", fix)
+    for {key, code, severity, effect, fix} <- @config_keys, is_nil(ctx.env.(key)) do
+      finding(severity, code, ":#{key} is unset: #{effect}.", fix)
     end
   end
 
