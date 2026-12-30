@@ -22,7 +22,7 @@ name = "graphlaw_host"
 path = "src/main.rs"
 
 [dependencies]
-wasmtime = "=48.0.10"
+wasmtime = "=50.0.5"
 wasmtime-wasi = "=48.0.10"
 # Exact pins matching Cargo.lock / ~/.cargo cache: Runtime B conformance
 # receipts must come from one dependency identity (SC-08).
