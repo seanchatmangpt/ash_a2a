@@ -2,7 +2,7 @@ defmodule AshA2A.Cgap.Bridge do
   @moduledoc """
   Verification bridge integrating `~/cgap` contracts into `AshA2A`:
 
-  - `pccf-verifier-wasm`: 736-byte PCCf hot-path envelope (64 B LE header + 672 B Bulletproof)
+  - `pccf-v2`: 768-byte PCCf v2 hot-path envelope (704 B body + 64 B SHA-512 tail; retired 736-byte `PCCF0001` refused fail-closed with `0xE607`)
   - `cgap-p28`: 80-byte P28 license attestation wire codec, transpile transform, and opaque spoliation check
   - `cgap-receipt`: forensic receipt header rendering, verification, and release-profile enforcement
   - `cgap-mcp`: MCP JSON-RPC 2.0 bounded-line and `echo` tool wire-shm payload contracts
@@ -27,6 +27,8 @@ defmodule AshA2A.Cgap.Bridge do
   @pccf_v2_body_len 704
   @pccf_v2_digest_len 64
   @err_pccf_v2_conservation_mismatch 0xE607
+  @retired_pccf_v1_msg "retired 736-byte PCCF0001 rejected; 768-byte PccfV2 required"
+  @pccf_magic "PCCF0001"
 
   @doc """
   Returns the path to the vendored `pccf_verifier_wasm.wasm` binary inside
@@ -54,8 +56,8 @@ defmodule AshA2A.Cgap.Bridge do
   end
 
   @doc """
-  Queries the pinned PCCf envelope length (`736`) directly from the vendored
-  `pccf_verifier_wasm.wasm` module loaded from `:code.priv_dir(:ash_a2a)`.
+  Queries the vendored `pccf_verifier_wasm.wasm` module for its envelope length.
+  Refuses legacy non-768-byte (`736 B` `PCCF0001`) modules fail-closed with `0xE607`.
   """
   @spec pccf_wasm_len() :: {:ok, non_neg_integer()} | {:error, term()}
   def pccf_wasm_len do
@@ -72,8 +74,14 @@ defmodule AshA2A.Cgap.Bridge do
          {:ok, pid} <- Wasmex.start_link(%{bytes: bytes, imports: pccf_wasm_imports()}) do
       try do
         case Wasmex.call_function(pid, export, []) do
-          {:ok, [len]} -> {:ok, len}
-          other -> {:error, other}
+          {:ok, [@pccf_v2_len]} ->
+            {:ok, @pccf_v2_len}
+
+          {:ok, [_legacy_len]} ->
+            {:error, {:refusal, @err_pccf_v2_conservation_mismatch, @retired_pccf_v1_msg}}
+
+          other ->
+            {:error, other}
         end
       after
         GenServer.stop(pid)
@@ -85,78 +93,33 @@ defmodule AshA2A.Cgap.Bridge do
   end
 
   @doc """
-  Seals a 736-byte PCCf envelope using the vendored `pccf_verifier_wasm.wasm`
-  (`sealPccfEnvelope`), writing `PCCF0001` magic at bytes `56..64` and the
-  canonical BLAKE3 digest (`pccf-envelope-v1`) at bytes `24..56`.
+  Retired 736-byte `PCCF0001` sealing path. Always fails closed with `0xE607`;
+  use 768-byte SHA-512 `PccfV2` envelopes verified via `verify_pccf_v2_envelope/1`.
   """
   @spec seal_pccf_wasm(binary()) :: {:ok, binary()} | {:error, term()}
   def seal_pccf_wasm(bytes) when is_binary(bytes) do
-    with {:ok, export} <- find_pccf_wasm_export("sealPccfEnvelope"),
-         {:ok, pid} <- load_pccf_wasm() do
-      try do
-        with {:ok, memory} <- Wasmex.memory(pid),
-             {:ok, store} <- Wasmex.store(pid),
-             {:ok, [in_ptr]} <-
-               Wasmex.call_function(pid, "__wbindgen_malloc", [byte_size(bytes), 1]),
-             {:ok, [ret_ptr]} <- Wasmex.call_function(pid, "__wbindgen_malloc", [32, 4]),
-             :ok <- Wasmex.Memory.write_binary(store, memory, in_ptr, bytes),
-             {:ok, []} <- Wasmex.call_function(pid, export, [ret_ptr, in_ptr, byte_size(bytes)]) do
-          <<out_ptr::little-32, out_len::little-32, _err_ref::little-32, is_err::little-32>> =
-            Wasmex.Memory.read_binary(store, memory, ret_ptr, 16)
-
-          if is_err == 0 do
-            {:ok, Wasmex.Memory.read_binary(store, memory, out_ptr, out_len)}
-          else
-            {:error, :pccf_wasm_refused}
-          end
-        end
-      after
-        GenServer.stop(pid)
-      end
-    end
+    {:error, {:refusal, @err_pccf_v2_conservation_mismatch, @retired_pccf_v1_msg}}
   end
 
   @doc """
-  Verifies a 736-byte PCCf envelope using the vendored `pccf_verifier_wasm.wasm`
-  (`verifyPccfEnvelope`), checking exact length (736), `PCCF0001` magic, and
-  canonical BLAKE3 digest. Returns `:ok` (`ALIVE`) or `{:error, :refused}` (`REFUSED`).
+  Verifies a 768-byte SHA-512 `PccfV2` envelope (`verify_pccf_v2_envelope/1`),
+  failing closed with `{:error, {:refusal, 0xE607, ...}}` on retired 736-byte
+  `PCCF0001` envelopes or any non-768-byte / digest-mismatched input.
   """
   @spec verify_pccf_wasm(binary()) :: :ok | {:error, :refused | term()}
   def verify_pccf_wasm(bytes) when is_binary(bytes) do
-    with {:ok, export} <- find_pccf_wasm_export("verifyPccfEnvelope"),
-         {:ok, pid} <- load_pccf_wasm() do
-      try do
-        with {:ok, memory} <- Wasmex.memory(pid),
-             {:ok, store} <- Wasmex.store(pid),
-             {:ok, [in_ptr]} <-
-               Wasmex.call_function(pid, "__wbindgen_malloc", [byte_size(bytes), 1]),
-             {:ok, [ret_ptr]} <- Wasmex.call_function(pid, "__wbindgen_malloc", [32, 4]),
-             :ok <- Wasmex.Memory.write_binary(store, memory, in_ptr, bytes),
-             {:ok, []} <- Wasmex.call_function(pid, export, [ret_ptr, in_ptr, byte_size(bytes)]) do
-          <<_err_ref::little-32, is_err::little-32>> =
-            Wasmex.Memory.read_binary(store, memory, ret_ptr, 8)
+    cond do
+      byte_size(bytes) == @pccf_len ->
+        {:error, {:refusal, @err_pccf_v2_conservation_mismatch, @retired_pccf_v1_msg}}
 
-          if is_err == 0, do: :ok, else: {:error, :refused}
+      match?(<<_::binary-size(56), @pccf_magic::binary, _::binary>>, bytes) ->
+        {:error, {:refusal, @err_pccf_v2_conservation_mismatch, @retired_pccf_v1_msg}}
+
+      true ->
+        case verify_pccf_v2_envelope(bytes) do
+          {:ok, _view} -> :ok
+          {:error, _reason} = err -> err
         end
-      after
-        GenServer.stop(pid)
-      end
-    end
-  end
-
-  defp find_pccf_wasm_export(prefix) do
-    with {:ok, bytes} <- File.read(pccf_wasm_path()),
-         {:ok, store} <- Wasmex.Store.new(),
-         {:ok, mod} <- Wasmex.Module.compile(store, bytes),
-         export when is_binary(export) <-
-           mod
-           |> Wasmex.Module.exports()
-           |> Map.keys()
-           |> Enum.find(&String.starts_with?(&1, prefix)) do
-      {:ok, export}
-    else
-      nil -> {:error, {:pccf_export_not_found, prefix}}
-      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -267,10 +230,8 @@ defmodule AshA2A.Cgap.Bridge do
   end
 
   # ---------------------------------------------------------------------------
-  # 1. pccf-verifier-wasm (736B envelope)
+  # 1. pccf-verifier (768B PccfV2 / retired 736B PCCF0001)
   # ---------------------------------------------------------------------------
-
-  @pccf_magic "PCCF0001"
 
   @doc """
   Verifies a 736-byte PCCf hot-path envelope and returns its parsed `PccfView` map.

@@ -10,71 +10,121 @@ defmodule AshA2a.Verifiers.VerifyActionBinding do
   alias Spark.Dsl.Extension
   alias Spark.Error.DslError
 
+  @pplan_extensions [AshPPlan.Dsl.PPlan, AshPPlan.Workflow.Dsl, AshPplan.Dsl]
+
   @impl true
   def verify(dsl_state) do
-    module = Extension.get_persisted(dsl_state, :module)
-    skills = Extension.get_entities(dsl_state, [:a2a])
-    transports = Extension.get_entities(dsl_state, [:a2a, :transports])
-    extensions = Extension.get_persisted(dsl_state, :extensions, [])
+    if foundry_enabled?(dsl_state) do
+      module = Extension.get_persisted(dsl_state, :module)
 
-    with :ok <- verify_pplan_extension(module, extensions),
-         :ok <- verify_transports(module, transports),
-         :ok <- verify_unique_skill_ids(module, skills),
-         :ok <- verify_skill_actions(module, dsl_state, skills) do
+      if Extension.get_persisted(dsl_state, :ash_a2a_subject_kind) == :domain do
+        {:error,
+         DslError.exception(
+           module: module,
+           path: [:agent_card, :enforce_aaif_foundry?],
+           message: "0xE847: enforce_aaif_foundry? requires an Ash.Resource subject."
+         )}
+      else
+        skills = Extension.get_entities(dsl_state, [:a2a])
+        extensions = Extension.get_persisted(dsl_state, :extensions, [])
+
+        with :ok <- verify_pplan_extension(module, extensions),
+             :ok <- verify_transports(module, dsl_state),
+             :ok <- verify_unique_skill_ids(module, skills),
+             :ok <- verify_skill_actions(module, dsl_state, skills) do
+          :ok
+        end
+      end
+    else
       :ok
     end
   end
 
+  defp foundry_enabled?(dsl_state) do
+    if is_map(dsl_state) and Map.has_key?(dsl_state, [:a2a, :agent_card]) do
+      Extension.get_opt(dsl_state, [:a2a, :agent_card], :enforce_aaif_foundry?, true) == true
+    else
+      Extension.get_opt(dsl_state, [:agent_card], :enforce_aaif_foundry?, false) == true
+    end
+  end
+
   defp verify_pplan_extension(module, extensions) do
-    if AshPplan.Dsl in extensions do
+    if Enum.any?(@pplan_extensions, &(&1 in extensions)) do
       :ok
     else
       {:error,
        DslError.exception(
          module: module,
          path: [:extensions],
-         message: "0xE847: AshA2a resources require AshPplan.Dsl for durable async dispatch."
+         message:
+           "0xE847: AshA2a resources require AshPPlan.Dsl.PPlan or AshPPlan.Workflow.Dsl for durable async dispatch."
        )}
     end
   end
 
-  defp verify_transports(module, []) do
-    {:error,
-     DslError.exception(
-       module: module,
-       path: [:a2a, :transports],
-       message: "0xE845: Agent card requires at least one A2A v1.0 transport binding."
-     )}
-  end
+  defp verify_transports(module, dsl_state) do
+    synthetic_transports = Extension.get_entities(dsl_state, [:a2a, :transports])
+    entity_transports = Extension.get_entities(dsl_state, [:transports])
+    section_version = Extension.get_opt(dsl_state, [:transports], :protocol_version, nil)
 
-  defp verify_transports(module, transports) do
-    Enum.reduce_while(transports, :ok, fn transport, :ok ->
-      if Map.get(transport, :protocol_version) == "1.0" do
-        {:cont, :ok}
-      else
-        {:halt,
-         {:error,
-          DslError.exception(
-            module: module,
-            path: [:a2a, :transports],
-            message: "0xE845: All A2A transport bindings must pin protocol_version \"1.0\"."
-          )}}
-      end
-    end)
+    transports =
+      synthetic_transports ++
+        entity_transports ++
+        if(is_nil(section_version), do: [], else: [%{protocol_version: section_version}])
+
+    case transports do
+      [] ->
+        {:error,
+         DslError.exception(
+           module: module,
+           path: [:transports],
+           message: "0xE845: Agent card requires at least one A2A v1.0 transport binding."
+         )}
+
+      list ->
+        Enum.reduce_while(list, :ok, fn transport, :ok ->
+          if is_map(transport) and Map.get(transport, :protocol_version) == "1.0" do
+            {:cont, :ok}
+          else
+            {:halt,
+             {:error,
+              DslError.exception(
+                module: module,
+                path: [:transports],
+                message:
+                  "0xE845: All A2A transport bindings must pin protocol_version \"1.0\"."
+              )}}
+          end
+        end)
+    end
   end
 
   defp verify_unique_skill_ids(module, skills) do
-    ids = Enum.map(skills, & &1.id)
+    ids =
+      Enum.map(skills, fn
+        skill when is_map(skill) -> Map.get(skill, :id)
+        _ -> nil
+      end)
 
-    if length(ids) == length(Enum.uniq(ids)) do
-      :ok
-    else
-      {:error,
-       DslError.exception(
-         module: module,
-         path: [:a2a],
-         message: "0xE845: Duplicate A2A skill ID detected."
-       )}
+    cond do
+      Enum.any?(ids, &(not is_binary(&1) or String.trim(&1) == "")) ->
+        {:error,
+         DslError.exception(
+           module: module,
+           path: [:a2a],
+           message: "0xE845: Every A2A skill requires a non-empty binary skill ID."
+         )}
+
+      length(ids) != length(Enum.uniq(ids)) ->
+        {:error,
+         DslError.exception(
+           module: module,
+           path: [:a2a],
+           message: "0xE845: Duplicate A2A skill ID detected."
+         )}
+
+      true ->
+        :ok
     end
   end
 
@@ -125,9 +175,25 @@ defmodule AshA2a.Verifiers.VerifyActionBinding do
     end
   end
 
-  defp has_required_cas_epoch?(%{arguments: arguments}) do
-    Enum.any?(arguments, fn arg ->
-      arg.name == :cas_epoch and arg.type == :integer and arg.allow_nil? == false
+  defp verify_single_action(module, _dsl_state, _invalid) do
+    {:error,
+     DslError.exception(
+       module: module,
+       path: [:a2a, :skill],
+       message: "0xE847: Malformed skill entity missing required action/dispatch/graph_out fields."
+     )}
+  end
+
+  defp has_required_cas_epoch?(%{arguments: arguments}) when is_list(arguments) do
+    Enum.any?(arguments, fn
+      %{name: :cas_epoch, type: type, allow_nil?: false}
+      when type in [:integer, Ash.Type.Integer] ->
+        true
+
+      _ ->
+        false
     end)
   end
+
+  defp has_required_cas_epoch?(_invalid), do: false
 end

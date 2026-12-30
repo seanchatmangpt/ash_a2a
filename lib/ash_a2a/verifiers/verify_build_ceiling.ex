@@ -14,15 +14,27 @@ defmodule AshA2a.Verifiers.VerifyBuildCeiling do
 
   @impl true
   def verify(dsl_state) do
-    module = Extension.get_persisted(dsl_state, :module)
-    skills = Extension.get_entities(dsl_state, [:a2a])
+    if foundry_enabled?(dsl_state) do
+      module = Extension.get_persisted(dsl_state, :module)
+      skills = Extension.get_entities(dsl_state, [:a2a])
 
-    Enum.reduce_while(skills, :ok, fn skill, :ok ->
-      case verify_skill_ceiling(module, skill) do
-        :ok -> {:cont, :ok}
-        {:error, _} = error -> {:halt, error}
-      end
-    end)
+      Enum.reduce_while(skills, :ok, fn skill, :ok ->
+        case verify_skill_ceiling(module, skill) do
+          :ok -> {:cont, :ok}
+          {:error, _} = error -> {:halt, error}
+        end
+      end)
+    else
+      :ok
+    end
+  end
+
+  defp foundry_enabled?(dsl_state) do
+    if is_map(dsl_state) and Map.has_key?(dsl_state, [:a2a, :agent_card]) do
+      Extension.get_opt(dsl_state, [:a2a, :agent_card], :enforce_aaif_foundry?, true) == true
+    else
+      Extension.get_opt(dsl_state, [:agent_card], :enforce_aaif_foundry?, false) == true
+    end
   end
 
   defp verify_skill_ceiling(module, skill) do
@@ -64,17 +76,37 @@ defmodule AshA2a.Verifiers.VerifyBuildCeiling do
     end
   end
 
-  defp check_scope(module, %{name: name, odrl_scope: scope})
-       when is_binary(scope) and byte_size(scope) > 0 do
-    if String.contains?(scope, "*") do
-      {:error,
-       DslError.exception(
-         module: module,
-         path: [:a2a, :skill, name, :odrl_scope],
-         message: "0xE846: Wildcard ODRL scopes are forbidden."
-       )}
-    else
-      :ok
+  defp check_ceiling(module, _invalid) do
+    {:error,
+     DslError.exception(
+       module: module,
+       path: [:a2a, :skill],
+       message: "0xE54B: Malformed skill entity missing required wave/build_ceiling fields."
+     )}
+  end
+
+  defp check_scope(module, %{name: name, odrl_scope: scope}) when is_binary(scope) do
+    downcased = String.downcase(scope)
+
+    cond do
+      String.trim(scope) == "" ->
+        {:error,
+         DslError.exception(
+           module: module,
+           path: [:a2a, :skill, name, :odrl_scope],
+           message: "0xE846: Every skill requires an explicit ODRL 2.2 scope."
+         )}
+
+      String.contains?(downcased, ["*", "%2a", "＊"]) ->
+        {:error,
+         DslError.exception(
+           module: module,
+           path: [:a2a, :skill, name, :odrl_scope],
+           message: "0xE846: Wildcard ODRL scopes are forbidden."
+         )}
+
+      true ->
+        :ok
     end
   end
 

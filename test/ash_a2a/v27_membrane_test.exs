@@ -5,7 +5,12 @@
 defmodule AshA2A.V27MembraneTest do
   use ExUnit.Case, async: true
 
+  import Bitwise
+
+  alias AshA2A.Cgap.Bridge
   alias AshA2A.V27Membrane
+
+  @retired_msg "retired 736-byte PCCF0001 rejected; 768-byte PccfV2 required"
 
   defp sample_ni_key(tag) do
     "ni:///sha-512;" <> Base.url_encode64(:crypto.hash(:sha512, tag), padding: false)
@@ -419,6 +424,67 @@ defmodule AshA2A.V27MembraneTest do
                  valid_v27_envelope(%{method: "notifications/progress"}),
                  %{}
                )
+    end
+  end
+
+  describe "AshA2A.Cgap.Bridge 768-byte PccfV2 & retired 736-byte 0xE607 refusal" do
+    defp valid_pccf_v2(seed \\ 0x42) do
+      body = :binary.copy(<<seed>>, 704)
+      digest = :crypto.hash(:sha512, body)
+      {body, digest, body <> digest}
+    end
+
+    defp retired_736_pccf_v1 do
+      {:ok, bytes} =
+        Bridge.encode_pccf_envelope(%{
+          marking_le: 1,
+          aid_slot: :binary.copy(<<0x11>>, 16),
+          epoch_anchor_digest: :binary.copy(<<0x22>>, 32),
+          epoch_gamma: "PCCF0001",
+          bulletproof: :binary.copy(<<0x33>>, 672)
+        })
+
+      assert byte_size(bytes) == 736
+      bytes
+    end
+
+    test "positive control: accepts valid 768-byte PccfV2 envelope in verify_pccf_v2_envelope/1 and verify_pccf_wasm/1" do
+      {body, digest, envelope} = valid_pccf_v2()
+      assert byte_size(envelope) == 768
+
+      assert {:ok, %{body: ^body, digest: ^digest, byte_length: 768}} =
+               Bridge.verify_pccf_v2_envelope(envelope)
+
+      assert :ok == Bridge.verify_pccf_wasm(envelope)
+    end
+
+    test "RED WITNESS: rejects retired 736-byte PCCF0001 envelope fail-closed with 0xE607" do
+      legacy = retired_736_pccf_v1()
+
+      assert {:error, {:refusal, 0xE607, @retired_msg}} = Bridge.verify_pccf_wasm(legacy)
+      assert {:error, {:refusal, 0xE607, :pccf_v2_length_mismatch}} = Bridge.verify_pccf_v2_envelope(legacy)
+      assert {:error, {:refusal, 0xE607, @retired_msg}} = Bridge.seal_pccf_wasm(legacy)
+    end
+
+    test "RED WITNESS: pccf_wasm_len/0 refuses legacy 736-byte wasm module with 0xE607" do
+      assert {:error, {:refusal, 0xE607, @retired_msg}} = Bridge.pccf_wasm_len()
+    end
+
+    test "RED WITNESS: rejects 1-bit flip in 768-byte PccfV2 envelope and off-by-one lengths with 0xE607" do
+      {_body, _digest, <<first_byte, rest::binary>>} = valid_pccf_v2()
+      flipped_body = <<bxor(first_byte, 1), rest::binary>>
+
+      assert {:error, {:refusal, 0xE607, :pccf_v2_digest_mismatch}} =
+               Bridge.verify_pccf_v2_envelope(flipped_body)
+
+      assert {:error, {:refusal, 0xE607, :pccf_v2_digest_mismatch}} =
+               Bridge.verify_pccf_wasm(flipped_body)
+
+      assert {:error, {:refusal, 0xE607, :pccf_v2_length_mismatch}} =
+               Bridge.verify_pccf_wasm(:binary.copy(<<0>>, 767))
+
+      assert {:error, {:refusal, 0xE607, :pccf_v2_length_mismatch}} =
+               Bridge.verify_pccf_wasm(:binary.copy(<<0>>, 769))
     end
   end
 end

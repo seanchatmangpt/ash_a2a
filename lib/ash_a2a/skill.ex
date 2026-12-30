@@ -101,7 +101,15 @@ defmodule AshA2A.Skill do
           idempotent?: boolean(),
           supports_input_required?: boolean() | :auto,
           untrusted_content?: boolean() | nil,
-          reply: :task | :message
+          reply: :task | :message,
+          wave: integer() | nil,
+          graph_in: atom() | nil,
+          graph_out: atom() | nil,
+          build_ceiling: term(),
+          odrl_scope: String.t() | nil,
+          require_manual_push_ack: boolean(),
+          refusals: [integer()] | nil,
+          dispatch: atom() | nil
         }
 
   defstruct [
@@ -120,6 +128,14 @@ defmodule AshA2A.Skill do
     :output_modes,
     :security_requirements,
     :untrusted_content?,
+    :wave,
+    :graph_in,
+    :graph_out,
+    :build_ceiling,
+    :odrl_scope,
+    :refusals,
+    :dispatch,
+    require_manual_push_ack: false,
     idempotent?: false,
     supports_input_required?: :auto,
     streaming?: false,

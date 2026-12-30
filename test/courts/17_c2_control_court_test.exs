@@ -1002,4 +1002,147 @@ defmodule AshA2A.Courts.C17C2ControlCourtTest do
                {:error, :actuator_transport_refused}
     end
   end
+
+  # ---------------------------------------------------------------- Actuation.Engine & Adapter.Noop SHA-512 ABI v2
+
+  describe "Actuation.Engine and Adapter.Noop ABI v2 SHA-512 receipts" do
+    alias AshA2A.Actuation.{Adapter, Engine, Ticket}
+    alias AshA2A.Attestation.Key
+
+    defp mint_test_ticket(overrides \\ %{}) do
+      fields =
+        Map.merge(
+          %{
+            action_iri: "urn:ash_a2a:court:17:actuate",
+            payload: %{target: "ledger", cents: 500},
+            issued_by: "did:example:principal-17",
+            correlation: %{run_id: "c17-run", step_ref: 1}
+          },
+          overrides
+        )
+
+      Ticket.Mint.ticket(fields, issued_at: 1_700_000_000)
+    end
+
+    defp attested_context(nonce) do
+      now = 1_700_000_100
+      key = Key.generate()
+      token = Key.sign(%{"nonce" => nonce, "issued_at" => now}, key)
+      {%{attestation: {token, nonce}}, [key: key, now: now]}
+    end
+
+    test "Engine.settle/3 records a 135-char ABI v2 sha512: receipt_digest (never sha256)" do
+      ticket = mint_test_ticket()
+      receipt = %{status: "settled", amount_cents: 500}
+
+      assert {:ok, ledger} = Engine.settle(%{}, ticket, receipt)
+      assert {:ok, %Engine.Settlement{} = record} = Engine.settlement(ledger, ticket)
+
+      assert byte_size(record.receipt_digest) == 135
+      assert String.starts_with?(record.receipt_digest, "sha512:")
+      assert Regex.match?(~r/\Asha512:[0-9a-f]{128}\z/, record.receipt_digest)
+      assert Engine.valid_receipt_digest?(record.receipt_digest)
+      assert Engine.verify_receipt_digest(record) == :ok
+
+      expected =
+        "sha512:" <>
+          (receipt
+           |> :erlang.term_to_binary([:deterministic])
+           |> then(&:crypto.hash(:sha512, &1))
+           |> Base.encode16(case: :lower))
+
+      assert record.receipt_digest == expected
+      assert Engine.settle(ledger, ticket, receipt) == {:refused, :already_settled}
+    end
+
+    test "Adapter.Noop.execute/2 and Engine.submit/3 emit and settle 135-char ABI v2 sha512: digests" do
+      ticket = mint_test_ticket()
+      nonce = "c17-actuation-nonce-1"
+
+      assert {:ok, %{adapter: Adapter.Noop, receipt_digest: noop_digest, settled: false}} =
+               Adapter.Noop.execute(ticket, %{adapter_nonce: nonce})
+
+      assert byte_size(noop_digest) == 135
+      assert Regex.match?(~r/\Asha512:[0-9a-f]{128}\z/, noop_digest)
+      assert Engine.valid_receipt_digest?(noop_digest)
+
+      {actor_ctx, att_opts} = attested_context(nonce)
+
+      assert {:ok, submitted_receipt, ledger} =
+               Engine.submit(ticket, actor_ctx,
+                 adapter: Adapter.Noop,
+                 attestation_opts: att_opts,
+                 authorizer: fn _t, _ctx -> {:ok, %{role: :court_17}} end
+               )
+
+      assert byte_size(submitted_receipt.receipt_digest) == 135
+      assert Regex.match?(~r/\Asha512:[0-9a-f]{128}\z/, submitted_receipt.receipt_digest)
+      assert {:ok, %Engine.Settlement{} = record} = Engine.settlement(ledger, ticket)
+      assert byte_size(record.receipt_digest) == 135
+      assert Regex.match?(~r/\Asha512:[0-9a-f]{128}\z/, record.receipt_digest)
+      assert Engine.verify_receipt_digest(record) == :ok
+    end
+
+    test "RED WITNESS: tampered ticket is refused fail-closed in settle/3 and submit/3" do
+      ticket = mint_test_ticket()
+      tampered = %{ticket | payload: %{target: "ledger", cents: 999_999}}
+      {actor_ctx, att_opts} = attested_context("c17-tamper-nonce")
+
+      assert Engine.settle(%{}, tampered, %{status: "settled"}) == {:refused, :tampered_ticket}
+
+      assert Engine.submit(tampered, actor_ctx,
+               adapter: Adapter.Noop,
+               attestation_opts: att_opts,
+               authorizer: fn _t, _ctx -> {:ok, %{role: :court_17}} end
+             ) == {:refused, :tampered_ticket}
+    end
+
+    test "RED WITNESS: non-SHA-512, legacy SHA-256, and tampered receipt digests are refused fail-closed" do
+      ticket = mint_test_ticket()
+      sha256_raw = :crypto.hash(:sha256, "receipt") |> Base.encode16(case: :lower)
+      {actor_ctx, att_opts} = attested_context("c17-bad-digest-nonce")
+
+      bad_digests = [
+        sha256_raw,
+        "sha256:" <> sha256_raw,
+        "sha384:" <> String.duplicate("a", 96),
+        "sha512:" <> sha256_raw,
+        "sha512:" <> String.duplicate("A", 128),
+        "sha512:" <> String.duplicate("z", 128),
+        nil,
+        123
+      ]
+
+      for bad <- bad_digests do
+        refute Engine.valid_receipt_digest?(bad), inspect(bad)
+        assert Engine.verify_receipt_digest(bad) == {:refused, :invalid_receipt_digest}
+
+        assert Engine.settle(%{}, ticket, %{receipt_digest: bad}) ==
+                 {:refused, :invalid_receipt_digest}
+
+        assert Engine.settle(%{}, ticket, %{"receipt_digest" => bad}) ==
+                 {:refused, :invalid_receipt_digest}
+
+        assert Engine.submit(ticket, actor_ctx,
+                 adapter: fn _t, _ctx -> {:ok, %{receipt_digest: bad}} end,
+                 attestation_opts: att_opts,
+                 authorizer: fn _t, _ctx -> {:ok, %{role: :court_17}} end
+               ) == {:refused, {:settlement_failed, :invalid_receipt_digest, :effect_ran}}
+      end
+
+      assert {:ok, ledger} = Engine.settle(%{}, ticket, %{status: "settled"})
+      assert {:ok, %Engine.Settlement{} = record} = Engine.settlement(ledger, ticket)
+
+      mutated_digest =
+        if String.ends_with?(record.receipt_digest, "0"),
+          do: String.slice(record.receipt_digest, 0, 134) <> "1",
+          else: String.slice(record.receipt_digest, 0, 134) <> "0"
+
+      assert Engine.verify_receipt_digest(%{record | receipt_digest: sha256_raw}) ==
+               {:refused, :invalid_receipt_digest}
+
+      assert Engine.verify_receipt_digest(%{record | receipt_digest: mutated_digest}) ==
+               {:refused, :invalid_receipt_digest}
+    end
+  end
 end

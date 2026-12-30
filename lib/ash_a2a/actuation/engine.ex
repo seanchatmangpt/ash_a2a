@@ -55,6 +55,7 @@ defmodule AshA2A.Actuation.Engine do
   alias AshA2A.Actuation.Ticket
   alias AshA2A.Attestation.Gate
   alias AshA2A.Authority.PEP
+  alias AshA2A.V27Membrane
 
   require Logger
 
@@ -88,10 +89,12 @@ defmodule AshA2A.Actuation.Engine do
            | {:unauthorized, term()}
            | :already_settled
            | :replayed_nonce
+           | :invalid_receipt_digest
            | :stale
            | :clock_skew
            | :malformed_token
            | {:invalid_option, atom()}
+           | {:v27_membrane, map()}
            | {:adapter_error, term()}
            | {:settlement_failed, term(), :effect_ran}
            | term()}
@@ -149,8 +152,16 @@ defmodule AshA2A.Actuation.Engine do
     * `:authorizer` — `(ticket, actor_context) -> {:ok, grant}`; default
       `&deny_all/2`. `actor_context` carries `:attestation_claims`.
     * `:ledger` — settlement ledger map (default `%{}`)
+    * `:v27_envelope` — optional `AshA2A.V27Membrane` envelope map. When
+      present, `V27Membrane.admit_v27_envelope/2` runs fail-closed before
+      authorization and dispatch, attaching `:v27_receipt` and `:v27_state`
+      to the adapter `ctx`.
+    * `:v27_state` — optional membrane state map threaded into
+      `V27Membrane.admit_v27_envelope/2` when `:v27_envelope` is provided
+      (default `%{}`).
 
-  The adapter ctx is `%{actor_context:, grant:, attestation_claims:, ticket_id:}`.
+  The adapter ctx is `%{actor_context:, grant:, attestation_claims:, ticket_id:}`
+  (plus `:v27_receipt` and `:v27_state` when `:v27_envelope` is admitted).
   Returns `{:ok, receipt, ledger'}` or a typed `{:refused, reason}`.
   Failed submissions never touch the ledger.
   """
@@ -166,14 +177,17 @@ defmodule AshA2A.Actuation.Engine do
          :ok <- integrity(ticket),
          {:ok, claims, nonce} <- attestation(actor_context, attestation_opts),
          :ok <- fresh_nonce(ledger, nonce),
+         {:ok, v27_ctx} <- check_v27_membrane(opts),
          auth_ctx = Map.put(actor_context, :attestation_claims, claims),
          {:ok, grant} <- authorize(authorizer, ticket, auth_ctx) do
-      ctx = %{
-        actor_context: actor_context,
-        grant: grant,
-        attestation_claims: claims,
-        ticket_id: ticket.id
-      }
+      ctx =
+        %{
+          actor_context: actor_context,
+          grant: grant,
+          attestation_claims: claims,
+          ticket_id: ticket.id
+        }
+        |> Map.merge(v27_ctx)
 
       dispatch_and_settle(adapter, ticket, ctx, ledger, nonce)
     end
@@ -189,7 +203,8 @@ defmodule AshA2A.Actuation.Engine do
   caller compatibility and records `nonce: nil` (no nonce-replay binding).
   """
   @spec settle(ledger(), Ticket.t(), map()) ::
-          {:ok, ledger()} | {:refused, :already_settled | :tampered_ticket}
+          {:ok, ledger()}
+          | {:refused, :already_settled | :tampered_ticket | :invalid_receipt_digest}
   def settle(ledger, %Ticket{} = ticket, receipt) when is_map(ledger) and is_map(receipt) do
     with :ok <- integrity(ticket), do: do_settle(ledger, ticket, receipt, nil)
   end
@@ -203,6 +218,48 @@ defmodule AshA2A.Actuation.Engine do
     end
   end
 
+  @sha512_digest_regex ~r/\Asha512:[0-9a-f]{128}\z/
+
+  @doc """
+  Returns `true` when `digest` is a 135-character ABI v2 `"sha512:"` digest
+  (7-char prefix plus 128 lowercase hex characters).
+  """
+  @spec valid_receipt_digest?(term()) :: boolean()
+  def valid_receipt_digest?(digest) when is_binary(digest) do
+    byte_size(digest) == 135 and Regex.match?(@sha512_digest_regex, digest)
+  end
+
+  def valid_receipt_digest?(_), do: false
+
+  @doc """
+  Verifies fail-closed that a receipt digest, receipt map (if carrying an
+  embedded `:receipt_digest` or `"receipt_digest"`), or `%Settlement{}` uses a
+  valid 135-char ABI v2 `"sha512:"` digest matching the canonical receipt.
+  """
+  @spec verify_receipt_digest(Settlement.t() | map() | term()) ::
+          :ok | {:refused, :invalid_receipt_digest}
+  def verify_receipt_digest(%Settlement{receipt: receipt, receipt_digest: digest}) do
+    expected = receipt_digest(receipt)
+
+    if valid_receipt_digest?(digest) and
+         :crypto.hash_equals(expected, digest) and
+         verify_embedded_receipt_digest(receipt) == :ok do
+      :ok
+    else
+      {:refused, :invalid_receipt_digest}
+    end
+  end
+
+  def verify_receipt_digest(receipt) when is_map(receipt) do
+    verify_embedded_receipt_digest(receipt)
+  end
+
+  def verify_receipt_digest(digest) when is_binary(digest) do
+    if valid_receipt_digest?(digest), do: :ok, else: {:refused, :invalid_receipt_digest}
+  end
+
+  def verify_receipt_digest(_), do: {:refused, :invalid_receipt_digest}
+
   # -- internals ---------------------------------------------------------
 
   defp dispatch_and_settle(adapter, ticket, ctx, ledger, nonce) do
@@ -215,24 +272,43 @@ defmodule AshA2A.Actuation.Engine do
   end
 
   defp do_settle(ledger, ticket, receipt, nonce) do
-    if Map.has_key?(ledger, ticket.id) do
-      {:refused, :already_settled}
-    else
-      record = %Settlement{
-        ticket_id: ticket.id,
-        nonce: nonce,
-        receipt: receipt,
-        receipt_digest: receipt_digest(receipt),
-        settled_at: System.system_time(:second)
-      }
+    with :ok <- verify_embedded_receipt_digest(receipt) do
+      if Map.has_key?(ledger, ticket.id) do
+        {:refused, :already_settled}
+      else
+        record = %Settlement{
+          ticket_id: ticket.id,
+          nonce: nonce,
+          receipt: receipt,
+          receipt_digest: receipt_digest(receipt),
+          settled_at: System.system_time(:second)
+        }
 
-      {:ok, Map.put(ledger, ticket.id, record)}
+        {:ok, Map.put(ledger, ticket.id, record)}
+      end
+    end
+  end
+
+  defp verify_embedded_receipt_digest(receipt) when is_map(receipt) do
+    with :ok <- check_optional_digest_key(receipt, :receipt_digest),
+         :ok <- check_optional_digest_key(receipt, "receipt_digest") do
+      :ok
+    end
+  end
+
+  defp check_optional_digest_key(receipt, key) do
+    case Map.fetch(receipt, key) do
+      :error ->
+        :ok
+
+      {:ok, digest} ->
+        if valid_receipt_digest?(digest), do: :ok, else: {:refused, :invalid_receipt_digest}
     end
   end
 
   defp receipt_digest(receipt) do
-    :crypto.hash(:sha256, :erlang.term_to_binary(receipt, [:deterministic]))
-    |> Base.encode16(case: :lower)
+    payload = :erlang.term_to_binary(receipt, [:deterministic])
+    "sha512:" <> Base.encode16(:crypto.hash(:sha512, payload), case: :lower)
   end
 
   defp fetch_adapter(opts) do
@@ -310,6 +386,28 @@ defmodule AshA2A.Actuation.Engine do
     if Enum.any?(ledger, fn {_id, rec} -> is_map(rec) and Map.get(rec, :nonce) == nonce end),
       do: {:refused, :replayed_nonce},
       else: :ok
+  end
+
+  defp check_v27_membrane(opts) do
+    case Keyword.fetch(opts, :v27_envelope) do
+      :error ->
+        {:ok, %{}}
+
+      {:ok, envelope} ->
+        v27_state = Keyword.get(opts, :v27_state, %{})
+
+        case V27Membrane.admit_v27_envelope(envelope, v27_state) do
+          {:ok, receipt, next_state} ->
+            {:ok, %{v27_receipt: receipt, v27_state: next_state}}
+
+          {:error, refusal} ->
+            Logger.warning(
+              "Actuation.Engine V27Membrane refused code=#{inspect(Map.get(refusal, :code))} stage=#{inspect(Map.get(refusal, :stage))}"
+            )
+
+            {:refused, {:v27_membrane, refusal}}
+        end
+    end
   end
 
   defp authorize(authorizer, ticket, ctx) do

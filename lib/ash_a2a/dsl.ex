@@ -2,6 +2,18 @@
 #
 # SPDX-License-Identifier: MIT
 
+defmodule AshA2A.Dsl.Transport do
+  @moduledoc """
+  Wire transport binding entity for `transports do transport do ... end end`.
+  """
+
+  defstruct [
+    :protocol_version,
+    :__identifier__,
+    __spark_metadata__: nil
+  ]
+end
+
 defmodule AshA2A.Dsl do
   @moduledoc """
   Residual A2A projection configuration.
@@ -170,6 +182,51 @@ defmodule AshA2A.Dsl do
         "Declarative flag: this skill is expected to stream. Carried on the compiled " <>
           "capability for consumers; dispatch streams a `:read` skill only when the caller " <>
           "opts in per call (`\"stream\" => true`), so this flag changes no dispatch behavior."
+    ],
+    id: [
+      type: :string,
+      required: false,
+      doc: "Optional A2A skill identifier string."
+    ],
+    wave: [
+      type: :integer,
+      required: false,
+      doc: "Optional AAIF foundry wave index (0..5)."
+    ],
+    graph_in: [
+      type: :atom,
+      required: false,
+      doc: "Optional AAIF foundry input graph in the six-graph lattice or :external_untrusted."
+    ],
+    graph_out: [
+      type: :atom,
+      required: false,
+      doc: "Optional AAIF foundry output graph in the six-graph lattice."
+    ],
+    build_ceiling: [
+      type: :any,
+      required: false,
+      doc: "Optional AAIF foundry build ceiling (:parallel_readonly or 1)."
+    ],
+    odrl_scope: [
+      type: :string,
+      required: false,
+      doc: "Optional explicit wildcard-free ODRL 2.2 scope string."
+    ],
+    require_manual_push_ack: [
+      type: :boolean,
+      default: false,
+      doc: "Optional Wave 5 manual push acknowledgement flag."
+    ],
+    refusals: [
+      type: {:list, :integer},
+      required: false,
+      doc: "Optional fail-closed 16-bit refusal code list (0xE000..0xEFFF)."
+    ],
+    dispatch: [
+      type: :atom,
+      required: false,
+      doc: "Optional AAIF foundry dispatch mode (e.g. :pplan_async)."
     ]
   ]
 
@@ -315,7 +372,14 @@ defmodule AshA2A.Dsl do
     describe: "v27.1.1 signed capability card metadata (A2A v1.0).",
     schema: [
       agent_did: [type: :string, required: false],
-      gleif_elf: [type: :string, required: false]
+      gleif_elf: [type: :string, required: false],
+      odrl_policy_uri: [type: :string, required: false],
+      pqc_profile: [type: :atom, required: false],
+      signature_alg: [type: :atom, required: false],
+      wire_calver: [type: :integer, required: false],
+      pccf_envelope_bytes: [type: :integer, required: false],
+      canonicalization: [type: :atom, required: false],
+      enforce_aaif_foundry?: [type: :boolean, default: false]
     ]
   }
 
@@ -344,11 +408,23 @@ defmodule AshA2A.Dsl do
     ]
   }
 
+  @transport %Spark.Dsl.Entity{
+    name: :transport,
+    describe: "v27.1.1 wire transport binding entry.",
+    target: AshA2A.Dsl.Transport,
+    schema: [
+      protocol_version: [type: :string, required: true]
+    ],
+    identifier: {:auto, :unique_integer}
+  }
+
   @transports %Spark.Dsl.Section{
     name: :transports,
     describe: "v27.1.1 wire transport bindings (HTTP+JSON, JSON-RPC, GenStage SSE).",
+    entities: [@transport],
     schema: [
-      allow_notifications_progress?: [type: :boolean, default: false]
+      allow_notifications_progress?: [type: :boolean, default: false],
+      protocol_version: [type: :string, required: false]
     ]
   }
 

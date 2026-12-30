@@ -92,7 +92,7 @@ defmodule AshA2A.V27Membrane do
         not Regex.match?(~r/\A[A-Z0-9]{4}\z/, gleif_elf) ->
           {:error, :"0xE885"}
 
-        is_nil(step) or step not in frontier ->
+        not is_list(frontier) or is_nil(step) or step not in frontier ->
           {:error, :"0xE898"}
 
         not valid_ni_sha512?(idem_key) ->
@@ -171,16 +171,20 @@ defmodule AshA2A.V27Membrane do
     auto_prefetch? = Map.get(req, :auto_prefetch?, false)
     url = Map.get(req, :url)
 
-    is_sensitive? = sensitive? == true or kind in @sensitive_elicitation_kinds
-
     cond do
-      mode == :form and is_sensitive? ->
+      not is_boolean(sensitive?) ->
+        {:error, {:"0xE84B", :OUT_OF_BAND_CREDENTIAL_LEAK}}
+
+      not is_boolean(auto_prefetch?) ->
+        {:error, {:"0xE84B", :OUT_OF_BAND_CREDENTIAL_LEAK}}
+
+      mode == :form and (sensitive? or kind in @sensitive_elicitation_kinds) ->
         {:error, {:"0xE84B", :OUT_OF_BAND_CREDENTIAL_LEAK}}
 
       mode == :form ->
         {:ok, :form}
 
-      mode == :url and auto_prefetch? == true ->
+      mode == :url and auto_prefetch? ->
         {:error, {:"0xE84B", :OUT_OF_BAND_CREDENTIAL_LEAK}}
 
       mode == :url and is_binary(url) and String.starts_with?(url, "https://") ->
@@ -210,6 +214,9 @@ defmodule AshA2A.V27Membrane do
     allowed_scheme? = is_binary(actor_uri) and Enum.any?(@allowed_fiduciary_schemes, &String.starts_with?(actor_uri, &1))
 
     cond do
+      not is_boolean(irreducible?) or not is_boolean(bonded?) ->
+        {:error, {:"0xE84A", :UNVERIFIED_CROWD_ACTUATOR}}
+
       not allowed_scheme? ->
         {:error, {:"0xE84A", :UNVERIFIED_CROWD_ACTUATOR}}
 
@@ -298,6 +305,35 @@ defmodule AshA2A.V27Membrane do
 
   @secret_path_regex ~r/(?:\A|\/)(?:\.env(?:\..+)?|id_rsa|id_ed25519|[^\/]+\.(?:pem|key))\z/i
 
+  @secret_path_keys [
+    :path,
+    "path",
+    :file,
+    "file",
+    :file_path,
+    "file_path",
+    :filename,
+    "filename",
+    :filepath,
+    "filepath",
+    :target,
+    "target"
+  ]
+
+  @envelope_control_submap_keys [
+    :elicitation,
+    :lease,
+    :red_witness,
+    :mcp_pin,
+    :mcp_stateless,
+    :task_transition,
+    :delegation,
+    :quarantine_obs,
+    :attestation,
+    :affordance,
+    :fiduciary
+  ]
+
   @doc """
   Canonical list of all 17 refusal codes enforced by `admit_v27_envelope/2`.
   """
@@ -321,10 +357,11 @@ defmodule AshA2A.V27Membrane do
   def admit_v27_envelope(envelope, state \\ %{})
 
   def admit_v27_envelope(envelope, state) when is_map(envelope) and is_map(state) do
-    epochs = Map.get(state, :epochs) || Map.get(state, "epochs") || %{}
-    idempotency_store = Map.get(state, :idempotency_store) || Map.get(state, "idempotency_store") || %{}
-
-    with :ok <- check_payload_ceiling_and_int(envelope),
+    with {:ok, epochs} <- fetch_state_map(state, :epochs, %{}),
+         {:ok, idempotency_store} <- fetch_state_map(state, :idempotency_store, %{}),
+         {:ok, charter_roster} <- fetch_state_roster(state, @default_charter_roster),
+         :ok <- check_envelope_dual_keys(envelope),
+         :ok <- check_payload_ceiling_and_int(envelope),
          :ok <- check_secret_and_elicitation(envelope),
          :ok <- check_graph_lattice_isolation(envelope),
          {:ok, next_epochs, lease_id, new_epoch} <- check_and_advance_lease(envelope, epochs),
@@ -336,10 +373,12 @@ defmodule AshA2A.V27Membrane do
          :ok <- check_quarantine_obs_guard(envelope),
          :ok <- check_a2a_attestation_guard(envelope),
          :ok <- check_affordance_guard(envelope),
-         :ok <- check_fiduciary_guard(envelope, state),
+         :ok <- check_fiduciary_guard(envelope, charter_roster),
          {:ok, call_admitted, next_idem_store} <- check_admit_call_guard(envelope, idempotency_store) do
       next_state =
         state
+        |> Map.delete("epochs")
+        |> Map.delete("idempotency_store")
         |> Map.put(:epochs, next_epochs)
         |> Map.put(:idempotency_store, next_idem_store)
 
@@ -794,9 +833,8 @@ defmodule AshA2A.V27Membrane do
     end
   end
 
-  defp check_fiduciary_guard(envelope, state) do
+  defp check_fiduciary_guard(envelope, roster) do
     fid = field(envelope, :fiduciary)
-    roster = Map.get(state, :charter_roster) || Map.get(state, "charter_roster") || @default_charter_roster
 
     fid_req =
       if is_map(fid) do
@@ -854,13 +892,87 @@ defmodule AshA2A.V27Membrane do
 
   # -- Helpers ---------------------------------------------------------------
 
-  defp field(map, atom_key, default \\ nil) when is_map(map) and is_atom(atom_key) do
-    case Map.fetch(map, atom_key) do
-      {:ok, val} ->
-        val
+  defp fetch_unique_key(map, atom_key, default) when is_map(map) and is_atom(atom_key) do
+    str_key = Atom.to_string(atom_key)
 
-      :error ->
-        Map.get(map, Atom.to_string(atom_key), default)
+    case {Map.fetch(map, atom_key), Map.fetch(map, str_key)} do
+      {{:ok, val}, :error} -> {:ok, val}
+      {:error, {:ok, val}} -> {:ok, val}
+      {:error, :error} -> {:ok, default}
+      {{:ok, _atom_val}, {:ok, _str_val}} -> {:error, :conflicting_dual_key}
+    end
+  end
+
+  defp fetch_state_map(state, atom_key, default) do
+    case fetch_unique_key(state, atom_key, default) do
+      {:ok, nil} ->
+        {:ok, default}
+
+      {:ok, val} when is_map(val) ->
+        {:ok, val}
+
+      {:ok, _other} ->
+        {:error, :"0xE898", "0xE898: state.#{atom_key} must be a map", :envelope_shape}
+
+      {:error, :conflicting_dual_key} ->
+        {:error, :"0xE898", "0xE898: conflicting atom/string keys for state.#{atom_key}",
+         :dual_key_conflict}
+    end
+  end
+
+  defp fetch_state_roster(state, default) do
+    case fetch_unique_key(state, :charter_roster, default) do
+      {:ok, nil} ->
+        {:ok, default}
+
+      {:ok, roster} when is_list(roster) or is_struct(roster, MapSet) ->
+        {:ok, roster}
+
+      {:ok, _other} ->
+        {:error, :"0xE898", "0xE898: state.charter_roster must be a list or MapSet",
+         :envelope_shape}
+
+      {:error, :conflicting_dual_key} ->
+        {:error, :"0xE898", "0xE898: conflicting atom/string keys for state.charter_roster",
+         :dual_key_conflict}
+    end
+  end
+
+  defp check_envelope_dual_keys(envelope) when is_map(envelope) do
+    cond do
+      has_dual_key_collision?(envelope) ->
+        {:error, :"0xE898", "0xE898: conflicting atom/string keys in envelope", :dual_key_conflict}
+
+      Enum.any?(@envelope_control_submap_keys, fn key ->
+        sub =
+          case fetch_unique_key(envelope, key, nil) do
+            {:ok, val} -> val
+            {:error, :conflicting_dual_key} -> :__conflicting_dual_key__
+          end
+
+        is_map(sub) and has_dual_key_collision?(sub)
+      end) ->
+        {:error, :"0xE898", "0xE898: conflicting atom/string keys in envelope sub-map",
+         :dual_key_conflict}
+
+      true ->
+        :ok
+    end
+  end
+
+  defp has_dual_key_collision?(map) when is_map(map) and not is_struct(map) do
+    Enum.any?(map, fn
+      {k, _v} when is_atom(k) -> Map.has_key?(map, Atom.to_string(k))
+      _ -> false
+    end)
+  end
+
+  defp has_dual_key_collision?(_other), do: false
+
+  defp field(map, atom_key, default \\ nil) when is_map(map) and is_atom(atom_key) do
+    case fetch_unique_key(map, atom_key, default) do
+      {:ok, val} -> val
+      {:error, :conflicting_dual_key} -> :__conflicting_dual_key__
     end
   end
 
@@ -869,16 +981,18 @@ defmodule AshA2A.V27Membrane do
   end
 
   defp field_any(map, keys, default) when is_map(map) and is_list(keys) do
-    Enum.find_value(keys, fn key ->
-      cond do
-        Map.has_key?(map, key) -> {:found, Map.fetch!(map, key)}
-        Map.has_key?(map, Atom.to_string(key)) -> {:found, Map.fetch!(map, Atom.to_string(key))}
-        true -> nil
-      end
-    end)
-    |> case do
-      {:found, val} -> val
-      nil -> default
+    matches =
+      Enum.flat_map(keys, fn key ->
+        str_key = Atom.to_string(key)
+        atom_match = if Map.has_key?(map, key), do: [Map.fetch!(map, key)], else: []
+        str_match = if Map.has_key?(map, str_key), do: [Map.fetch!(map, str_key)], else: []
+        atom_match ++ str_match
+      end)
+
+    case matches do
+      [] -> default
+      [single] -> single
+      [_ | _] -> :__conflicting_dual_key__
     end
   end
 
@@ -946,7 +1060,7 @@ defmodule AshA2A.V27Membrane do
   defp contains_injected_secret?(_value), do: false
 
   defp secret_path_entry?(key, value)
-       when key in [:path, "path", :file, "file", :file_path, "file_path"] and is_binary(value) do
+       when key in @secret_path_keys and is_binary(value) do
     Regex.match?(@secret_path_regex, value)
   end
 

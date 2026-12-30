@@ -80,4 +80,75 @@ defmodule AuthorityService.MtlsTest do
     # no client certificate -> never a reply
     refute match?({:ok, _}, exchange(port, []))
   end
+
+  defp pki_p384 do
+    k = [key: {:namedCurve, :secp384r1}, digest: :sha384]
+
+    :public_key.pkix_test_data(%{
+      server_chain: %{root: k, peer: k},
+      client_chain: %{root: k, peer: k}
+    })
+  end
+
+  @tag :cnsa2_0x0014
+  test "0x0014 (:cnsa2_nss) enforces supported_groups [:mlkem1024, :secp384r1] and excludes :secp256r1 / :x25519mlkem768" do
+    dir = tmp_dir("cnsa2")
+    on_exit(fn -> File.rm_rf!(dir) end)
+    conf = pki_p384()
+    tls = files(dir, conf[:server_config], conf[:client_config][:cacerts])
+
+    assert {:ok, ssl_opts} = Listener.ssl_options(tls, profile: 0x0014)
+    assert Keyword.get(ssl_opts, :supported_groups) == [:mlkem1024, :secp384r1]
+    assert {:ok, ssl_opts_atom} = Listener.ssl_options(tls, profile: :cnsa2_nss)
+    assert Keyword.get(ssl_opts_atom, :supported_groups) == [:mlkem1024, :secp384r1]
+
+    {:ok, l} = Listener.start_link(issuer: :cnsa2_noop_issuer, transport: {:tls, 0, tls}, profile: 0x0014)
+    port = Listener.port(l)
+
+    cc = conf[:client_config]
+    assert {:ok, %{"ok" => false, "refusal" => "unknown_op"}} =
+             exchange(port, cc ++ [supported_groups: [:mlkem1024, :secp384r1]])
+
+    # Client offering only :secp256r1 or :x25519mlkem768 cannot negotiate TLS 1.3 with 0x0014 listener
+    refute match?({:ok, _}, exchange(port, cc ++ [supported_groups: [:secp256r1]]))
+    refute match?({:ok, _}, exchange(port, cc ++ [supported_groups: [:x25519mlkem768]]))
+  end
+
+  @tag :cnsa2_0x0014
+  test "RED WITNESS: 0x0014 rejects :secp256r1, :x25519mlkem768, :slh_dsa (0xE401) and 0x0014+0x0015 mix (0xE824)" do
+    Process.flag(:trap_exit, true)
+    dir = tmp_dir("cnsa2rw")
+    on_exit(fn -> File.rm_rf!(dir) end)
+    conf = pki_p384()
+    tls = files(dir, conf[:server_config], conf[:client_config][:cacerts])
+
+    assert {:error, {:refusal, 0xE401, _}} =
+             Listener.ssl_options(tls, profile: 0x0014, supported_groups: [:secp256r1])
+
+    assert {:error, {:refusal, 0xE401, _}} =
+             Listener.ssl_options(tls, profile: :cnsa2_nss, supported_groups: [:x25519mlkem768])
+
+    assert {:error, {:refusal, 0xE401, _}} =
+             Listener.ssl_options(tls, profile: 0x0014, alg: :slh_dsa)
+
+    assert {:error, {:refusal, 0xE824, _}} =
+             Listener.ssl_options(tls, profile: [0x0014, 0x0015])
+
+    assert {:error, {:refusal, 0xE824, _}} =
+             Listener.ssl_options(Keyword.put(tls, :profile, 0x0015), profile: 0x0014)
+
+    assert {:error, {:listen_failed, {:refusal, 0xE824, _}}} =
+             Listener.start_link(
+               issuer: :cnsa2_noop_issuer,
+               transport: {:tls, 0, tls},
+               profile: [0x0014, 0x0015]
+             )
+
+    assert {:error, {:listen_failed, {:refusal, 0xE401, _}}} =
+             Listener.start_link(
+               issuer: :cnsa2_noop_issuer,
+               transport: {:tls, 0, Keyword.put(tls, :supported_groups, [:secp256r1])},
+               profile: 0x0014
+             )
+  end
 end

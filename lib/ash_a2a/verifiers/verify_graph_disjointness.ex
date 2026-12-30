@@ -12,17 +12,37 @@ defmodule AshA2a.Verifiers.VerifyGraphDisjointness do
   @six_graphs [:g_tbox, :g_charter, :g_telemetry, :g_design, :g_verdict, :g_quarantine]
   @retired_graphs [:g_obs, :g_pol, :g_plan, :g_cand, :g_rcpt]
   @admission_outputs [:g_charter, :g_verdict]
-  @allowed_uri_regex ~r/\A(urn:(oid|uuid):|ni:\/\/\/sha-512;|did:)/
+  @allowed_uri_regex ~r/\A(urn:(oid|uuid):|ni:\/\/\/sha-512;|did:)[^\s]+\z/
 
   @impl true
   def verify(dsl_state) do
-    module = Extension.get_persisted(dsl_state, :module)
-    skills = Extension.get_entities(dsl_state, [:a2a])
-    policy_uri = Extension.get_opt(dsl_state, [:a2a, :agent_card], :odrl_policy_uri, nil)
+    if foundry_enabled?(dsl_state) do
+      module = Extension.get_persisted(dsl_state, :module)
+      skills = Extension.get_entities(dsl_state, [:a2a])
+      policy_uri = agent_card_opt(dsl_state, :odrl_policy_uri, nil)
 
-    with :ok <- verify_policy_uri(module, policy_uri),
-         :ok <- verify_skills(module, skills) do
+      with :ok <- verify_policy_uri(module, policy_uri),
+           :ok <- verify_skills(module, skills) do
+        :ok
+      end
+    else
       :ok
+    end
+  end
+
+  defp foundry_enabled?(dsl_state) do
+    if is_map(dsl_state) and Map.has_key?(dsl_state, [:a2a, :agent_card]) do
+      Extension.get_opt(dsl_state, [:a2a, :agent_card], :enforce_aaif_foundry?, true) == true
+    else
+      Extension.get_opt(dsl_state, [:agent_card], :enforce_aaif_foundry?, false) == true
+    end
+  end
+
+  defp agent_card_opt(dsl_state, key, default) do
+    if is_map(dsl_state) and Map.has_key?(dsl_state, [:a2a, :agent_card]) do
+      Extension.get_opt(dsl_state, [:a2a, :agent_card], key, default)
+    else
+      Extension.get_opt(dsl_state, [:agent_card], key, default)
     end
   end
 
@@ -112,5 +132,14 @@ defmodule AshA2a.Verifiers.VerifyGraphDisjointness do
       true ->
         :ok
     end
+  end
+
+  defp verify_skill_graphs(module, _invalid) do
+    {:error,
+     DslError.exception(
+       module: module,
+       path: [:a2a, :skill],
+       message: "0xE101: Malformed skill entity missing required graph fields."
+     )}
   end
 end

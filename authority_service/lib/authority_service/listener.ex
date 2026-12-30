@@ -24,8 +24,38 @@ defmodule AuthorityService.Listener do
   @max_conns 64
   @backlog 4 * @max_conns
 
+  @cnsa2_groups [:mlkem1024, :secp384r1]
+  @default_groups [:secp384r1, :secp256r1]
+  @forbidden_cnsa2_tokens MapSet.new([
+                            :secp256r1,
+                            :x25519mlkem768,
+                            :x25519,
+                            :mlkem768,
+                            :mlkem512,
+                            :secp256r1mlkem768,
+                            :slh_dsa,
+                            :slh_dsa_sha2_128s,
+                            :ml_dsa_65,
+                            :ml_kem_768,
+                            :rsa,
+                            :rs256,
+                            :ed25519,
+                            :eddsa,
+                            :sha256,
+                            "secp256r1",
+                            "x25519mlkem768",
+                            "slh_dsa",
+                            "slh-dsa",
+                            "SLH-DSA",
+                            "ML-KEM-768",
+                            "ML-DSA-65",
+                            "SHA-256",
+                            "sha256"
+                          ])
+
   def max_conns, do: @max_conns
   def backlog, do: @backlog
+  def cnsa2_supported_groups, do: @cnsa2_groups
 
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts)
 
@@ -36,7 +66,7 @@ defmodule AuthorityService.Listener do
   def init(opts) do
     transport = Keyword.fetch!(opts, :transport)
 
-    with {:ok, lsock} <- listen(transport) do
+    with {:ok, lsock} <- listen(transport, opts) do
       st = %{
         lsock: lsock,
         kind: kind(transport),
@@ -66,52 +96,199 @@ defmodule AuthorityService.Listener do
   defp kind({:unix, _}), do: :unix
   defp kind({:tls, _, _}), do: :tls
 
-  # The socket is bound inside a fresh 0700 directory, chmod-ed to 0660 there, and only then
-  # renamed onto `path`: it is never reachable by group/other at any instant of listening,
-  # whatever the process umask.
-  defp listen({:unix, path}) do
-    File.rm(path)
-    dir = path <> ".lst"
-    File.rm_rf(dir)
+  defp listen({:unix, path}, opts) do
+    with {:ok, _profile} <- resolve_profile(opts, []) do
+      File.rm(path)
+      dir = path <> ".lst"
+      File.rm_rf(dir)
 
-    with :ok <- File.mkdir(dir),
-         :ok <- File.chmod(dir, 0o700),
-         tmp = Path.join(dir, "s"),
-         {:ok, l} <-
-           :gen_tcp.listen(0, [
-             :binary,
-             {:ifaddr, {:local, String.to_charlist(tmp)}},
-             {:active, false},
-             {:packet, :raw},
-             {:backlog, @backlog}
-           ]),
-         :ok <- File.chmod(tmp, 0o660),
-         :ok <- File.rename(tmp, path) do
-      File.rmdir(dir)
-      {:ok, l}
-    else
-      {:error, _} = e ->
-        File.rm_rf(dir)
-        e
+      with :ok <- File.mkdir(dir),
+           :ok <- File.chmod(dir, 0o700),
+           tmp = Path.join(dir, "s"),
+           {:ok, l} <-
+             :gen_tcp.listen(0, [
+               :binary,
+               {:ifaddr, {:local, String.to_charlist(tmp)}},
+               {:active, false},
+               {:packet, :raw},
+               {:backlog, @backlog}
+             ]),
+           :ok <- File.chmod(tmp, 0o660),
+           :ok <- File.rename(tmp, path) do
+        File.rmdir(dir)
+        {:ok, l}
+      else
+        {:error, _} = e ->
+          File.rm_rf(dir)
+          e
+      end
     end
   end
 
-  defp listen({:tls, port, tls}) do
-    :ssl.listen(port, [
-      :binary,
-      {:active, false},
-      {:packet, :raw},
-      {:reuseaddr, true},
-      {:backlog, @backlog},
-      {:versions, [:"tlsv1.3"]},
-      {:supported_groups, [:secp384r1, :secp256r1]},
-      {:certfile, Keyword.fetch!(tls, :certfile)},
-      {:keyfile, Keyword.fetch!(tls, :keyfile)},
-      {:cacertfile, Keyword.fetch!(tls, :cacertfile)},
-      {:verify, :verify_peer},
-      {:fail_if_no_peer_cert, true}
-    ])
+  defp listen({:tls, port, tls}, opts) do
+    with {:ok, ssl} <- ssl_options(tls, opts) do
+      :ssl.listen(port, ssl)
+    end
   end
+
+  @doc """
+  Builds TLS 1.3 `:ssl` options parameterized by cryptographic profile:
+  - `0x0014` / `:cnsa2_nss`: enforces `supported_groups: [:mlkem1024, :secp384r1]`
+    (overriding OTP 29 `:ssl` default `x25519mlkem768` and excluding `:secp256r1`),
+    rejecting `:secp256r1`, `:x25519mlkem768`, `:slh_dsa`, or mixed profiles with
+    `0xE401` / `0xE824`.
+  - `0x0015` / `:eu_nato_hybrid` (default): preserves `[:secp384r1, :secp256r1]`.
+  """
+  def ssl_options(tls, opts \\ []) when is_list(tls) and is_list(opts) do
+    with {:ok, profile} <- resolve_profile(opts, tls),
+         {:ok, groups, extra} <- validate_profile_opts(profile, tls, opts) do
+      {:ok,
+       [
+         :binary,
+         {:active, false},
+         {:packet, :raw},
+         {:reuseaddr, true},
+         {:backlog, @backlog},
+         {:versions, [:"tlsv1.3"]},
+         {:supported_groups, groups}
+       ] ++
+         extra ++
+         [
+           {:certfile, Keyword.fetch!(tls, :certfile)},
+           {:keyfile, Keyword.fetch!(tls, :keyfile)},
+           {:cacertfile, Keyword.fetch!(tls, :cacertfile)},
+           {:verify, :verify_peer},
+           {:fail_if_no_peer_cert, true}
+         ]}
+    end
+  end
+
+  defp resolve_profile(opts, tls) do
+    raw_opts = Keyword.get(opts, :profile)
+    raw_tls = Keyword.get(tls, :profile)
+
+    cond do
+      Keyword.has_key?(opts, :profiles) or Keyword.has_key?(tls, :profiles) ->
+        resolve_profile_list(Keyword.get(opts, :profiles) || Keyword.get(tls, :profiles))
+
+      not is_nil(raw_opts) and not is_nil(raw_tls) ->
+        with {:ok, p1} <- normalize_profile(raw_opts),
+             {:ok, p2} <- normalize_profile(raw_tls) do
+          if p1 == p2 do
+            {:ok, p1}
+          else
+            {:error, {:refusal, 0xE824, "conflicting cryptographic profiles 0x0014 and 0x0015"}}
+          end
+        end
+
+      not is_nil(raw_opts) ->
+        normalize_profile(raw_opts)
+
+      not is_nil(raw_tls) ->
+        normalize_profile(raw_tls)
+
+      true ->
+        {:ok, :eu_nato_hybrid}
+    end
+  end
+
+  defp resolve_profile_list(list) when is_list(list) do
+    parsed = Enum.map(list, &normalize_profile/1)
+
+    case Enum.find(parsed, &match?({:error, _}, &1)) do
+      {:error, _} = err ->
+        err
+
+      nil ->
+        unique = parsed |> Enum.map(fn {:ok, p} -> p end) |> Enum.uniq()
+
+        case unique do
+          [single] -> {:ok, single}
+          [] -> {:error, {:refusal, 0xE824, "empty cryptographic profile list"}}
+          _ -> {:error, {:refusal, 0xE824, "mixed cryptographic profiles 0x0014 and 0x0015 forbidden"}}
+        end
+    end
+  end
+
+  defp resolve_profile_list(_), do: {:error, {:refusal, 0xE824, "invalid cryptographic profiles"}}
+
+  defp normalize_profile(p)
+       when p in [0x0014, :"0x0014", "0x0014", :cnsa2_nss, :cnsa2_nss_0x0014, "cnsa2-nss"],
+       do: {:ok, :cnsa2_nss}
+
+  defp normalize_profile(p)
+       when p in [0x0015, :"0x0015", "0x0015", :eu_nato_hybrid, :eu_nato_hybrid_0x0015, "eu-nato-hybrid"],
+       do: {:ok, :eu_nato_hybrid}
+
+  defp normalize_profile(list) when is_list(list), do: resolve_profile_list(list)
+
+  defp normalize_profile(other) do
+    {:error, {:refusal, 0xE824, "unsupported cryptographic profile: #{inspect(other)}"}}
+  end
+
+  defp validate_profile_opts(:cnsa2_nss, tls, opts) do
+    requested_groups = Keyword.get(tls, :supported_groups) || Keyword.get(opts, :supported_groups)
+
+    with {:ok, groups} <- validate_cnsa2_groups(requested_groups),
+         :ok <- validate_cnsa2_algs(tls, opts) do
+      {:ok, groups,
+       [{:ciphers, [%{cipher: :aes_256_gcm, key_exchange: :any, mac: :aead, prf: :sha384}]}]}
+    end
+  end
+
+  defp validate_profile_opts(:eu_nato_hybrid, tls, opts) do
+    groups =
+      Keyword.get(tls, :supported_groups) || Keyword.get(opts, :supported_groups) || @default_groups
+
+    {:ok, groups, []}
+  end
+
+  defp validate_cnsa2_groups(nil), do: {:ok, @cnsa2_groups}
+
+  defp validate_cnsa2_groups(groups) when is_list(groups) and groups != [] do
+    case Enum.find(groups, &(&1 not in @cnsa2_groups)) do
+      nil ->
+        {:ok, groups}
+
+      bad ->
+        {:error,
+         {:refusal, 0xE401,
+          "forbidden group #{inspect(bad)} under 0x0014 (CNSA2-NSS requires [:mlkem1024, :secp384r1])"}}
+    end
+  end
+
+  defp validate_cnsa2_groups(other) do
+    {:error, {:refusal, 0xE401, "invalid supported_groups under 0x0014: #{inspect(other)}"}}
+  end
+
+  defp validate_cnsa2_algs(tls, opts) do
+    candidates =
+      for key <- [:alg, :algorithm, :algorithms, :signature_algs, :signature_algs_cert, :pqc_alg],
+          src <- [tls, opts],
+          val = Keyword.get(src, key),
+          not is_nil(val),
+          item <- List.wrap(val) do
+        item
+      end
+
+    case Enum.find(candidates, &forbidden_cnsa2_alg?/1) do
+      nil ->
+        :ok
+
+      bad ->
+        {:error,
+         {:refusal, 0xE401, "forbidden algorithm #{inspect(bad)} under 0x0014 (CNSA2-NSS)"}}
+    end
+  end
+
+  defp forbidden_cnsa2_alg?(alg) when is_atom(alg) or is_binary(alg) do
+    MapSet.member?(@forbidden_cnsa2_tokens, alg) or
+      (is_binary(alg) and String.contains?(String.downcase(alg), "slh"))
+  end
+
+  defp forbidden_cnsa2_alg?({hash, _sig}) when hash in [:sha256, :sha1, :md5], do: true
+  defp forbidden_cnsa2_alg?({_hash, sig}) when sig in [:rsa, :rsa_pss_rsae, :ed25519, :ed448, :slh_dsa], do: true
+  defp forbidden_cnsa2_alg?(_), do: false
 
   defp accept(st, parent) do
     case do_accept(st) do

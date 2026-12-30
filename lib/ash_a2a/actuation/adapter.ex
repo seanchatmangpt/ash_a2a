@@ -30,9 +30,9 @@ end
 defmodule AshA2A.Actuation.Adapter.Noop do
   @moduledoc """
   Test-only adapter: performs no external effect and returns a signed receipt
-  stub. The "signature" is a deterministic sha256 over the ticket id + engine
-  settlement context, NOT a real cryptographic attestation of an external
-  action — documented test-only, do not use in production paths.
+  stub. The "signature" is a deterministic ABI v2 `"sha512:"` digest over the
+  ticket id + engine settlement context, NOT a real cryptographic attestation of
+  an external action — documented test-only, do not use in production paths.
   """
 
   @behaviour AshA2A.Actuation.Adapter
@@ -40,10 +40,8 @@ defmodule AshA2A.Actuation.Adapter.Noop do
   @impl true
   def execute(%AshA2A.Actuation.Ticket{} = ticket, ctx) do
     nonce = Map.get(ctx, :adapter_nonce, "")
-
-    stub =
-      :crypto.hash(:sha256, :erlang.term_to_binary({ticket.id, nonce}, [:deterministic]))
-      |> Base.encode16(case: :lower)
+    payload = :erlang.term_to_binary({ticket.id, nonce}, [:deterministic])
+    stub = "sha512:" <> Base.encode16(:crypto.hash(:sha512, payload), case: :lower)
 
     {:ok, %{adapter: __MODULE__, receipt_digest: stub, settled: false}}
   end

@@ -150,6 +150,128 @@ defmodule Actuator.WireTlsCapTest do
     for {:served, t} <- outcomes, do: :ssl.close(t)
   end
 
+  @tag :cnsa2_0x0014
+  @tag skip: if(@openssl, do: false, else: "openssl not installed")
+  test "0x0014 (:cnsa2_nss) enforces supported_groups [:mlkem1024, :secp384r1] and serves real P-384 mTLS" do
+    Process.flag(:trap_exit, true)
+    dir = Kit.tmp_dir("tlscnsa2")
+    on_exit(fn -> File.rm_rf!(dir) end)
+    pki = make_pki(dir, "secp384r1", "sha384")
+
+    base_opts = [
+      certfile: pki.server_cert,
+      keyfile: pki.server_key,
+      cacertfile: pki.ca
+    ]
+
+    assert {:ok, ssl_opts} = TLS.ssl_options(Keyword.put(base_opts, :profile, 0x0014))
+    assert Keyword.get(ssl_opts, :supported_groups) == [:mlkem1024, :secp384r1]
+    assert {:ok, ssl_opts_atom} = TLS.ssl_options(Keyword.put(base_opts, :profile, :cnsa2_nss))
+    assert Keyword.get(ssl_opts_atom, :supported_groups) == [:mlkem1024, :secp384r1]
+
+    {:ok, tls} =
+      TLS.start_link(
+        [
+          store: :cnsa2_noop_store,
+          ctx_fun: fn -> {:error, :unused} end,
+          port: 0,
+          profile: 0x0014
+        ] ++ base_opts
+      )
+
+    port = TLS.port(tls)
+
+    client_base = [
+      :binary,
+      {:packet, 4},
+      {:active, false},
+      {:versions, [:"tlsv1.3"]},
+      {:verify, :verify_peer},
+      {:cacertfile, String.to_charlist(pki.ca)},
+      {:server_name_indication, ~c"localhost"},
+      {:certfile, String.to_charlist(pki.client_cert)},
+      {:keyfile, String.to_charlist(pki.client_key)}
+    ]
+
+    assert {:ok, s} =
+             :ssl.connect(
+               ~c"127.0.0.1",
+               port,
+               client_base ++ [{:supported_groups, [:mlkem1024, :secp384r1]}],
+               5_000
+             )
+
+    :ok = :ssl.send(s, ~s({"op":"health"}))
+    assert {:ok, resp} = :ssl.recv(s, 0, 5_000)
+    assert %{"ok" => true} = Jason.decode!(resp)
+    :ssl.close(s)
+
+    # Disallowed groups cannot negotiate TLS 1.3 with 0x0014 listener
+    assert {:error, _} =
+             :ssl.connect(
+               ~c"127.0.0.1",
+               port,
+               client_base ++ [{:supported_groups, [:secp256r1]}],
+               5_000
+             )
+
+    assert {:error, _} =
+             :ssl.connect(
+               ~c"127.0.0.1",
+               port,
+               client_base ++ [{:supported_groups, [:x25519mlkem768]}],
+               5_000
+             )
+  end
+
+  @tag :cnsa2_0x0014
+  @tag skip: if(@openssl, do: false, else: "openssl not installed")
+  test "RED WITNESS: 0x0014 rejects :secp256r1, :x25519mlkem768, :slh_dsa (0xE401) and 0x0014+0x0015 mix (0xE824)" do
+    Process.flag(:trap_exit, true)
+    dir = Kit.tmp_dir("tlscnsa2rw")
+    on_exit(fn -> File.rm_rf!(dir) end)
+    pki = make_pki(dir, "secp384r1", "sha384")
+
+    base_opts = [
+      certfile: pki.server_cert,
+      keyfile: pki.server_key,
+      cacertfile: pki.ca
+    ]
+
+    assert {:error, {:refusal, 0xE401, _}} =
+             TLS.ssl_options(base_opts ++ [profile: 0x0014, supported_groups: [:secp256r1]])
+
+    assert {:error, {:refusal, 0xE401, _}} =
+             TLS.ssl_options(base_opts ++ [profile: :cnsa2_nss, supported_groups: [:x25519mlkem768]])
+
+    assert {:error, {:refusal, 0xE401, _}} =
+             TLS.ssl_options(base_opts ++ [profile: 0x0014, alg: :slh_dsa])
+
+    assert {:error, {:refusal, 0xE824, _}} =
+             TLS.ssl_options(base_opts ++ [profile: [0x0014, 0x0015]])
+
+    assert {:error, {:refusal, 0xE824, _}} =
+             TLS.start_link(
+               [
+                 store: :cnsa2_noop_store,
+                 ctx_fun: fn -> {:error, :unused} end,
+                 port: 0,
+                 profile: [0x0014, 0x0015]
+               ] ++ base_opts
+             )
+
+    assert {:error, {:refusal, 0xE401, _}} =
+             TLS.start_link(
+               [
+                 store: :cnsa2_noop_store,
+                 ctx_fun: fn -> {:error, :unused} end,
+                 port: 0,
+                 profile: 0x0014,
+                 supported_groups: [:secp256r1]
+               ] ++ base_opts
+             )
+  end
+
   defp recovered?(_connect, 0), do: false
 
   defp recovered?(connect, n) do
@@ -172,7 +294,7 @@ defmodule Actuator.WireTlsCapTest do
     end
   end
 
-  defp make_pki(dir) do
+  defp make_pki(dir, curve \\ "prime256v1", digest \\ "sha256") do
     f = &Path.join(dir, &1)
 
     sh = fn args ->
@@ -181,7 +303,7 @@ defmodule Actuator.WireTlsCapTest do
     end
 
     sh.(
-      ~w(req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=actuator-test-ca -keyout #{f.("ca.key")} -out #{f.("ca.pem")})
+      ~w(req -x509 -newkey ec -pkeyopt ec_paramgen_curve:#{curve} -#{digest} -nodes -days 2 -subj /CN=actuator-test-ca -keyout #{f.("ca.key")} -out #{f.("ca.pem")})
     )
 
     for {name, cn, ext} <- [
@@ -189,13 +311,13 @@ defmodule Actuator.WireTlsCapTest do
           {"client", "authority", "subjectAltName=DNS:authority"}
         ] do
       sh.(
-        ~w(req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -subj /CN=#{cn} -keyout #{f.(name <> ".key")} -out #{f.(name <> ".csr")})
+        ~w(req -newkey ec -pkeyopt ec_paramgen_curve:#{curve} -#{digest} -nodes -subj /CN=#{cn} -keyout #{f.(name <> ".key")} -out #{f.(name <> ".csr")})
       )
 
       File.write!(f.(name <> ".ext"), ext <> "\n")
 
       sh.(
-        ~w(x509 -req -in #{f.(name <> ".csr")} -CA #{f.("ca.pem")} -CAkey #{f.("ca.key")} -CAcreateserial -days 2 -extfile #{f.(name <> ".ext")} -out #{f.(name <> ".pem")})
+        ~w(x509 -req -in #{f.(name <> ".csr")} -CA #{f.("ca.pem")} -CAkey #{f.("ca.key")} -CAcreateserial -#{digest} -days 2 -extfile #{f.(name <> ".ext")} -out #{f.(name <> ".pem")})
       )
     end
 

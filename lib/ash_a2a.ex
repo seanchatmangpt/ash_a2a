@@ -31,6 +31,10 @@ defmodule AshA2A do
     verifiers: [
       AshA2A.Verify,
       AshA2A.Verifiers.VerifySkills,
-      AshA2A.Verifiers.VerifyPowl2ActionBinding
+      AshA2A.Verifiers.VerifyPowl2ActionBinding,
+      AshA2a.Verifiers.VerifyGraphDisjointness,
+      AshA2a.Verifiers.VerifyProfileIsolation,
+      AshA2a.Verifiers.VerifyBuildCeiling,
+      AshA2a.Verifiers.VerifyActionBinding
     ]
 end

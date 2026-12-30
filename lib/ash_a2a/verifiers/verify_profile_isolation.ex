@@ -18,22 +18,42 @@ defmodule AshA2a.Verifiers.VerifyProfileIsolation do
 
   @impl true
   def verify(dsl_state) do
-    module = Extension.get_persisted(dsl_state, :module)
-    profile = Extension.get_opt(dsl_state, [:a2a, :agent_card], :pqc_profile, nil)
-    sig_alg = Extension.get_opt(dsl_state, [:a2a, :agent_card], :signature_alg, nil)
-    wire_calver = Extension.get_opt(dsl_state, [:a2a, :agent_card], :wire_calver, nil)
-    pccf_bytes = Extension.get_opt(dsl_state, [:a2a, :agent_card], :pccf_envelope_bytes, nil)
-    canon = Extension.get_opt(dsl_state, [:a2a, :agent_card], :canonicalization, nil)
-    skills = Extension.get_entities(dsl_state, [:a2a])
+    if foundry_enabled?(dsl_state) do
+      module = Extension.get_persisted(dsl_state, :module)
+      profile = agent_card_opt(dsl_state, :pqc_profile, nil)
+      sig_alg = agent_card_opt(dsl_state, :signature_alg, nil)
+      wire_calver = agent_card_opt(dsl_state, :wire_calver, nil)
+      pccf_bytes = agent_card_opt(dsl_state, :pccf_envelope_bytes, nil)
+      canon = agent_card_opt(dsl_state, :canonicalization, nil)
+      skills = Extension.get_entities(dsl_state, [:a2a])
 
-    with :ok <- verify_profile_and_alg(module, profile, sig_alg),
-         :ok <- verify_envelope_and_wire(module, wire_calver, pccf_bytes, canon),
-         :ok <- verify_skill_refusal_slots(module, skills) do
+      with :ok <- verify_profile_and_alg(module, profile, sig_alg),
+           :ok <- verify_envelope_and_wire(module, wire_calver, pccf_bytes, canon),
+           :ok <- verify_skill_refusal_slots(module, skills) do
+        :ok
+      end
+    else
       :ok
     end
   end
 
-  defp verify_profile_and_alg(module, :cnsa2_nss_0x0014, alg) when alg in @cnsa2_sig_allowlist do
+  defp foundry_enabled?(dsl_state) do
+    if is_map(dsl_state) and Map.has_key?(dsl_state, [:a2a, :agent_card]) do
+      Extension.get_opt(dsl_state, [:a2a, :agent_card], :enforce_aaif_foundry?, true) == true
+    else
+      Extension.get_opt(dsl_state, [:agent_card], :enforce_aaif_foundry?, false) == true
+    end
+  end
+
+  defp agent_card_opt(dsl_state, key, default) do
+    if is_map(dsl_state) and Map.has_key?(dsl_state, [:a2a, :agent_card]) do
+      Extension.get_opt(dsl_state, [:a2a, :agent_card], key, default)
+    else
+      Extension.get_opt(dsl_state, [:agent_card], key, default)
+    end
+  end
+
+  defp verify_profile_and_alg(_module, :cnsa2_nss_0x0014, alg) when alg in @cnsa2_sig_allowlist do
     :ok
   end
 
@@ -55,7 +75,7 @@ defmodule AshA2a.Verifiers.VerifyProfileIsolation do
      )}
   end
 
-  defp verify_profile_and_alg(module, :eu_nato_hybrid_0x0015, alg)
+  defp verify_profile_and_alg(_module, :eu_nato_hybrid_0x0015, alg)
        when alg in @hybrid_sig_allowlist do
     :ok
   end
@@ -103,11 +123,21 @@ defmodule AshA2a.Verifiers.VerifyProfileIsolation do
   end
 
   defp verify_skill_refusal_slots(module, skills) do
-    Enum.reduce_while(skills, :ok, fn %{name: name, refusals: refusals}, :ok ->
-      case check_refusal_list(module, name, refusals) do
-        :ok -> {:cont, :ok}
-        {:error, _} = error -> {:halt, error}
-      end
+    Enum.reduce_while(skills, :ok, fn
+      %{name: name, refusals: refusals}, :ok ->
+        case check_refusal_list(module, name, refusals) do
+          :ok -> {:cont, :ok}
+          {:error, _} = error -> {:halt, error}
+        end
+
+      _invalid, :ok ->
+        {:halt,
+         {:error,
+          DslError.exception(
+            module: module,
+            path: [:a2a, :skill],
+            message: "0xE605: Malformed skill entity missing required refusal slots."
+          )}}
     end)
   end
 

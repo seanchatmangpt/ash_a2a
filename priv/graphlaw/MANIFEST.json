@@ -5,9 +5,10 @@
     "name": "graphlaw.wasm",
     "sha256": "27d95820c507069a981a361c0697939fd2cdb04f654dbabf7571ab3a93713b2d",
     "sha512": "sha512:5a9ceacf934aab3ab1d25fa8ae186393429211d04407bc00281ac9a2d103361d16b1095e5621845e9d06f072f2c79c3210647edf704358dce1bd35f2bb969bbc",
+    "size_bytes": 32056921,
     "url": "https://github.com/seanchatmangpt/graphlaw/releases/tag/v26.12.29"
   },
-  "content_digest": "d9cccf53d245d342f85b61443ce1968ac95fe658ebe0c3ab1c8b089d3b5f28e5",
+  "content_digest": "4892366ae35dc2f573e028f81415c709ada23de95ef491a8c7bf46ae37dd5b05",
   "graphlaw_version": "26.12.29",
   "host_abi": {
     "exports": [
@@ -15,48 +16,25 @@
       "gl_alloc",
       "gl_call",
       "gl_free",
-      "__cxa_atexit",
-      "__cxa_finalize",
-      "__funcs_on_exit",
-      "atexit"
+      "graphlaw_wasm_install_host_source"
     ],
+    "exports_count": 5,
     "import_module": "wasi_snapshot_preview1",
     "imports": [
       "wasi_snapshot_preview1::random_get",
       "wasi_snapshot_preview1::environ_get",
       "wasi_snapshot_preview1::environ_sizes_get",
       "wasi_snapshot_preview1::clock_time_get",
-      "wasi_snapshot_preview1::fd_close",
-      "wasi_snapshot_preview1::fd_datasync",
-      "wasi_snapshot_preview1::fd_fdstat_get",
-      "wasi_snapshot_preview1::fd_fdstat_set_flags",
-      "wasi_snapshot_preview1::fd_filestat_get",
-      "wasi_snapshot_preview1::fd_filestat_set_size",
-      "wasi_snapshot_preview1::fd_pread",
-      "wasi_snapshot_preview1::fd_prestat_get",
-      "wasi_snapshot_preview1::fd_prestat_dir_name",
-      "wasi_snapshot_preview1::fd_pwrite",
-      "wasi_snapshot_preview1::fd_read",
-      "wasi_snapshot_preview1::fd_readdir",
-      "wasi_snapshot_preview1::fd_seek",
       "wasi_snapshot_preview1::fd_write",
-      "wasi_snapshot_preview1::path_create_directory",
-      "wasi_snapshot_preview1::path_filestat_get",
-      "wasi_snapshot_preview1::path_open",
-      "wasi_snapshot_preview1::path_readlink",
-      "wasi_snapshot_preview1::path_remove_directory",
-      "wasi_snapshot_preview1::path_rename",
-      "wasi_snapshot_preview1::path_unlink_file",
-      "wasi_snapshot_preview1::poll_oneoff",
-      "wasi_snapshot_preview1::proc_exit",
-      "wasi_snapshot_preview1::sched_yield"
+      "wasi_snapshot_preview1::proc_exit"
     ],
     "note": "WASI preview1 JSON ABI v1: gl_alloc(len) -> ptr, gl_call(ptr, len) -> (out_ptr << 32 | out_len), gl_free(out_ptr, out_len) -> ().",
     "string_abi": {
       "alloc": "gl_alloc(len: i32) -> i32",
       "call": "gl_call(ptr: i32, len: i32) -> i64 ((out_ptr << 32) | out_len)",
       "free": "gl_free(ptr: i32, len: i32) -> ()"
-    }
+    },
+    "wasi_imports_count": 6
   },
   "provenance": {
     "built_at": "2026-12-29T00:00:00Z",
