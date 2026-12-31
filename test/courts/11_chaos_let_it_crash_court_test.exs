@@ -604,28 +604,6 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
   # --- COURT-07 simulated quiet-host burn-in (W-C3 lane L4-BURNIN-SIM) -----
 
   describe "BurnIn.Soak deterministic quiet-host burn-in" do
-    @replay_budget_ms 5000
-
-    test "50-cycle soak is green: zero ETS and process leaks, replay probe within budget" do
-      assert {:ok, summary} = AshA2A.BurnIn.Soak.run(cycles: 50)
-
-      assert summary.cycles == 50
-      # Churn restarts a lease process every 10th cycle: 5 restarts over 50.
-      assert summary.churns == 5
-      assert summary.replay_events == 1000
-      assert summary.digest_links_verified == 1000
-
-      # The one disclosed wall-clock observation: real monotonic-time
-      # measurement of the 1000-link re-verification, under the budget law.
-      assert is_integer(summary.replay_ms)
-      assert summary.replay_ms < @replay_budget_ms
-
-      assert summary.leaks.ets_named == 0
-      assert summary.leaks.ets_total == 0
-      assert summary.leaks.processes == 0
-      assert summary.leaks.pids_alive == []
-    end
-
     test "tampered digest chain refuses through the same public verifier as the positive (RED WITNESS)" do
       events = Enum.map(1..8, &:erlang.term_to_binary({:burnin_event, &1}, [:deterministic]))
 
@@ -652,23 +630,51 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
                AshA2A.BurnIn.Soak.verify_chain(corrupted_digest)
     end
 
-    test "float and non-integer cycle counts are typed refusals before any process starts (RED WITNESS)" do
-      assert {:error, %{reason: :canonical_float_forbidden, field: :cycles, value: 50.5}} =
-               AshA2A.BurnIn.Soak.run(cycles: 50.5)
+    if Code.ensure_loaded?(AshPPlan.Cron.Lease) do
+      @replay_budget_ms 5000
 
-      assert {:error, %{reason: :canonical_type_forbidden, field: :cycles, value: "50"}} =
-               AshA2A.BurnIn.Soak.run(cycles: "50")
+      test "50-cycle soak is green: zero ETS and process leaks, replay probe within budget" do
+        assert {:ok, summary} = AshA2A.BurnIn.Soak.run(cycles: 50)
 
-      assert {:error, %{reason: :canonical_float_forbidden, field: :churn_every, value: 2.5}} =
-               AshA2A.BurnIn.Soak.run(cycles: 10, churn_every: 2.5)
+        assert summary.cycles == 50
+        # Churn restarts a lease process every 10th cycle: 5 restarts over 50.
+        assert summary.churns == 5
+        assert summary.replay_events == 1000
+        assert summary.digest_links_verified == 1000
 
-      assert {:error, %{reason: :canonical_type_forbidden, field: :now_fn, value: :clock}} =
-               AshA2A.BurnIn.Soak.run(cycles: 10, now_fn: :clock)
+        # The one disclosed wall-clock observation: real monotonic-time
+        # measurement of the 1000-link re-verification, under the budget law.
+        assert is_integer(summary.replay_ms)
+        assert summary.replay_ms < @replay_budget_ms
 
-      # Control: the same integer spelling is admitted, so only the
-      # exact-integer law can be the refusing law.
-      assert {:ok, %{cycles: 1, churns: 0, leaks: %{ets_named: 0, processes: 0, pids_alive: []}}} =
-               AshA2A.BurnIn.Soak.run(cycles: 1)
+        assert summary.leaks.ets_named == 0
+        assert summary.leaks.ets_total == 0
+        assert summary.leaks.processes == 0
+        assert summary.leaks.pids_alive == []
+      end
+
+      test "float and non-integer cycle counts are typed refusals before any process starts (RED WITNESS)" do
+        assert {:error, %{reason: :canonical_float_forbidden, field: :cycles, value: 50.5}} =
+                 AshA2A.BurnIn.Soak.run(cycles: 50.5)
+
+        assert {:error, %{reason: :canonical_type_forbidden, field: :cycles, value: "50"}} =
+                 AshA2A.BurnIn.Soak.run(cycles: "50")
+
+        assert {:error, %{reason: :canonical_float_forbidden, field: :churn_every, value: 2.5}} =
+                 AshA2A.BurnIn.Soak.run(cycles: 10, churn_every: 2.5)
+
+        assert {:error, %{reason: :canonical_type_forbidden, field: :now_fn, value: :clock}} =
+                 AshA2A.BurnIn.Soak.run(cycles: 10, now_fn: :clock)
+
+        # Control: the same integer spelling is admitted, so only the
+        # exact-integer law can be the refusing law.
+        assert {:ok, %{cycles: 1, churns: 0, leaks: %{ets_named: 0, processes: 0, pids_alive: []}}} =
+                 AshA2A.BurnIn.Soak.run(cycles: 1)
+      end
+    else
+      IO.puts(
+        "[SKIP] 11_chaos_let_it_crash_court_test.exs: AshPPlan.Cron.Lease not loadable (Hex-pin mode) -- BurnIn.Soak lease legs not compiled"
+      )
     end
   end
 
@@ -817,58 +823,6 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
                )
     end
 
-    test "a live closed breaker pid admits through the same admit/2 (positive)" do
-      # Real AshPPlan.Breaker started WITHOUT :name: an anonymous pid
-      # consult, no registry coupling.
-      {:ok, breaker} = AshPPlan.Breaker.start_link(policy: %{gate_cpu: 1})
-
-      # Precondition pin on the real machine state before the consult.
-      assert %{state: :closed} = AshPPlan.Breaker.status(breaker)
-
-      assert {:ok, %{plane: :autonomous_hardening, pt_date: ~D[2026-12-15]}} =
-               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
-                 now: @weekday,
-                 breaker_pid: breaker
-               )
-
-      # The consult is read-only: the breaker is still CLOSED, unchanged.
-      assert %{state: :closed} = AshPPlan.Breaker.status(breaker)
-
-      :ok = GenServer.stop(breaker, :normal)
-    end
-
-    test "a live OPEN_TRIPPED breaker pid refuses with live state + pid provenance (RED WITNESS)" do
-      {:ok, breaker} = AshPPlan.Breaker.start_link(policy: %{gate_cpu: 1}, r_max: 5, cool_down: 5)
-
-      # Drive the REAL state machine to OPEN_TRIPPED (the soak.ex driving
-      # pattern): exact-integer cost 2 against exact ceiling 1 trips
-      # atomically (HWC-E008, :blast_radius_ceiling_breach).
-      t0 = 1_765_833_600
-
-      assert {:error, %{reason: :blast_radius_ceiling_breach, breaker_state: :open_tripped}} =
-               AshPPlan.Breaker.admit(breaker, %{gate_cpu: 2}, now: t0)
-
-      # The consult sees the live machine state, not a passed-in atom.
-      assert %{state: :open_tripped} = AshPPlan.Breaker.status(breaker)
-
-      assert {:error, refusal} =
-               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
-                 now: @weekday,
-                 breaker_pid: breaker
-               )
-
-      assert {refusal.reason, refusal.breaker, refusal.breaker_pid} ==
-               {:breaker_open_tripped, :open_tripped, breaker}
-
-      # Control: the SAME request without the live consult admits, so only
-      # the live trip can be the refusing law (single-defect flip of the
-      # positive leg above).
-      assert {:ok, %{plane: :autonomous_hardening}} =
-               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0}, now: @weekday)
-
-      :ok = GenServer.stop(breaker, :normal)
-    end
-
     test "a live HALF_OPEN_PROBE consult refuses fail-closed (RED WITNESS)" do
       # Through the real AshPPlan.Breaker this state is unobservable to a
       # blocking consult (the probe runs inside the breaker's own
@@ -929,32 +883,90 @@ defmodule AshA2A.Courts.ChaosLetItCrashCourtTest do
       :ok = GenServer.stop(garbage_map, :normal)
     end
 
-    test "both breaker opts at one call site refuse as an ambiguous source (RED WITNESS)" do
-      # A live CLOSED breaker that would ADMIT through the consult is
-      # refused instead: source selection runs fail-closed before any
-      # process is contacted.
-      {:ok, breaker} = AshPPlan.Breaker.start_link(policy: %{gate_cpu: 1})
+    if Code.ensure_loaded?(AshPPlan.Breaker) do
+      test "a live closed breaker pid admits through the same admit/2 (positive)" do
+        # Real AshPPlan.Breaker started WITHOUT :name: an anonymous pid
+        # consult, no registry coupling.
+        {:ok, breaker} = AshPPlan.Breaker.start_link(policy: %{gate_cpu: 1})
 
-      assert {:error, ambiguous} =
-               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
-                 now: @weekday,
-                 breaker: :open,
-                 breaker_pid: breaker
-               )
+        # Precondition pin on the real machine state before the consult.
+        assert %{state: :closed} = AshPPlan.Breaker.status(breaker)
 
-      assert {ambiguous.reason, ambiguous.law} == {:fm_clip, :ambiguous_breaker_source}
+        assert {:ok, %{plane: :autonomous_hardening, pt_date: ~D[2026-12-15]}} =
+                 VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
+                   now: @weekday,
+                   breaker_pid: breaker
+                 )
 
-      # :closed is still an atom form: both opts is the same ambiguity.
-      assert {:error, ambiguous} =
-               VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
-                 now: @weekday,
-                 breaker: :closed,
-                 breaker_pid: breaker
-               )
+        # The consult is read-only: the breaker is still CLOSED, unchanged.
+        assert %{state: :closed} = AshPPlan.Breaker.status(breaker)
 
-      assert {ambiguous.reason, ambiguous.law} == {:fm_clip, :ambiguous_breaker_source}
+        :ok = GenServer.stop(breaker, :normal)
+      end
 
-      :ok = GenServer.stop(breaker, :normal)
+      test "a live OPEN_TRIPPED breaker pid refuses with live state + pid provenance (RED WITNESS)" do
+        {:ok, breaker} = AshPPlan.Breaker.start_link(policy: %{gate_cpu: 1}, r_max: 5, cool_down: 5)
+
+        # Drive the REAL state machine to OPEN_TRIPPED (the soak.ex driving
+        # pattern): exact-integer cost 2 against exact ceiling 1 trips
+        # atomically (HWC-E008, :blast_radius_ceiling_breach).
+        t0 = 1_765_833_600
+
+        assert {:error, %{reason: :blast_radius_ceiling_breach, breaker_state: :open_tripped}} =
+                 AshPPlan.Breaker.admit(breaker, %{gate_cpu: 2}, now: t0)
+
+        # The consult sees the live machine state, not a passed-in atom.
+        assert %{state: :open_tripped} = AshPPlan.Breaker.status(breaker)
+
+        assert {:error, refusal} =
+                 VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
+                   now: @weekday,
+                   breaker_pid: breaker
+                 )
+
+        assert {refusal.reason, refusal.breaker, refusal.breaker_pid} ==
+                 {:breaker_open_tripped, :open_tripped, breaker}
+
+        # Control: the SAME request without the live consult admits, so only
+        # the live trip can be the refusing law (single-defect flip of the
+        # positive leg above).
+        assert {:ok, %{plane: :autonomous_hardening}} =
+                 VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0}, now: @weekday)
+
+        :ok = GenServer.stop(breaker, :normal)
+      end
+
+      test "both breaker opts at one call site refuse as an ambiguous source (RED WITNESS)" do
+        # A live CLOSED breaker that would ADMIT through the consult is
+        # refused instead: source selection runs fail-closed before any
+        # process is contacted.
+        {:ok, breaker} = AshPPlan.Breaker.start_link(policy: %{gate_cpu: 1})
+
+        assert {:error, ambiguous} =
+                 VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
+                   now: @weekday,
+                   breaker: :open,
+                   breaker_pid: breaker
+                 )
+
+        assert {ambiguous.reason, ambiguous.law} == {:fm_clip, :ambiguous_breaker_source}
+
+        # :closed is still an atom form: both opts is the same ambiguity.
+        assert {:error, ambiguous} =
+                 VsmGate.admit(%{plane: :autonomous_hardening, active_wip: 0},
+                   now: @weekday,
+                   breaker: :closed,
+                   breaker_pid: breaker
+                 )
+
+        assert {ambiguous.reason, ambiguous.law} == {:fm_clip, :ambiguous_breaker_source}
+
+        :ok = GenServer.stop(breaker, :normal)
+      end
+    else
+      IO.puts(
+        "[SKIP] 11_chaos_let_it_crash_court_test.exs: AshPPlan.Breaker not loadable (Hex-pin mode) -- VsmGate live Breaker legs not compiled"
+      )
     end
   end
 end
